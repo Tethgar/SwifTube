@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-label="SwifTube code by language">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0B1017"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#F05138" stop-opacity="0.16"/>
+    <stop offset="55%" stop-color="#F0A35E" stop-opacity="0.07"/>
+    <stop offset="100%" stop-color="#F0A35E" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
+  </filter>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; }
+    .mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; }
+    .muted { fill: #94A3B8; }
+    .faint { fill: #64748B; }
+  </style>
+</defs>
+<rect width="1200" height="760" rx="26" fill="url(#bg)"/>
+<rect x="0.75" y="0.75" width="1198.5" height="758.5" rx="25.25" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+<circle cx="296" cy="372" r="260" fill="url(#glow)"/>
+
+<text x="48" y="62" class="sans" font-size="31" font-weight="700" fill="#F8FAFC" letter-spacing="-0.4">SwifTube — Code by Language</text>
+<text x="48" y="93" class="sans" font-size="16" fill="#94A3B8">Share of all first-party source code in this repository</text>
+
+<g filter="url(#shadow)">
+<path d="M 296.000 194.000 A 178 178 0 1 1 120.312 400.597 L 187.429 389.672 A 110 110 0 1 0 296.000 262.000 Z" fill="#F0A35E"><title>Rust: 72.43%</title></path>
+<path d="M 120.312 400.597 A 178 178 0 0 1 288.321 194.166 L 291.255 262.102 A 110 110 0 0 0 187.429 389.672 Z" fill="#F05138"><title>Swift: 26.88%</title></path>
+<path d="M 288.321 194.166 A 178 178 0 0 1 290.693 194.079 L 292.720 262.049 A 110 110 0 0 0 291.255 262.102 Z" fill="#F1E05A"><title>JavaScript: 0.21%</title></path>
+<path d="M 290.693 194.079 A 178 178 0 0 1 292.468 194.035 L 293.817 262.022 A 110 110 0 0 0 292.720 262.049 Z" fill="#818CF8"><title>Nix: 0.16%</title></path>
+<path d="M 292.468 194.035 A 178 178 0 0 1 293.982 194.011 L 294.753 262.007 A 110 110 0 0 0 293.817 262.022 Z" fill="#38BDF8"><title>Python: 0.14%</title></path>
+<path d="M 293.982 194.011 A 178 178 0 0 1 295.458 194.001 L 295.665 262.001 A 110 110 0 0 0 294.753 262.007 Z" fill="#FB7185"><title>Inno Setup: 0.13%</title></path>
+<path d="M 295.458 194.001 A 178 178 0 0 1 296.000 194.000 L 296.000 262.000 A 110 110 0 0 0 295.665 262.001 Z" fill="#86EFAC"><title>Shell: 0.05%</title></path>
+</g>
+<text x="296" y="368" text-anchor="middle" class="sans" font-size="46" font-weight="750" fill="#F8FAFC" letter-spacing="-1">59,841</text>
+<text x="296" y="396" text-anchor="middle" class="sans" font-size="16" fill="#94A3B8">lines of code</text>
+<text x="296" y="418" text-anchor="middle" class="sans" font-size="13" fill="#64748B">112 source files</text>
+
+<text x="477.7" y="517.7" text-anchor="start" class="sans" font-size="23" font-weight="700" fill="#F8FAFC">72.43%</text>
+<text x="477.7" y="538.7" text-anchor="start" class="sans" font-size="14" fill="#F0A35E" font-weight="600">Rust</text>
+<text x="111.2" y="226.1" text-anchor="end" class="sans" font-size="23" font-weight="700" fill="#F8FAFC">26.88%</text>
+<text x="111.2" y="247.1" text-anchor="end" class="sans" font-size="14" fill="#F05138" font-weight="600">Swift</text>
+<text x="600" y="148" class="sans" font-size="12" font-weight="700" fill="#64748B" letter-spacing="1.6">LANGUAGE BREAKDOWN</text>
+<line x1="600" y1="160" x2="1144" y2="160" stroke="#1E293B" stroke-width="1"/>
+
+<circle cx="607" cy="176" r="7" fill="#F0A35E"/>
+<text x="626" y="182" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Rust</text>
+<text x="626" y="201" class="sans" font-size="13" fill="#64748B">67 files · 43,344 lines</text>
+<text x="1144" y="186" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">72.43%</text>
+<rect x="626" y="211" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="211" width="375.20" height="5" rx="2.5" fill="#F0A35E"/>
+
+<circle cx="607" cy="242" r="7" fill="#F05138"/>
+<text x="626" y="248" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Swift</text>
+<text x="626" y="267" class="sans" font-size="13" fill="#64748B">39 files · 16,086 lines</text>
+<text x="1144" y="252" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">26.88%</text>
+<rect x="626" y="277" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="277" width="139.24" height="5" rx="2.5" fill="#F05138"/>
+
+<circle cx="607" cy="308" r="7" fill="#F1E05A"/>
+<text x="626" y="314" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">JavaScript</text>
+<text x="626" y="333" class="sans" font-size="13" fill="#64748B">1 file · 127 lines</text>
+<text x="1144" y="318" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">0.21%</text>
+<rect x="626" y="343" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="343" width="2.00" height="5" rx="2.5" fill="#F1E05A"/>
+
+<circle cx="607" cy="374" r="7" fill="#818CF8"/>
+<text x="626" y="380" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Nix</text>
+<text x="626" y="399" class="sans" font-size="13" fill="#64748B">1 file · 95 lines</text>
+<text x="1144" y="384" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">0.16%</text>
+<rect x="626" y="409" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="409" width="2.00" height="5" rx="2.5" fill="#818CF8"/>
+
+<circle cx="607" cy="440" r="7" fill="#38BDF8"/>
+<text x="626" y="446" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Python</text>
+<text x="626" y="465" class="sans" font-size="13" fill="#64748B">1 file · 81 lines</text>
+<text x="1144" y="450" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">0.14%</text>
+<rect x="626" y="475" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="475" width="2.00" height="5" rx="2.5" fill="#38BDF8"/>
+
+<circle cx="607" cy="506" r="7" fill="#FB7185"/>
+<text x="626" y="512" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Inno Setup</text>
+<text x="626" y="531" class="sans" font-size="13" fill="#64748B">1 file · 79 lines</text>
+<text x="1144" y="516" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">0.13%</text>
+<rect x="626" y="541" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="541" width="2.00" height="5" rx="2.5" fill="#FB7185"/>
+
+<circle cx="607" cy="572" r="7" fill="#86EFAC"/>
+<text x="626" y="578" class="sans" font-size="20" font-weight="650" fill="#F1F5F9">Shell</text>
+<text x="626" y="597" class="sans" font-size="13" fill="#64748B">2 files · 29 lines</text>
+<text x="1144" y="582" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="#F8FAFC">0.05%</text>
+<rect x="626" y="607" width="518" height="5" rx="2.5" fill="#1E293B"/>
+<rect x="626" y="607" width="2.00" height="5" rx="2.5" fill="#86EFAC"/>
+
+<line x1="48" y1="674" x2="1152" y2="674" stroke="#1E293B" stroke-width="1"/>
+<text x="48" y="702" class="sans" font-size="13" fill="#94A3B8">Method: non-blank, non-comment lines in first-party source. Excludes <tspan class="mono" fill="#CBD5E1">vendor/</tspan>, <tspan class="mono" fill="#CBD5E1">third_party/</tspan>, docs, assets, config, lockfiles and JSON data.</text>
+<text x="48" y="725" class="sans" font-size="13" fill="#64748B">The macOS client itself (<tspan class="mono" fill="#CBD5E1">SwifTube/</tspan> + <tspan class="mono" fill="#CBD5E1">SwifTubeTests/</tspan>) is 100% Swift — Rust is the retained upstream app in <tspan class="mono" fill="#CBD5E1">src/</tspan>.</text>
+</svg>

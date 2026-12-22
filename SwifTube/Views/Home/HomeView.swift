@@ -1,0 +1,498 @@
+import SwiftUI
+
+struct VideoGrid: View {
+    let videos: [VideoItem]
+    var playlistID: String? = nil
+    var minimumWidth: CGFloat = 280
+
+    private let columns = [GridItem(.adaptive(minimum: 270, maximum: 520), spacing: 22, alignment: .top)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
+            ForEach(videos) { video in
+                VideoCard(video: video, playlistID: playlistID)
+            }
+        }
+    }
+}
+
+/// Parallel per-channel feed built from YouTube's lightweight RSS feeds.
+/// This is the signed-out equivalent of the original app's local subscription feed.
+enum SubscriptionFeedService {
+    static func fetch(subscriptions: [Subscription]) async -> [VideoItem] {
+        let results = await concurrentMap(subscriptions, limit: 8) { subscription -> [VideoItem] in
+            guard let (name, videos) = try? await RSSService.channelFeed(channelID: subscription.channelID) else { return [] }
+            return videos.map { video in
+                var updated = video
+                if updated.channelName.isEmpty { updated.channelName = name.isEmpty ? subscription.name : name }
+                if updated.channelAvatar == nil { updated.channelAvatar = subscription.avatar }
+                return updated
+            }
+        }
+        let all = results.flatMap { $0 }.sorted {
+            ($0.publishedTimestamp ?? 0, $0.id) > ($1.publishedTimestamp ?? 0, $1.id)
+        }
+        return ContentFilter.spreadByChannel(ContentFilter.dedupe(all))
+    }
+}
+
+struct HomeView: View {
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var selectedChip = 0
+    @State private var chips: [FeedChip] = []
+    @State private var items: [FeedItem] = []
+    @State private var continuation: String?
+    @State private var loading = true
+    @State private var loadingMore = false
+    @State private var refreshingRecommendations = false
+    @State private var paginationGeneration = 0
+    @State private var errorMessage: String?
+
+    private struct LoadKey: Hashable {
+        var chip: Int
+        var refresh: Int
+        var subscriptions: Int
+        var account: String
+    }
+
+    private var loadKey: LoadKey {
+        LoadKey(chip: selectedChip, refresh: app.refreshID, subscriptions: app.library.subscriptions.count,
+                account: app.account.isSignedIn ? (app.account.accountKey ?? "account") : "guest")
+    }
+
+    private var fallbackChips: [FeedChip] {
+        var list = [FeedChip(title: "All", selected: true)]
+        list.append(contentsOf: ExploreCategory.all.map {
+            FeedChip(title: $0.name, channelID: $0.channelID)
+        })
+        return list
+    }
+
+    /// The site's own chip list can include a "Your custom feed" entry; the
+    /// default feed is represented by a synthetic All pill backed by `homeFeed`.
+    private func normalizedChips(from serverChips: [FeedChip]) -> [FeedChip] {
+        var seen = Set<String>(["all"])
+        var result = [FeedChip(title: "All", selected: true)]
+        for chip in serverChips {
+            let title = chip.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = title.lowercased()
+            guard !key.isEmpty, key != "all", !key.contains("custom feed"),
+                  seen.insert(key).inserted else { continue }
+            result.append(FeedChip(title: title, token: chip.token))
+        }
+        return result
+    }
+
+    private var activeChips: [FeedChip] {
+        chips.isEmpty ? fallbackChips : chips
+    }
+
+    private var activeChip: FeedChip? {
+        let list = activeChips
+        return selectedChip >= 0 && list.indices.contains(selectedChip) ? list[selectedChip] : nil
+    }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 20) {
+                chipBar
+                content
+            }
+            .padding(.horizontal, 26)
+            .padding(.top, 18)
+            .padding(.bottom, 34)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: loadKey) {
+            await load(reset: true)
+        }
+        .onChange(of: app.homeRecommendationsRefreshID) { _, _ in
+            Task { await refreshRecommendations() }
+        }
+        .onChange(of: app.account.accountKey) { _, _ in
+            paginationGeneration += 1
+            loadingMore = false
+            chips = []
+            selectedChip = 0
+        }
+    }
+
+    private var chipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 9) {
+                ForEach(Array(activeChips.enumerated()), id: \.element.id) { index, chip in
+                    ChipButton(label: chip.title, selected: selectedChip == index) {
+                        selectChip(index)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if loading {
+            LoadingStateView(label: "Loading your feed…")
+                .frame(minHeight: 420)
+        } else if let errorMessage, items.isEmpty {
+            ErrorStateView(message: errorMessage) {
+                Task { await load(reset: true) }
+            }
+            .frame(minHeight: 420)
+        } else {
+            let settings = app.settings.data
+            let watched = app.library.watchedVideoIDs
+            let filtered = ContentFilter.filter(items, settings: settings, watched: watched)
+            let videos = filtered.compactMap(\.video)
+            let channels = filtered.compactMap { item -> ChannelItem? in if case .channel(let c) = item { return c }; return nil }
+            let playlists = filtered.compactMap { item -> PlaylistItem? in if case .playlist(let p) = item { return p }; return nil }
+            if filtered.isEmpty {
+                EmptyStateView(
+                    symbol: "line.3.horizontal.decrease.circle",
+                    title: "Nothing to show",
+                    message: "Your content filters hid everything in this feed. Adjust them in Settings → Content Filters."
+                )
+                .frame(minHeight: 360)
+            } else {
+                VStack(alignment: .leading, spacing: 26) {
+                    if !videos.isEmpty {
+                        VideoGrid(videos: videos)
+                    }
+                    if !channels.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Channels").font(.system(size: 16, weight: .bold)).foregroundStyle(theme.textPrimary)
+                            ForEach(channels) { ChannelCard(channel: $0) }
+                        }
+                    }
+                    if !playlists.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Playlists").font(.system(size: 16, weight: .bold)).foregroundStyle(theme.textPrimary)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 520), spacing: 22, alignment: .top)], alignment: .leading, spacing: 24) {
+                                ForEach(playlists) { PlaylistCard(playlist: $0) }
+                            }
+                        }
+                    }
+                    if let continuation {
+                        HStack {
+                            Spacer()
+                            ProgressView().controlSize(.small).tint(theme.accent)
+                            Spacer()
+                        }
+                        .frame(height: 44)
+                        .id(continuation)
+                        .onAppear {
+                            Task { await loadMore(token: continuation) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectChip(_ chip: Int) {
+        // Clicking the active filter again returns to the default All view.
+        if selectedChip == chip {
+            if chip == 0 {
+                Task { await load(reset: true) }
+            } else {
+                selectedChip = 0
+            }
+            return
+        }
+        selectedChip = chip
+    }
+
+    /// Manual refresh advances to the next recommendations page when one is
+    /// available, so pressing refresh produces a fresh set of videos instead of
+    /// fetching the same first page again.
+    private func refreshRecommendations() async {
+        guard !loading, !refreshingRecommendations else { return }
+        refreshingRecommendations = true
+        defer { refreshingRecommendations = false }
+
+        let chipIndex = selectedChip
+        let useAccount = usesAccount(for: activeChip)
+        if let token = continuation, !items.isEmpty {
+            paginationGeneration += 1
+            let generation = paginationGeneration
+            loading = true
+            loadingMore = false
+            errorMessage = nil
+            do {
+                let page = try await fetchContinuation(token, useAccount: useAccount)
+                guard !Task.isCancelled, paginationGeneration == generation,
+                      selectedChip == chipIndex, continuation == token else {
+                    if paginationGeneration == generation, selectedChip == chipIndex {
+                        loading = false
+                    }
+                    return
+                }
+                if !page.items.isEmpty {
+                    items = page.items
+                    continuation = page.continuation == token ? nil : page.continuation
+                    finishLoading()
+                    return
+                }
+            } catch {
+                guard !Task.isCancelled, paginationGeneration == generation,
+                      selectedChip == chipIndex else {
+                    if paginationGeneration == generation, selectedChip == chipIndex {
+                        loading = false
+                    }
+                    return
+                }
+                loading = false
+                app.showToast("Could not reload recommendations", style: .error)
+                return
+            }
+        }
+        await load(reset: true)
+    }
+
+    private func usesAccount(for chip: FeedChip?) -> Bool {
+        guard app.account.isSignedIn else { return false }
+        guard let chip else { return true }
+        return chip.token != nil || chip.channelID == nil
+    }
+
+    private func fetchContinuation(_ token: String, useAccount: Bool) async throws -> FeedPage {
+        if useAccount {
+            return try await app.account.browseContinue(token)
+        }
+        return try await InnerTubeClient.shared.browseContinue(token)
+    }
+
+    private func load(reset: Bool) async {
+        let chipIndex = selectedChip
+        let chipList = activeChips
+        let chip = chipIndex >= 0 && chipList.indices.contains(chipIndex) ? chipList[chipIndex] : nil
+        if reset {
+            paginationGeneration += 1
+            loading = true
+            loadingMore = false
+            errorMessage = nil
+            continuation = nil
+        }
+
+        // Official feed-filter chips load their topic feed via continuation.
+        if let chip, let token = chip.token, !token.isEmpty {
+            do {
+                let page = try await fetchContinuation(token, useAccount: usesAccount(for: chip))
+                guard !Task.isCancelled, selectedChip == chipIndex, activeChip?.token == token else { return }
+                items = page.items
+                continuation = page.continuation
+                if page.items.isEmpty { errorMessage = "YouTube did not return any videos for this topic." }
+                finishLoading()
+            } catch {
+                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                items = []
+                continuation = nil
+                errorMessage = error.localizedDescription
+                finishLoading()
+            }
+            return
+        }
+
+        if chipIndex <= 0 {
+            if app.account.isSignedIn {
+                let identity = app.account.accountKey
+                do {
+                    let page = try await app.account.homeFeed()
+                    guard !Task.isCancelled, selectedChip == chipIndex, app.account.accountKey == identity else { return }
+                    items = page.items
+                    continuation = page.continuation
+                    if !page.chips.isEmpty {
+                        chips = normalizedChips(from: page.chips)
+                    }
+                    if page.items.isEmpty { errorMessage = "YouTube did not return any Home videos." }
+                } catch {
+                    guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                    items = []
+                    continuation = nil
+                    errorMessage = error.localizedDescription
+                }
+                finishLoading()
+                return
+            }
+            let subscriptions = app.library.subscriptions
+            if !subscriptions.isEmpty {
+                let videos = await SubscriptionFeedService.fetch(subscriptions: subscriptions)
+                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                items = videos.map { .video($0) }
+                if videos.isEmpty { errorMessage = "Could not refresh your subscriptions. Check your connection and try again." }
+                finishLoading()
+                return
+            }
+            let categories = Array(ExploreCategory.all.prefix(4))
+            let lists = await concurrentMap(categories, limit: 4) { category -> [VideoItem] in
+                guard let page = try? await InnerTubeClient.shared.explore(channelID: category.channelID) else { return [] }
+                return page.items.compactMap(\.video)
+            }
+            guard !Task.isCancelled, selectedChip == chipIndex else { return }
+            var seen = Set<String>()
+            var interleaved: [VideoItem] = []
+            let maxCount = lists.map(\.count).max() ?? 0
+            for index in 0..<maxCount {
+                for list in lists where index < list.count {
+                    let video = list[index]
+                    if seen.insert(video.id).inserted { interleaved.append(video) }
+                }
+            }
+            items = interleaved.map { .video($0) }
+            if interleaved.isEmpty { errorMessage = "YouTube did not return any popular videos." }
+            finishLoading()
+        } else {
+            let channelID: String
+            if let fallbackID = chip?.channelID {
+                channelID = fallbackID
+            } else if ExploreCategory.all.indices.contains(chipIndex - 1) {
+                channelID = ExploreCategory.all[chipIndex - 1].channelID
+            } else {
+                channelID = ""
+            }
+            do {
+                let page = try await InnerTubeClient.shared.explore(channelID: channelID)
+                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                items = page.items
+                continuation = page.continuation
+                finishLoading()
+            } catch {
+                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                items = []
+                errorMessage = error.localizedDescription
+                finishLoading()
+            }
+        }
+    }
+
+    private func finishLoading() {
+        loading = false
+        loadingMore = false
+    }
+
+    private func loadMore(token: String) async {
+        guard !loadingMore, continuation == token else { return }
+        loadingMore = true
+        let generation = paginationGeneration
+        defer {
+            if paginationGeneration == generation {
+                loadingMore = false
+            }
+        }
+        let chipIndex = selectedChip
+        let useAccount = usesAccount(for: activeChip)
+        do {
+            let page = try await fetchContinuation(token, useAccount: useAccount)
+            guard !Task.isCancelled, paginationGeneration == generation,
+                  continuation == token, selectedChip == chipIndex else { return }
+            let existing = Set(items.compactMap(\.video?.id))
+            let fresh = page.items.filter { item in
+                guard let video = item.video else { return true }
+                return !existing.contains(video.id)
+            }
+            items.append(contentsOf: fresh)
+            continuation = page.continuation == token ? nil : page.continuation
+        } catch {
+            guard !Task.isCancelled, paginationGeneration == generation else { return }
+            app.showToast("Could not load more videos", style: .error)
+        }
+    }
+}
+
+/// Full-page feed for one Explore category opened from the sidebar.
+struct ExploreFeedView: View {
+    let category: ExploreCategory
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var items: [FeedItem] = []
+    @State private var continuation: String?
+    @State private var loading = true
+    @State private var loadingMore = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: category.symbol)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 42, height: 42)
+                        .background(theme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    PageHeader(title: category.name, subtitle: "Popular right now on YouTube")
+                }
+                if loading {
+                    LoadingStateView(label: "Loading \(category.name)…")
+                        .frame(minHeight: 420)
+                } else if let errorMessage, items.isEmpty {
+                    ErrorStateView(message: errorMessage) { Task { await load(reset: true) } }
+                        .frame(minHeight: 420)
+                } else {
+                    let filtered = ContentFilter.filter(items, settings: app.settings.data, watched: app.library.watchedVideoIDs)
+                    let videos = filtered.compactMap(\.video)
+                    if videos.isEmpty {
+                        EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "Nothing to show", message: "Your content filters hid this category.")
+                            .frame(minHeight: 360)
+                    } else {
+                        VideoGrid(videos: videos)
+                        if let continuation {
+                            HStack {
+                                Spacer()
+                                ProgressView().controlSize(.small).tint(theme.accent)
+                                Spacer()
+                            }
+                            .frame(height: 44)
+                            .id(continuation)
+                            .onAppear { Task { await loadMore(token: continuation) } }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 26)
+            .padding(.top, 20)
+            .padding(.bottom, 34)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: "\(category.id)-\(app.refreshID)") {
+            await load(reset: true)
+        }
+    }
+
+    private func load(reset: Bool) async {
+        if reset {
+            loading = true
+            errorMessage = nil
+            continuation = nil
+        }
+        do {
+            let page = try await InnerTubeClient.shared.explore(channelID: category.channelID)
+            guard !Task.isCancelled else { return }
+            items = page.items
+            continuation = page.continuation
+        } catch {
+            guard !Task.isCancelled else { return }
+            if items.isEmpty { errorMessage = error.localizedDescription }
+        }
+        loading = false
+    }
+
+    private func loadMore(token: String) async {
+        guard !loadingMore, continuation == token else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        do {
+            let page = try await InnerTubeClient.shared.browseContinue(token)
+            guard continuation == token else { return }
+            let existing = Set(items.compactMap(\.video?.id))
+            items.append(contentsOf: page.items.filter { item in
+                guard let video = item.video else { return true }
+                return !existing.contains(video.id)
+            })
+            continuation = page.continuation == token ? nil : page.continuation
+        } catch {
+            app.showToast("Could not load more videos", style: .error)
+        }
+    }
+}

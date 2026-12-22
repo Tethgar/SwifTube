@@ -1,0 +1,835 @@
+import AppKit
+import SwiftUI
+
+struct WatchView: View {
+    let videoID: String
+    let playlistID: String?
+    let startAt: Double?
+
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var isTheater = false
+    @State private var descriptionExpanded = false
+    @State private var showingAllChapters = false
+    @State private var extraRelated: [VideoItem] = []
+    @State private var relatedContinuation: String?
+    @State private var loadingRelatedToken: String?
+    @State private var relatedLoadGeneration = 0
+    @State private var likeState: LikeKind?
+    @State private var likeBusy = false
+
+    private var deArrowEnabled: Bool {
+        let settings = app.settings.data
+        return settings.dearrowTitles || settings.dearrowThumbnails
+    }
+
+    private var player: PlayerController { app.player }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                Color.clear.frame(height: 0).id("watch-top")
+                VStack(alignment: .leading, spacing: 22) {
+                    if isTheater {
+                        PlayerChrome(
+                            player: player, showTheaterButton: true, isTheater: true,
+                            onToggleTheater: { isTheater.toggle() },
+                            showFullscreenButton: true, isFullscreen: false,
+                            onToggleFullscreen: { app.isFullscreenPlayer = true },
+                            onMiniPlayer: { app.enterMiniPlayer() }
+                        )
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        HStack(alignment: .top, spacing: 26) {
+                            VStack(alignment: .leading, spacing: 18) {
+                                detailsColumn
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            sidebarColumn
+                                .frame(width: 370)
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 24) {
+                            VStack(alignment: .leading, spacing: 18) {
+                                PlayerChrome(
+                                    player: player, showTheaterButton: true, isTheater: false,
+                                    onToggleTheater: { isTheater.toggle() },
+                                    showFullscreenButton: true, isFullscreen: false,
+                                    onToggleFullscreen: { app.isFullscreenPlayer = true },
+                                    onMiniPlayer: { app.enterMiniPlayer() }
+                                )
+                                .aspectRatio(16 / 9, contentMode: .fit)
+                                .frame(maxWidth: .infinity)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                                detailsColumn
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            sidebarColumn
+                                .frame(width: 360)
+                        }
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 6)
+                .padding(.bottom, 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .task(id: "\(videoID)|\(playlistID ?? "none")|\(startAt ?? 0)") {
+                descriptionExpanded = false
+                showingAllChapters = false
+                resetRelatedPagination(to: nil)
+                likeState = nil
+                player.load(videoID: videoID, playlistID: playlistID, mode: .watch, startAt: startAt)
+            }
+            .onChange(of: videoID) { _, _ in
+                proxy.scrollTo("watch-top", anchor: .top)
+            }
+            .onChange(of: player.watchInfo?.id, initial: true) { _, _ in
+                resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
+                if let info = player.watchInfo, app.library.isSubscribed(info.channel.id) {
+                    app.library.updateSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                }
+            }
+            .onChange(of: player.recommendationsRefreshID) { _, _ in
+                resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
+            }
+        }
+        .background(theme.background)
+        .background(
+            KeyMonitorView { event in
+                guard !app.isFullscreenPlayer, app.route.isWatchRoute else { return false }
+                if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView || responder is NSTextField { return false }
+                if event.charactersIgnoringModifiers?.lowercased() == "t", event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+                    isTheater.toggle()
+                    return true
+                }
+                return handleWatchKey(event, app: app, isOverlay: false)
+            }
+        )
+    }
+
+    // MARK: - Details column
+
+    @ViewBuilder
+    private var detailsColumn: some View {
+        let title = player.displayTitle
+        let original = player.originalTitle
+
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title.isEmpty ? "Loading video…" : title)
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !title.isEmpty, !original.isEmpty, title != original, app.settings.data.dearrowShowOriginalTitle {
+                    HStack(spacing: 5) {
+                        Text("DeArrow title · Original:")
+                            .foregroundStyle(theme.textTertiary)
+                        Text(original)
+                            .foregroundStyle(theme.textSecondary)
+                            .strikethrough(color: theme.textTertiary)
+                    }
+                    .font(.system(size: 11.5))
+                    .lineLimit(1)
+                }
+            }
+
+            metadataRow
+            channelRow
+            WatchActionRow(player: player, likeState: $likeState, likeBusy: $likeBusy) { kind, videoID in
+                toggleLike(kind, videoID: videoID)
+            }
+
+            if let info = player.watchInfo, !info.description.isEmpty {
+                descriptionCard(info.description)
+            }
+
+            if let info = player.watchInfo, !info.chapters.isEmpty {
+                chaptersCard(info.chapters)
+            }
+
+            if let info = player.watchInfo, !app.settings.data.hideComments, let token = info.commentsToken {
+                CommentsSection(watchInfo: info, initialToken: token, sortTopToken: info.commentsSortTopToken, sortNewToken: info.commentsSortNewToken)
+            }
+        }
+    }
+
+    private var metadataRow: some View {
+        HStack(spacing: 14) {
+            if let info = player.watchInfo {
+                if info.isLive {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color(hex: 0xFF1744)).frame(width: 7, height: 7)
+                        Text("Live").fontWeight(.semibold)
+                    }
+                    .foregroundStyle(theme.textPrimary)
+                } else if !app.settings.data.hideViewCounts, !info.viewsText.isEmpty {
+                    Text(info.viewsText).foregroundStyle(theme.textSecondary)
+                }
+                if !info.dateText.isEmpty {
+                    Text(info.dateText).foregroundStyle(theme.textSecondary)
+                }
+            }
+            if let votes = player.rydVotes {
+                HStack(spacing: 10) {
+                    Label("\(TimeFormat.compactNumber(votes.likes))", systemImage: "hand.thumbsup.fill")
+                        .foregroundStyle(theme.textSecondary)
+                    Label("\(TimeFormat.compactNumber(votes.dislikes))", systemImage: "hand.thumbsdown.fill")
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .help("Likes and dislikes from Return YouTube Dislike")
+            } else if let likes = player.watchInfo?.likesText, !likes.isEmpty {
+                Label(likes, systemImage: "hand.thumbsup")
+                    .foregroundStyle(theme.textSecondary)
+            }
+        }
+        .font(.system(size: 13))
+        .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private var channelRow: some View {
+        if let info = player.watchInfo {
+            HStack(spacing: 12) {
+                Button {
+                    app.openChannel(info.channel.id)
+                } label: {
+                    HStack(spacing: 11) {
+                        AvatarView(url: info.channel.avatar, size: 42)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(info.channel.name.isEmpty ? "Unknown channel" : info.channel.name)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                            if let subs = info.channel.subscribersText, !subs.isEmpty {
+                                Text(subs)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(info.channel.id.isEmpty)
+
+                Spacer(minLength: 10)
+
+                if !info.channel.id.isEmpty {
+                    let subscribed = app.library.isSubscribed(info.channel.id)
+                    Button {
+                        Task {
+                            let nowSubscribed = await app.toggleSubscription(
+                                channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar
+                            )
+                            app.showToast(nowSubscribed ? "Subscribed to \(info.channel.name)" : "Unsubscribed from \(info.channel.name)", style: .success)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: subscribed ? "checkmark" : "plus")
+                                .font(.system(size: 11.5, weight: .bold))
+                            Text(subscribed ? "Subscribed" : "Subscribe")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(subscribed ? theme.textPrimary : Color.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(subscribed ? theme.elevated : theme.accent)
+                        )
+                        .overlay(Capsule().strokeBorder(subscribed ? theme.border : Color.clear, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help(subscribed ? "Unsubscribe" : "Subscribe to \(info.channel.name)")
+                }
+            }
+        }
+    }
+
+    /// Sends Like/Dislike to the signed-in YouTube account. Tapping the active
+    /// rating again removes it.
+    private func toggleLike(_ kind: LikeKind, videoID: String) {
+        guard !likeBusy, app.account.isSignedIn else { return }
+        likeBusy = true
+        let newState: LikeKind? = likeState == kind ? nil : kind
+        let action: LikeKind = newState ?? .remove
+        Task {
+            defer { likeBusy = false }
+            do {
+                try await app.account.like(videoID: videoID, kind: action)
+                guard player.videoID == videoID else { return }
+                likeState = newState
+            } catch {
+                app.showToast("YouTube did not accept that: \(error.localizedDescription)", style: .error)
+            }
+        }
+    }
+
+    private func descriptionCard(_ description: String) -> some View {
+        let long = description.count > 260 || description.components(separatedBy: .newlines).count > 4
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(description)
+                .font(.system(size: 13.5))
+                .foregroundStyle(theme.textPrimary.opacity(0.9))
+                .lineSpacing(3.5)
+                .lineLimit(descriptionExpanded ? nil : 4)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if long {
+                Button(descriptionExpanded ? "Show less" : "Show more") {
+                    withAnimation(.easeInOut(duration: 0.18)) { descriptionExpanded.toggle() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(theme.accent)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(theme)
+    }
+
+    private func chaptersCard(_ chapters: [Chapter]) -> some View {
+        let visible = showingAllChapters ? chapters : Array(chapters.prefix(6))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label("Chapters", systemImage: "list.number")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Text("\(chapters.count)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .padding(.bottom, 4)
+            ForEach(Array(visible.enumerated()), id: \.element.id) { index, chapter in
+                WatchChapterRow(player: player, chapter: chapter, index: index, chapters: chapters)
+            }
+            if chapters.count > 6 {
+                Button(showingAllChapters ? "Show fewer chapters" : "View all \(chapters.count) chapters") {
+                    withAnimation(.easeInOut(duration: 0.18)) { showingAllChapters.toggle() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, 6)
+                .padding(.top, 4)
+            }
+        }
+        .padding(14)
+        .cardSurface(theme)
+    }
+
+    // MARK: - Sidebar column
+
+    @ViewBuilder
+    private var sidebarColumn: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let playlist = player.watchInfo?.playlist, !playlist.items.isEmpty {
+                playlistPanel(playlist)
+            }
+            upNext
+        }
+    }
+
+    private func playlistPanel(_ playlist: WatchPlaylist) -> some View {
+        let currentIndex = playlist.items.firstIndex { $0.id == player.videoID } ?? 0
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(playlist.title.isEmpty ? "Playlist" : playlist.title)
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(2)
+                    Text("\(currentIndex + 1) / \(playlist.items.count)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Spacer()
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .padding(.horizontal, 4)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(spacing: 3) {
+                    ForEach(Array(playlist.items.enumerated()), id: \.element.id) { index, item in
+                        let current = item.id == player.videoID
+                        let title = DeArrowService.displayTitle(for: item, settings: app.settings.data)
+                        let thumbnail = DeArrowService.thumbnailSource(for: item, settings: app.settings.data)
+                        Button {
+                            if !current {
+                                app.push(.watch(videoID: item.id, playlistID: playlist.id))
+                            }
+                        } label: {
+                            HStack(spacing: 9) {
+                                Text("\(index + 1)")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(current ? theme.accent : theme.textTertiary)
+                                    .frame(width: 22, alignment: .trailing)
+                                RemoteImage(url: thumbnail.url, fallbackURL: thumbnail.fallback)
+                                    .frame(width: 72, height: 40)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .overlay(alignment: .bottomTrailing) {
+                                        if let duration = item.durationText {
+                                            Text(duration)
+                                                .font(.system(size: 8.5, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 3).padding(.vertical, 1)
+                                                .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 3))
+                                                .padding(2)
+                                        }
+                                    }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(title.isEmpty ? "Untitled video" : title)
+                                        .font(.system(size: 12.5, weight: current ? .bold : .medium))
+                                        .foregroundStyle(current ? theme.accent : theme.textPrimary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    if !current, !item.channelName.isEmpty {
+                                        Text(item.channelName)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(theme.textTertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                if current {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(theme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(current ? theme.accent.opacity(0.1) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(title)
+                        .task(id: "\(item.id)|\(deArrowEnabled)|\(app.deArrowRefreshID)") {
+                            if deArrowEnabled { DeArrowService.shared.prefetch([item.id]) }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(12)
+        .cardSurface(theme)
+    }
+
+    private var upNext: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Up Next")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Toggle(isOn: Binding(get: { app.settings.data.autoplayNext }, set: { app.settings.data.autoplayNext = $0 })) {
+                    Text("Autoplay").font(.system(size: 12, weight: .medium)).foregroundStyle(theme.textSecondary)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(theme.accent)
+                .fixedSize()
+            }
+            if let info = player.watchInfo {
+                let combined = ContentFilter.dedupe((info.related + extraRelated).filter { $0.id != info.id })
+                let related = ContentFilter.filter(combined, settings: app.settings.data, watched: app.library.watchedVideoIDs)
+                if related.isEmpty {
+                    Text("No recommendations for this video.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.vertical, 14)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(related) { video in
+                            VideoRow(video: video, style: .related, playlistID: info.playlist?.id)
+                        }
+                        if let token = relatedContinuation {
+                            HStack {
+                                Spacer()
+                                ProgressView().controlSize(.small).tint(theme.accent)
+                                Spacer()
+                            }
+                            .frame(height: 36)
+                            .id("\(relatedLoadGeneration)|\(token)")
+                            .onAppear { Task { await loadMoreRelated(token: token) } }
+                        }
+                    }
+                }
+            } else if player.phase == .loading {
+                VStack(spacing: 12) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        HStack(alignment: .top, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 8).fill(theme.elevated).frame(width: 168, height: 94)
+                            VStack(alignment: .leading, spacing: 7) {
+                                RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(height: 11)
+                                RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 110, height: 10)
+                                RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 80, height: 9)
+                            }
+                        }
+                    }
+                }
+                .redacted(reason: .placeholder)
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    private func resetRelatedPagination(to continuation: String?) {
+        relatedLoadGeneration += 1
+        loadingRelatedToken = nil
+        extraRelated = []
+        relatedContinuation = continuation
+    }
+
+    private func loadMoreRelated(token: String) async {
+        guard relatedContinuation == token, loadingRelatedToken == nil else { return }
+        loadingRelatedToken = token
+        let generation = relatedLoadGeneration
+        defer {
+            if relatedLoadGeneration == generation, loadingRelatedToken == token {
+                loadingRelatedToken = nil
+            }
+        }
+        do {
+            let page = try await InnerTubeClient.shared.relatedContinue(token)
+            guard !Task.isCancelled, relatedLoadGeneration == generation, relatedContinuation == token else { return }
+            let existing = Set((player.watchInfo?.related ?? []) + extraRelated).map(\.id)
+            extraRelated.append(contentsOf: page.items.compactMap(\.video).filter { !existing.contains($0.id) })
+            relatedContinuation = page.continuation == token ? nil : page.continuation
+        } catch {
+            guard !Task.isCancelled, relatedLoadGeneration == generation else { return }
+            app.showToast("Could not load more recommendations", style: .error)
+        }
+    }
+}
+
+// MARK: - Watch page rows
+
+private struct WatchChapterRow: View {
+    let player: PlayerController
+    let chapter: Chapter
+    let index: Int
+    let chapters: [Chapter]
+    @Environment(\.theme) private var theme
+
+    private var isActive: Bool {
+        let start = chapter.start
+        let end = index + 1 < chapters.count ? chapters[index + 1].start : .greatestFiniteMagnitude
+        let time = player.currentTime
+        return time >= start && time < end
+    }
+
+    var body: some View {
+        let active = isActive
+        Button {
+            player.seek(to: chapter.start, playAfter: true)
+        } label: {
+            HStack(spacing: 12) {
+                if let thumb = chapter.thumbnail {
+                    RemoteImage(url: thumb)
+                        .frame(width: 86, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                Text(chapter.startText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(active ? theme.accent : theme.textSecondary)
+                    .frame(width: 48, alignment: .leading)
+                Text(chapter.title.isEmpty ? "Chapter \(index + 1)" : chapter.title)
+                    .font(.system(size: 13, weight: active ? .bold : .medium))
+                    .foregroundStyle(active ? theme.accent : theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if active {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.accent)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(active ? theme.accent.opacity(0.1) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct WatchActionRow: View {
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    let player: PlayerController
+    @Binding var likeState: LikeKind?
+    @Binding var likeBusy: Bool
+    let onToggleLike: (LikeKind, String) -> Void
+
+    private var currentVideoItem: VideoItem? {
+        guard let id = player.videoID else { return nil }
+        let info = player.watchInfo
+        return VideoItem(
+            id: id,
+            title: player.originalTitle,
+            channelName: info?.channel.name ?? player.channelName,
+            channelID: info?.channel.id,
+            channelAvatar: info?.channel.avatar,
+            thumbnail: InnerTubeParser.defaultThumbnail(id),
+            durationText: player.duration > 0 ? TimeFormat.duration(player.duration) : nil,
+            durationSeconds: player.duration > 0 ? Int(player.duration) : nil,
+            isLive: player.isLive
+        )
+    }
+
+    private var isCurrentVideoSaved: Bool {
+        guard let id = player.videoID else { return false }
+        return app.library.playlists.contains { playlist in playlist.items.contains { $0.id == id } }
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            if let video = currentVideoItem {
+                if app.account.isSignedIn {
+                    Button {
+                        onToggleLike(.like, video.id)
+                    } label: {
+                        actionLabel(symbol: likeState == .like ? "hand.thumbsup.fill" : "hand.thumbsup",
+                                    text: likeState == .like ? "Liked" : "Like", prominent: likeState == .like)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(likeBusy)
+                    .help(likeState == .like ? "Remove like" : "Like on YouTube")
+
+                    Button {
+                        onToggleLike(.dislike, video.id)
+                    } label: {
+                        actionLabel(symbol: likeState == .dislike ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                                    text: likeState == .dislike ? "Disliked" : "Dislike", prominent: likeState == .dislike)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(likeBusy)
+                    .help(likeState == .dislike ? "Remove dislike" : "Dislike on YouTube")
+                }
+
+                Button {
+                    app.presentSaveSheet(video)
+                } label: {
+                    actionLabel(symbol: "text.badge.plus", text: isCurrentVideoSaved ? "Saved" : "Save", prominent: isCurrentVideoSaved)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    app.copyLink(video, at: player.currentTime)
+                } label: {
+                    actionLabel(symbol: "link", text: "Share", prominent: false)
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    DownloadMenuItems(video: video)
+                } label: {
+                    actionLabel(symbol: "arrow.down.circle", text: "Download", prominent: false)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            Spacer(minLength: 0)
+            if player.isLive {
+                Button {
+                    app.reload()
+                } label: {
+                    actionLabel(symbol: "arrow.clockwise", text: "Reload", prominent: false)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func actionLabel(symbol: String, text: String, prominent: Bool) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 12.5, weight: .semibold))
+            Text(text).font(.system(size: 13, weight: .semibold))
+        }
+        .foregroundStyle(prominent ? Color.white : theme.textPrimary)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
+        .background(Capsule(style: .continuous).fill(prominent ? theme.accent : theme.chip))
+        .overlay(Capsule().strokeBorder(prominent ? Color.clear : theme.hairline, lineWidth: 1))
+    }
+}
+
+// MARK: - Fullscreen overlay
+
+struct FullscreenPlayerOverlay: View {
+    @Environment(AppState.self) private var app
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            PlayerChrome(
+                player: app.player,
+                showTheaterButton: false,
+                isTheater: false,
+                onToggleTheater: nil,
+                showFullscreenButton: true,
+                isFullscreen: true,
+                onToggleFullscreen: { app.isFullscreenPlayer = false },
+                onMiniPlayer: { app.enterMiniPlayer() },
+                showsTitleOverlay: true
+            )
+        }
+        .background(
+            KeyMonitorView { event in
+                handleWatchKey(event, app: app, isOverlay: true)
+            }
+        )
+        .onAppear {
+            if app.route.isShortsRoute { app.player.isLooping = true }
+        }
+    }
+}
+
+// MARK: - Keyboard handling
+
+struct KeyMonitorView: NSViewRepresentable {
+    let handler: (NSEvent) -> Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(handler: handler) }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.install()
+        return NSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.handler = handler
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    final class Coordinator {
+        var handler: @MainActor (NSEvent) -> Bool
+        private var monitor: Any?
+
+        init(handler: @escaping @MainActor (NSEvent) -> Bool) {
+            self.handler = handler
+        }
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                let handled = MainActor.assumeIsolated { self.handler(event) }
+                return handled ? nil : event
+            }
+        }
+
+        func uninstall() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
+
+/// Shared playback shortcuts for the watch page, Shorts and fullscreen overlay.
+@MainActor
+func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
+    if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return false }
+    if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView || responder is NSTextField { return false }
+
+    let player = app.player
+    if event.keyCode == 53 {
+        if isOverlay {
+            app.isFullscreenPlayer = false
+            return true
+        }
+        return false
+    }
+    guard player.videoID != nil else { return false }
+
+    switch event.keyCode {
+    case 49: // Space
+        player.togglePlayPause()
+        return true
+    case 123: // Left arrow
+        player.skip(by: -5)
+        return true
+    case 124: // Right arrow
+        player.skip(by: 5)
+        return true
+    case 125: // Down arrow
+        player.setVolume(player.volume - 0.05, persist: true)
+        return true
+    case 126: // Up arrow
+        player.setVolume(player.volume + 0.05, persist: true)
+        return true
+    default:
+        break
+    }
+
+    guard let characters = event.charactersIgnoringModifiers?.lowercased(), let first = characters.first else { return false }
+    switch first {
+    case "k":
+        player.togglePlayPause()
+    case "j":
+        player.skip(by: -10)
+    case "l":
+        player.skip(by: 10)
+    case "m":
+        player.toggleMute()
+    case "f":
+        app.isFullscreenPlayer.toggle()
+    case "c":
+        player.toggleCaptions()
+    case "p":
+        player.togglePictureInPicture()
+    case "i":
+        app.enterMiniPlayer()
+    case "-":
+        stepSpeed(player, delta: -0.25)
+    case "+", "=":
+        stepSpeed(player, delta: 0.25)
+    case ",":
+        player.seek(to: max(0, player.currentTime - 1))
+    case ".":
+        player.seek(to: min(player.duration > 0 ? player.duration : player.currentTime + 1, player.currentTime + 1))
+    case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
+        guard let digit = first.wholeNumberValue else { return false }
+        if digit == 0 { player.seek(to: 0) }
+        else if player.duration > 0 { player.seek(to: player.duration * Double(digit) / 10.0) }
+    default:
+        return false
+    }
+    return true
+}
+
+@MainActor
+private func stepSpeed(_ player: PlayerController, delta: Double) {
+    let steps: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5]
+    let target = player.speed + delta
+    let nearest = steps.min { abs($0 - target) < abs($1 - target) } ?? 1
+    player.setSpeed(nearest)
+}

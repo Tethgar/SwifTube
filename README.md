@@ -1,0 +1,248 @@
+<p align="center">
+  <img src="assets/logo.png" alt="SwifTube" width="112">
+</p>
+
+<h1 align="center">SwifTube</h1>
+
+<p align="center">
+  <strong>A fully native macOS YouTube client, written in Swift.</strong><br>
+  Built on top of <a href="https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop">Stream Tube</a>.
+  Native AVPlayer playback, no Electron; a web view is only used for optional browser sign-in.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-macOS%2015%2B-000000" alt="macOS 15+">
+  <img src="https://img.shields.io/badge/Swift-5-F05138" alt="Swift 5">
+  <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-0A84FF" alt="SwiftUI and AppKit">
+  <img src="https://img.shields.io/badge/player-AVFoundation-34C759" alt="AVFoundation">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
+</p>
+
+SwifTube is a native macOS rewrite of Stream Tube. The interface is built with SwiftUI and AppKit, video plays through AVFoundation's `AVPlayer`, images are decoded and cached in-process, and the local library lives in SQLite. YouTube's web endpoints are called directly from Swift, using the same client strategy as the original app.
+
+The fork keeps the upstream Rust/GPUI desktop app and the Android project in the repository for reference. The macOS client lives in [`SwifTube/`](SwifTube) and [`SwifTubeTests/`](SwifTubeTests).
+
+---
+
+## Screenshots
+
+| Home | Watch |
+| --- | --- |
+| ![Home feed](docs/swiftube/home.png) | ![Watch page](docs/swiftube/watch.png) |
+| **Search** | **Shorts** |
+| ![Search results](docs/swiftube/search.png) | ![Shorts player](docs/swiftube/shorts.png) |
+| **Channel** | **Settings** |
+| ![Channel page](docs/swiftube/channel.png) | ![SponsorBlock settings](docs/swiftube/settings.png) |
+
+---
+
+## What it does
+
+### Browse
+
+- **Home** with a *Popular* mix of Music, Gaming, News and Sports, plus dedicated Explore pages for Music, Gaming, News, Sports, Live, Fashion & Beauty and Learning. Signed in, *Home* is your own YouTube Home feed; signed out with local subscriptions, *Popular* becomes your subscription feed instead.
+- **Search** with live suggestions from YouTube's suggest endpoint, recent searches, pasting/opening YouTube URLs (videos, Shorts, channels, playlists — including `watch?v=…&list=…` links with their playlist context), kind chips (All, Videos, Channels, Playlists, Movies) and a full filter popover (sort, upload date, duration, HD, subtitles, Creative Commons, live, 4K, HDR).
+- **Channels** with banner, avatar, handle, subscriber/video counts, expandable description, every tab YouTube returns (Home, Videos, Shorts, Live, Shows, Courses, Playlists, Community…), sort chips (Latest, Popular, Oldest) and local Subscribe.
+- **Playlists** with header, description, playlist index, Play All, infinite continuation loading and per-video actions.
+- **Shorts** in a 9:16 vertical player with a real Shorts sequence from YouTube, looping, mute/fullscreen controls, channel panel, title, views, Save/Share/Download and “Watch in regular player”. Use the arrow keys, the on-card buttons or drag vertically to move between Shorts.
+
+### Watch
+
+- **Native playback** from YouTube's HLS manifests. SwifTube requests the visionOS client first, falls back to the iOS client, and finally to the Android client's progressive muxed stream. Adaptive bitrate, live streams and separate audio renditions are handled by `AVPlayer`.
+- **Quality menu** built from the HLS master playlist (up to 4K where offered) with an Auto mode and a preferred default quality in Settings.
+- **Player controls**: play/pause, ±10 s, scrub bar with buffered range, chapter markers and colored SponsorBlock markers, volume, speed (0.25×–2× via menu or `-`/`+`), captions, Picture in Picture, Theater mode, fullscreen, loop and more.
+- **Captions** in a clean overlay with selectable tracks (including auto-generated tracks) and a preferred language setting.
+- **Chapters** from YouTube's player markers or timestamped description lines, with thumbnails and the active chapter highlighted.
+- **Up Next** with infinite related continuations and an Autoplay switch that continues through playlists or recommendations.
+- **Playlist queue panel** when a video is opened from a YouTube playlist.
+- **Comments** with Top/Newest sorting, infinite pages, pinned/creator/hearted markers, attachments and expandable reply threads with “Load more replies”.
+- **Resume and history**: progress is saved locally every ten seconds while playing, and on pause or when leaving the player; videos resume where you left off (configurable).
+- **SponsorBlock**: per-category actions (Auto skip, Ask, Mark on seek bar, Off), minimum duration, custom server, skip/ask banner with Undo, colored seek-bar markers and anonymous viewed reporting.
+- **DeArrow**: community titles and representative thumbnails from [dearrow.ajay.app](https://dearrow.ajay.app) replace clickbait across Home, Search, Up Next, channel tabs, playlists, history and the watch page. Answers are fetched lazily per card, cached for the session, and update the UI as they arrive; DeArrow frames fall back to YouTube's thumbnail when there is no image. On the watch page the creator's original title stays visible beneath a replaced title, and *Copy Title* copies the DeArrow title. Options in Settings → SponsorBlock & DeArrow: DeArrow titles, DeArrow thumbnails, show original title, cached-video count, Clear cache and a link to dearrow.ajay.app.
+- **Return YouTube Dislike**: likes, dislikes and rating in the metadata row.
+- **Picture in Picture, Now Playing and media keys** via `AVPictureInPictureController`, `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`. Optional **auto-PiP** floats playback into a PiP window when you switch desktop Spaces or leave the app, and docks it back into the window when you return to its desktop (even if SwifTube isn't the focused app) or refocus the app (Settings → Player: Off / Space switch / Focus loss / Both).
+- **Keyboard shortcuts** for playback, seeking, volume, speed, chapters/jumps, captions, theater, fullscreen and PiP.
+
+### YouTube account (optional)
+
+- **Sign in with Google** from the *Sign in* button in the top bar or Settings → General → Account. SwifTube offers two sign-in options: sign in on Google's page in a browser window (SwifTube keeps the resulting YouTube session and cookies locally on this Mac, so it survives app restarts), or use YouTube's TV sign-in which opens `youtube.com/activate` in your default browser with the code already filled in. Your password is entered only on Google's page. Sign-ins are stored locally under Application Support (not in the macOS Keychain, so launching never prompts for Keychain access) and are removed when you sign out. Existing Keychain grants from older builds are not read or deleted; sign in once again after upgrading. Multiple accounts can stay signed in and be switched from the account menu.
+- **Personal Home feed** (YouTube's own recommendations) and **account subscriptions feed** when signed in, with continuation loading.
+- **Subscriptions sync**: your YouTube subscriptions are copied into the local list on sign-in and refreshed with *Sync now*; channels followed locally stay put when switching accounts. **Subscribe / Unsubscribe** and **Like / Dislike** on the watch page (and Subscribe in Shorts and channels) act on your account.
+- **YouTube playlists** on the Playlists page, including private ones such as *Watch later* and *Liked videos*, and saving to/removing from account playlists in the Save to Playlist sheet.
+- **Watch-history sync**: your YouTube watch history is imported on sign-in and via History → *Sync from YouTube*. TV activation-code sign-ins also report playback progress back to your account's watch history while you watch, so other devices resume where you left off; browser-window sign-ins keep the web session for account data but do not send watchtime pings.
+- **Recent searches** made on other devices are merged into local search history on sign-in and *Sync now*.
+
+### Library & personal data
+
+- **Local subscriptions** built from each channel's YouTube RSS feed — no account needed. The subscription strip shows avatars; the feed is refreshed in parallel.
+- **History** grouped by day with progress bars, resume position, remove-one and clear-all.
+- **Favorites**, **Watch Later** and custom local playlists. The Save to Playlist sheet is reachable from every video's ⋯ menu and the player's more menu.
+- **Search history**, stored in the same SQLite database.
+- **Content filters**: hide Shorts, live streams, upcoming premieres, members-only videos, watched videos, view counts or comments, and block keywords across titles and channel names everywhere.
+- **Downloads** through yt-dlp with live progress, cancel, Reveal in Finder, open, trash, and a persistent Completed list. Without ffmpeg, SwifTube asks yt-dlp for single-file muxed streams (usually up to 360p). When ffmpeg is installed, adaptive high-resolution video and audio are merged automatically.
+- **Settings** for appearance (Dark/Light/System, seven accent colors, AMOLED true-black dark theme), branding (SwifTube or a YouTube look-alike in the sidebar, About page, window title and Help menu), dock icon (SwifTube or YouTube's app-icon style, drawn in-app), start page, interface language, content region, playback defaults, captions, SponsorBlock categories, DeArrow/RYD, filters, privacy, yt-dlp and download folder.
+- **Native macOS chrome**: single window with hidden title bar, full-height sidebar, draggable top bar, menu-bar commands, URL scheme and a clean dark/light design.
+
+### Optional: install yt-dlp for downloads
+
+SwifTube never bundles or silently installs external tools. From **Settings → Downloads** or the **Downloads** page you can install yt-dlp with Homebrew, or point SwifTube at an existing binary. For higher-resolution merged downloads, install ffmpeg too:
+
+```bash
+brew install yt-dlp ffmpeg
+```
+
+SwifTube checks for `yt-dlp` and `ffmpeg` in the custom path, `~/Library/Application Support/SwifTube/bin/`, Homebrew's prefixes, `/usr/local/bin`, `/opt/local/bin`, Nix and `~/.local/bin`.
+
+---
+
+## Build & run
+
+Requirements:
+
+- macOS 15 or newer
+- Xcode 16 or newer (developed with Xcode 27.3 / Swift 6.4 in Swift 5 language mode)
+- No third-party Swift packages
+
+The generated `SwifTube.xcodeproj` is included in the repository, so you can open it directly:
+
+```bash
+open SwifTube.xcodeproj
+```
+
+Or build and test from the command line:
+
+```bash
+xcodebuild -project SwifTube.xcodeproj -scheme SwifTube \
+  -configuration Debug -destination 'platform=macOS' \
+  -derivedDataPath build build
+
+xcodebuild -project SwifTube.xcodeproj -scheme SwifTube \
+  -configuration Debug -destination 'platform=macOS' \
+  -derivedDataPath build test
+
+open build/Build/Products/Debug/SwifTube.app
+```
+
+`project.yml` describes the project. If you add or remove source files, regenerate the Xcode project with [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+
+```bash
+xcodegen generate
+```
+
+The app is ad-hoc signed for local development. Set a development team in Xcode if you want to distribute a signed build.
+
+---
+
+## Keyboard shortcuts (watch page and fullscreen)
+
+| Keys | Action |
+| --- | --- |
+| `Space` / `K` | Play or pause |
+| `←` / `→` | Seek 5 seconds |
+| `J` / `L` | Seek 10 seconds |
+| `↑` / `↓` | Volume up/down |
+| `,` / `.` | Step 1 second backward/forward |
+| `0`–`9` | Jump to 0%–90% of the video |
+| `-` / `+` | Decrease/increase speed in 0.25× steps |
+| `M` | Mute |
+| `C` | Toggle captions |
+| `P` | Picture in Picture |
+| `T` | Theater mode |
+| `F` | Fullscreen overlay |
+| `Esc` | Exit fullscreen |
+| `↑` / `↓` on Shorts | Previous/next Short |
+
+Menu shortcuts: `⌘F` focus search, `⌘[` / `⌘]` back/forward, `⌘,` Settings, `⌘R` reload, `⇧⌘H` Home, `⇧⌘S` Subscriptions.
+
+---
+
+## Architecture
+
+| Path | Purpose |
+| --- | --- |
+| `SwifTube/App/` | App entry point, window chrome, navigation stack, settings, theme, menu commands |
+| `SwifTube/Models/` | Codable feed/library models, search-filter protobuf encoding, time helpers |
+| `SwifTube/Services/InnerTubeClient.swift` | Async anonymous Innertube client (search, browse, next, comments, Shorts, resolve URL, suggestions) |
+| `SwifTube/Services/InnerTubeParser.swift` | Schema-free parsing of YouTube renderers, lockups, TV tiles, channels, playlists, comments and chapters |
+| `SwifTube/Services/AccountManager.swift` | Google TV device sign-in and in-app browser sign-in, local credential storage and refresh, multi-account switching, TV/web Innertube account calls, feeds/playlists/subscriptions/likes/history sync |
+| `SwifTube/Services/AccountParsing.swift` | Pure account parsing/planning: device codes, tokens, profile, subscriptions plan, playlists, history page, stats ping URLs |
+| `SwifTube/Services/WatchHistoryReporter.swift` | Playback and watchtime pings to the TV-signed-in account's YouTube watch history |
+| `SwifTube/Services/JSONValue.swift` | Lightweight dynamic JSON tree and parser helpers |
+| `SwifTube/Services/StreamResolver.swift` | visionOS → iOS → Android player requests, HLS master parsing, caption/metadata extraction, stream cache |
+| `SwifTube/Services/Services.swift` | SponsorBlock, DeArrow, Return YouTube Dislike, channel RSS, bounded concurrent helpers |
+| `SwifTube/Services/LibraryStore.swift` | Observable SQLite-backed subscriptions, history, playlists, search history and download records |
+| `SwifTube/Services/DownloadManager.swift` | yt-dlp discovery/installation, process management, progress parsing, ffmpeg-aware format selection |
+| `SwifTube/Services/CaptionParser.swift` | WebVTT to overlay cues |
+| `SwifTube/Player/PlayerController.swift` | `AVPlayer` lifecycle, resume, SponsorBlock, captions, Now Playing, PiP, history |
+| `SwifTube/Player/PlayerSurface.swift` | `AVPlayerLayer` host, custom scrub bar, control bar, player chrome, skip banner |
+| `SwifTube/Views/` | SwiftUI screens: Home, Search, Watch, Comments, Channel, Playlist, Library, Shorts, Downloads, Settings |
+| `SwifTubeTests/` | Swift Testing unit tests for parsers, filter encoding, HLS parsing, captions, caching, filters and SQLite persistence |
+
+### How playback works
+
+1. `InnerTubeClient` calls YouTube's `youtubei/v1/next` endpoint to load title, channel, description, chapters, related videos, comments tokens and playlist context.
+2. `StreamResolver` calls `youtubei/v1/player` as the visionOS client (`clientName: VISIONOS`), which returns an HLS master manifest that needs neither a PO token nor JavaScript signature solving. The master playlist is parsed for quality labels and stream markers. If visionOS fails, iOS is tried, then Android's progressive muxed format.
+3. `AVPlayer` plays the HLS manifest directly. Quality selection adjusts `preferredMaximumResolution` and `preferredPeakBitRate`; speed, captions, SponsorBlock and resume are layered on top.
+4. `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` expose the current item and media keys. `AVPictureInPictureController` is created for the active `AVPlayerLayer`.
+
+### Local data
+
+| Data | Location |
+| --- | --- |
+| SQLite database | `~/Library/Application Support/SwifTube/swiftube.sqlite3` |
+| Settings | `UserDefaults` (`com.tethgar.swiftube`), encoded as one versioned JSON blob |
+| Signed-in Google accounts | `~/Library/Application Support/SwifTube/account.json` (owner-only permissions; no Keychain access) |
+| Download folder | `~/Downloads/SwifTube` (configurable) |
+| HTTP/image cache | System `URLCache` plus an in-memory image dictionary |
+
+Without an account nothing in the library is uploaded anywhere; the only outbound requests are to YouTube, SponsorBlock/DeArrow, Return YouTube Dislike, and yt-dlp if you start a download. When signed in, the account's YouTube data (Home feed, subscriptions, playlists, likes, search history, watch history import and TV-sign-in reporting) is exchanged with YouTube only.
+
+### URL scheme
+
+SwifTube registers `swiftube://`:
+
+```
+swiftube://watch?v=VIDEO_ID
+swiftube://channel/CHANNEL_ID
+swiftube://playlist?list=PLAYLIST_ID
+swiftube://search?q=QUERY
+swiftube://account
+swiftube://shorts
+swiftube://subscriptions
+swiftube://history
+swiftube://playlists
+swiftube://downloads
+swiftube://settings?section=general|player|sponsorblock|filters|downloads|about
+```
+
+---
+
+## Scope and honest limitations
+
+SwifTube is a complete native viewing client, and it works fully **local-first and anonymous** without any account. Signing in with a Google account is optional. The following upstream Stream Tube features are **not** ported yet:
+
+- Comment posting, comment likes, live chat and posting to the community tab
+- Playing age-restricted or bot-check videos through the signed-in TV client as your account (signed-in *reporting* and account data work; playback still uses the anonymous HLS clients)
+- Hover-to-play thumbnail previews
+- Archived annotations and end-screen overlays
+- Cast over LAN
+- Music mode / Now Playing view for audio mixes
+- Multi-tab browsing with independent background playback
+- Import/export (NewPipe, FreeTube, OPML, YouTube CSV/Takeout)
+- In-app updater and tray/minimize-to-tray behavior (macOS menu bar extras are a future enhancement)
+
+Downloads require an external yt-dlp binary and are therefore optional; high-resolution merged downloads also need ffmpeg. YouTube's internal web endpoints and stream manifests change from time to time, so parser and client versions may need refreshing when YouTube changes them.
+
+The optional YouTube branding and dock icon are programmatic look-alikes drawn inside the app — no Google assets are bundled, the installed app remains SwifTube, and this is for personal use only. SwifTube is not affiliated with YouTube or Google.
+
+The original upstream README (Windows, Linux and Android) is preserved at [`UPSTREAM_README.md`](UPSTREAM_README.md). Upstream sources remain in `src/`, `Android/`, `vendor/`, `third_party/`, etc. and are untouched by the macOS build.
+
+---
+
+## Credits & license
+
+- **Stream Tube** by Avaneesh Inamdar and contributors — the original native Rust/GPUI desktop client and Android app, whose API strategy, parser behavior, SponsorBlock/DeArrow integration and local-first design directly informed this Swift rewrite.
+- **SponsorBlock**, **DeArrow**, and **Return YouTube Dislike** — community services used through their public APIs.
+- **yt-dlp** — optional external downloader.
+
+SwifTube is open source under the [MIT License](LICENSE), the same license as Stream Tube. This project is not affiliated with YouTube or Google.

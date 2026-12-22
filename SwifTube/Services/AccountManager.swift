@@ -1,0 +1,864 @@
+import AppKit
+import Foundation
+import Observation
+
+// MARK: - Credential storage
+
+protocol AccountCredentialStore {
+    func load() -> Data?
+    func save(_ data: Data)
+    func clear()
+}
+
+/// Stores the sign-in grants and browser sessions in a local JSON file under
+/// Application Support. Kept out of the Keychain so launching the app never
+/// triggers a Keychain access prompt.
+final class FileCredentialStore: AccountCredentialStore {
+    private let url: URL
+
+    init(url: URL? = nil) {
+        if let url {
+            self.url = url
+        } else {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+            self.url = support.appendingPathComponent("SwifTube", isDirectory: true)
+                .appendingPathComponent("account.json")
+        }
+    }
+
+    func load() -> Data? {
+        try? Data(contentsOf: url)
+    }
+
+    func save(_ data: Data) {
+        let directory = url.deletingLastPathComponent()
+        let fileManager = FileManager.default
+        if !fileManager.fileExists(atPath: directory.path) {
+            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+        }
+        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let temp = directory.appendingPathComponent(".account-\(UUID().uuidString).tmp")
+        guard fileManager.createFile(atPath: temp.path, contents: nil,
+                                     attributes: [.posixPermissions: 0o600]) else { return }
+        do {
+            let handle = try FileHandle(forWritingTo: temp)
+            do {
+                try handle.write(contentsOf: data)
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(url, withItemAt: temp)
+            } else {
+                try fileManager.moveItem(at: temp, to: url)
+            }
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            // A failed write leaves the previous session untouched; the next
+            // sign-in attempt will try again.
+            try? fileManager.removeItem(at: temp)
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+/// In-memory store used by tests.
+final class MemoryCredentialStore: AccountCredentialStore {
+    private var data: Data?
+    init(initial: Data? = nil) { data = initial }
+    func load() -> Data? { data }
+    func save(_ newData: Data) { data = newData }
+    func clear() { data = nil }
+}
+
+// MARK: - Account manager
+
+/// Google account support ported from upstream `src/api/auth.rs`: YouTube's TV
+/// device sign-in flow (youtube.com/activate) and an in-app browser sign-in
+/// that keeps a youtube.com web session, both persisted locally with refresh
+/// and multiple saved accounts, plus account feeds, subscriptions, likes,
+/// playlists and watch history.
+@MainActor
+@Observable
+final class AccountManager {
+    static let shared = AccountManager()
+
+    private static let subscriptionsRecordKey = "account_subscriptions"
+
+    // MARK: Observed UI state
+
+    private(set) var account: AccountInfo?
+    private(set) var otherAccounts: [AccountInfo] = []
+    var isSignInPresented = false
+    private(set) var deviceCode: DeviceCode?
+    private(set) var signInError: String?
+    private(set) var isStartingSignIn = false
+    private(set) var isWaitingForApproval = false
+    private(set) var isSyncing = false
+    private(set) var lastSyncSummary: String?
+
+    /// Called after a sign-in completes or the active account changes.
+    @ObservationIgnored var onAccountActivated: (() -> Void)?
+    /// Called when Google revoked the active grant and the account was signed out.
+    @ObservationIgnored var onSessionExpired: (() -> Void)?
+
+    @ObservationIgnored private var activeStored: StoredCredential?
+    @ObservationIgnored private var savedStored: [StoredCredential] = []
+    @ObservationIgnored private let credentials: AccountCredentialStore
+    @ObservationIgnored private var signInTask: Task<Void, Never>?
+    @ObservationIgnored private var signInAttempt = 0
+    @ObservationIgnored private let oauthSession: URLSession
+    @ObservationIgnored let networkSession: URLSession
+    private let client = InnerTubeClient.shared
+
+    private enum StoredCredential: Codable, Equatable {
+        case tv(StoredAccount)
+        case browser(BrowserAccount)
+
+        var account: AccountInfo {
+            switch self {
+            case .tv(let stored): return stored.account
+            case .browser(let browser): return browser.account
+            }
+        }
+    }
+
+    private struct PersistedState: Codable {
+        var active: StoredCredential?
+        var saved: [StoredCredential] = []
+    }
+
+    init(credentials: AccountCredentialStore = FileCredentialStore()) {
+        self.credentials = credentials
+        let oauth = URLSessionConfiguration.default
+        oauth.timeoutIntervalForRequest = 20
+        oauth.timeoutIntervalForResource = 40
+        oauth.httpCookieAcceptPolicy = .never
+        oauth.httpShouldSetCookies = false
+        oauthSession = URLSession(configuration: oauth)
+        let network = URLSessionConfiguration.default
+        network.timeoutIntervalForRequest = 20
+        network.timeoutIntervalForResource = 40
+        network.httpCookieAcceptPolicy = .never
+        network.httpShouldSetCookies = false
+        networkSession = URLSession(configuration: network)
+        loadPersisted()
+    }
+
+    var isSignedIn: Bool { account != nil }
+    var accountKey: String? { AccountParsing.accountKey(for: account) }
+
+    /// Identity of the credential behind the active account, used by
+    /// background work to drop results if the account changed in the meantime.
+    var activeIdentity: String? {
+        switch activeStored {
+        case .tv(let stored): return stored.refreshToken
+        case .browser(let browser): return AccountParsing.browserIdentity(browser)
+        case nil: return nil
+        }
+    }
+
+    private var activeTVAccount: StoredAccount? {
+        if case .tv(let stored) = activeStored { return stored }
+        return nil
+    }
+
+    // MARK: Persistence
+
+    private func loadPersisted() {
+        guard let data = credentials.load(),
+              let state = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
+        activeStored = state.active.flatMap(validCredential)
+        savedStored = state.saved.compactMap(validCredential)
+        publish()
+    }
+
+    private func validCredential(_ credential: StoredCredential) -> StoredCredential? {
+        switch credential {
+        case .tv(let stored):
+            return stored.refreshToken.isEmpty ? nil : credential
+        case .browser(let browser):
+            return browser.cookies.isEmpty || browser.account.name.isEmpty || !AccountParsing.hasBrowserLogin(browser.cookies)
+                ? nil : credential
+        }
+    }
+
+    private func persist() {
+        let state = PersistedState(active: activeStored, saved: savedStored)
+        if let data = try? JSONEncoder().encode(state) {
+            credentials.save(data)
+        } else {
+            credentials.clear()
+        }
+    }
+
+    private func publish() {
+        account = activeStored?.account
+        otherAccounts = savedStored.map(\.account)
+    }
+
+    // MARK: Sign-in
+
+    /// Opens the sign-in sheet, which lets the user choose between signing in
+    /// with a browser window or with YouTube's TV activation code.
+    func presentSignIn() {
+        isSignInPresented = true
+    }
+
+    /// Closes the sign-in sheet and abandons the pending attempt.
+    func dismissSignIn() {
+        cancelSignInAttempt()
+        isSignInPresented = false
+    }
+
+    /// Abandons a pending TV device-code attempt but leaves the sign-in sheet
+    /// open so the user can pick another sign-in method.
+    func cancelSignInAttempt() {
+        signInAttempt += 1
+        signInTask?.cancel()
+        signInTask = nil
+        deviceCode = nil
+        signInError = nil
+        isStartingSignIn = false
+        isWaitingForApproval = false
+    }
+
+    func startSignIn() {
+        signInTask?.cancel()
+        signInAttempt += 1
+        let attempt = signInAttempt
+        deviceCode = nil
+        signInError = nil
+        isStartingSignIn = true
+        isWaitingForApproval = false
+        signInTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let code = try await self.startLogin()
+                guard !Task.isCancelled, self.signInAttempt == attempt else { return }
+                self.deviceCode = code
+                self.isStartingSignIn = false
+                self.isWaitingForApproval = true
+                NSWorkspace.shared.open(code.signInURL)
+                await self.pollUntilApproved(code: code, attempt: attempt)
+            } catch {
+                guard !Task.isCancelled, self.signInAttempt == attempt else { return }
+                self.isStartingSignIn = false
+                self.isWaitingForApproval = false
+                self.signInError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Re-opens youtube.com/activate with the current code filled in.
+    func reopenActivationPage() {
+        if let code = deviceCode { NSWorkspace.shared.open(code.signInURL) }
+    }
+
+    private func pollUntilApproved(code: DeviceCode, attempt: Int) async {
+        var interval = TimeInterval(max(1, code.interval))
+        let deadline = Date().addingTimeInterval(TimeInterval(max(60, code.expiresIn)))
+        while !Task.isCancelled, signInAttempt == attempt, Date() < deadline {
+            try? await Task.sleep(for: .seconds(interval))
+            guard !Task.isCancelled, signInAttempt == attempt else { return }
+            do {
+                switch try await pollLogin(code) {
+                case .pending:
+                    continue
+                case .slowDown:
+                    interval += 5
+                case .approved(let grant):
+                    guard signInAttempt == attempt else { return }
+                    activate(grant.stored)
+                    isWaitingForApproval = false
+                    isSignInPresented = false
+                    deviceCode = nil
+                    signInTask = nil
+                    onAccountActivated?()
+                    return
+                }
+            } catch let error as APIError {
+                // A definite answer from Google: the attempt is over.
+                guard !Task.isCancelled, signInAttempt == attempt else { return }
+                isWaitingForApproval = false
+                signInError = error.localizedDescription
+                return
+            } catch {
+                // Transient network trouble (offline, timeout, dropped
+                // connection): the code is still valid, keep polling until the
+                // deadline instead of ending the sign-in.
+                guard !Task.isCancelled, signInAttempt == attempt else { return }
+                continue
+            }
+        }
+        if signInAttempt == attempt, isWaitingForApproval {
+            isWaitingForApproval = false
+            signInError = "The code expired. Try again."
+        }
+    }
+
+    private func oauthPost(_ path: String, body: [String: Any]) async throws -> (Int, JSONValue) {
+        guard let url = URL(string: "https://www.youtube.com/o/oauth2/\(path)") else { throw APIError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(AccountParsing.tvUserAgent, forHTTPHeaderField: "User-Agent")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await oauthSession.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let value = (try? JSONValue.parse(data)) ?? .null
+        return (status, value)
+    }
+
+    /// Step 1: get a code for the user to approve at youtube.com/activate.
+    func startLogin() async throws -> DeviceCode {
+        let deviceID = (0..<32).map { _ in String(format: "%x", Int.random(in: 0..<16)) }.joined()
+        let (_, value) = try await oauthPost("device/code", body: [
+            "client_id": AccountParsing.clientID,
+            "scope": AccountParsing.scope,
+            "device_id": deviceID,
+            "device_model": "ytlr::",
+        ])
+        guard let code = AccountParsing.parseDeviceCode(value) else {
+            if let error = value["error"]?.stringValue {
+                throw APIError.message("Sign-in failed: \(error)")
+            }
+            throw APIError.message("Sign-in failed: YouTube did not return a sign-in code.")
+        }
+        return code
+    }
+
+    /// Step 2: poll until the user has approved the code. The grant stays
+    /// inactive until the caller accepts it.
+    func pollLogin(_ code: DeviceCode) async throws -> LoginPollResult {
+        let (status, value) = try await oauthPost("token", body: [
+            "client_id": AccountParsing.clientID,
+            "client_secret": AccountParsing.clientSecret,
+            "code": code.deviceCode,
+            "grant_type": "http://oauth.net/grant_type/device/1.0",
+        ])
+        // Server-side trouble (rate limiting, temporary 5xx): not a final
+        // answer from Google, so surface it as a transient network error and
+        // keep the polling loop alive.
+        if status == 429 || (500...599).contains(status) {
+            throw URLError(.badServerResponse)
+        }
+        if let outcome = AccountParsing.parsePollOutcome(value) {
+            switch outcome {
+            case .pending: return .pending
+            case .slowDown: return .slowDown
+            case .expired: throw APIError.message("The code expired. Try again.")
+            case .accessDenied: throw APIError.message("Sign-in was cancelled.")
+            case .failed(let reason): throw APIError.message("Sign-in failed: \(reason)")
+            }
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        guard let tokens = AccountParsing.parseTokens(value, now: now) else {
+            throw APIError.message("Sign-in failed: no refresh token")
+        }
+        let account = (try? await fetchAccount(accessToken: tokens.accessToken))
+            ?? AccountInfo(name: "YouTube account", handle: nil, avatar: nil)
+        return .approved(LoginGrant(accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
+                                    expiresAt: tokens.expiresAt, account: account))
+    }
+
+    /// Validates the cookies from the browser sign-in window and makes that
+    /// account active. The web session is persisted with the account so the
+    /// sign-in survives app restarts.
+    func completeBrowserSignIn(cookies: [String: String]) async throws -> AccountInfo {
+        guard isSignInPresented else { throw APIError.message("Sign-in was cancelled.") }
+        guard AccountParsing.hasBrowserLogin(cookies) else {
+            throw APIError.message("Sign-in isn't complete yet. Sign in to YouTube in the window, then choose Connect.")
+        }
+        let response = try await webCall("account/account_menu", body: [:], cookies: cookies)
+        guard isSignInPresented else { throw APIError.message("Sign-in was cancelled.") }
+        guard let info = AccountParsing.parseWebAccountInfo(response) else {
+            throw APIError.message("YouTube didn't accept the browser session.")
+        }
+        signInAttempt += 1
+        signInTask?.cancel()
+        signInTask = nil
+        deviceCode = nil
+        signInError = nil
+        isStartingSignIn = false
+        isWaitingForApproval = false
+        activate(BrowserAccount(cookies: cookies, account: info))
+        isSignInPresented = false
+        onAccountActivated?()
+        return info
+    }
+
+    // MARK: Managing accounts
+
+    /// Makes `next` the active account; the one it replaces stays signed in on
+    /// the device so it can be switched back to without signing in again.
+    func activate(_ next: StoredAccount) {
+        activateCredential(.tv(next))
+    }
+
+    func activate(_ next: BrowserAccount) {
+        activateCredential(.browser(next))
+    }
+
+    func activate(_ grant: LoginGrant) {
+        activate(grant.stored)
+        onAccountActivated?()
+    }
+
+    private func activateCredential(_ next: StoredCredential) {
+        savedStored.removeAll { sameCredential($0, next) }
+        if let previous = activeStored, !sameCredential(previous, next) {
+            savedStored.insert(previous, at: 0)
+        }
+        activeStored = next
+        persist()
+        publish()
+    }
+
+    private func sameCredential(_ a: StoredCredential, _ b: StoredCredential) -> Bool {
+        switch (a, b) {
+        case (.tv(let x), .tv(let y)):
+            return AccountParsing.sameAccount(x, y)
+        case (.browser(let x), .browser(let y)):
+            if let xSapisid = x.cookies["SAPISID"], !xSapisid.isEmpty, xSapisid == y.cookies["SAPISID"] { return true }
+            return AccountParsing.sameAccountInfo(x.account, y.account)
+        default:
+            return false
+        }
+    }
+
+    func switchAccount(to index: Int) {
+        guard savedStored.indices.contains(index) else { return }
+        let next = savedStored.remove(at: index)
+        activateCredential(next)
+        onAccountActivated?()
+    }
+
+    /// Signs every account out of this device, like youtube.com's "Sign out".
+    func signOut() {
+        activeStored = nil
+        savedStored = []
+        persist()
+        publish()
+    }
+
+    private func revokeActive() {
+        guard activeStored != nil else { return }
+        activeStored = nil
+        persist()
+        publish()
+        onSessionExpired?()
+    }
+
+    // MARK: Tokens & API clients
+
+    /// A valid TV access token, refreshed when near expiry. Returns nil for
+    /// browser-session accounts, when signed out, or when Google revoked the
+    /// grant (which clears the account).
+    func accessToken() async -> String? {
+        guard let current = activeTVAccount else { return nil }
+        let now = Int(Date().timeIntervalSince1970)
+        if current.expiresAt > now, !current.accessToken.isEmpty { return current.accessToken }
+        return await refreshAccessToken(for: current)
+    }
+
+    private func refreshAccessToken(for session: StoredAccount) async -> String? {
+        guard let (status, value) = try? await oauthPost("token", body: [
+            "client_id": AccountParsing.clientID,
+            "client_secret": AccountParsing.clientSecret,
+            "refresh_token": session.refreshToken,
+            "grant_type": "refresh_token",
+        ]) else { return nil }
+        if let token = value["access_token"]?.stringValue, !token.isEmpty {
+            guard var active = activeTVAccount, active.refreshToken == session.refreshToken else { return nil }
+            let expiresIn = value["expires_in"]?.intValue ?? 3600
+            active.accessToken = token
+            active.expiresAt = Int(Date().timeIntervalSince1970) + expiresIn - 60
+            activeStored = .tv(active)
+            persist()
+            return token
+        }
+        // The grant was revoked from the Google account page.
+        if status == 400 || status == 401, activeTVAccount?.refreshToken == session.refreshToken {
+            revokeActive()
+        }
+        return nil
+    }
+
+    private func tvContext() -> [String: Any] {
+        ["client": ["clientName": "TVHTML5", "clientVersion": AccountParsing.tvVersion, "hl": client.language, "gl": client.region]]
+    }
+
+    /// Authorized call to the TV Innertube client for the active account.
+    func tvCall(_ endpoint: String, body: [String: Any]) async throws -> JSONValue {
+        guard let token = await accessToken() else { throw APIError.message("Not signed in.") }
+        return try await tvCall(endpoint, body: body, token: token)
+    }
+
+    private func tvCall(_ endpoint: String, body: [String: Any], token: String) async throws -> JSONValue {
+        var payload = body
+        payload["context"] = tvContext()
+        let headers = [
+            "User-Agent": AccountParsing.tvUserAgent,
+            "Authorization": "Bearer \(token)",
+            "X-YouTube-Client-Name": "7",
+            "X-YouTube-Client-Version": AccountParsing.tvVersion,
+            "Origin": "https://www.youtube.com",
+        ]
+        return try await client.post(endpoint: endpoint, payload: payload, headers: headers)
+    }
+
+    /// Authorized call to the web Innertube client using the browser session's cookies.
+    /// Uses the cookie-isolated session so browser accounts never leak cookies
+    /// into the anonymous client or each other.
+    private func webCall(_ endpoint: String, body: [String: Any], cookies: [String: String]) async throws -> JSONValue {
+        try await client.call(endpoint, body: body, headers: AccountParsing.webAuthHeaders(cookies: cookies),
+                              session: networkSession)
+    }
+
+    /// Calls `endpoint` with whichever credential is active: the TV OAuth
+    /// bearer or the browser session cookies.
+    private func authorizedCall(_ endpoint: String, body: [String: Any]) async throws -> JSONValue {
+        guard let credential = activeStored else { throw APIError.message("Not signed in.") }
+        switch credential {
+        case .tv:
+            guard let token = await accessToken() else { throw APIError.message("Not signed in.") }
+            return try await tvCall(endpoint, body: body, token: token)
+        case .browser(let browser):
+            return try await webCall(endpoint, body: body, cookies: browser.cookies)
+        }
+    }
+
+    /// Account profile from `account/accounts_list`.
+    func fetchAccount(accessToken: String) async throws -> AccountInfo {
+        let response = try await tvCall("account/accounts_list", body: ["accountReadMask": ["returnOwner": true]], token: accessToken)
+        return AccountParsing.parseAccountInfo(response)
+    }
+
+    /// Refreshes the active account's profile (name, handle, avatar).
+    func refreshProfile() async {
+        guard let identity = activeIdentity, let credential = activeStored else { return }
+        let info: AccountInfo?
+        switch credential {
+        case .tv:
+            guard let token = await accessToken() else { return }
+            info = try? await fetchAccount(accessToken: token)
+        case .browser(let browser):
+            let response = try? await webCall("account/account_menu", body: [:], cookies: browser.cookies)
+            info = response.flatMap { AccountParsing.parseWebAccountInfo($0) }
+        }
+        guard let info, activeIdentity == identity, let current = activeStored else { return }
+        switch current {
+        case .tv(var stored):
+            guard stored.account != info else { return }
+            stored.account = info
+            activeStored = .tv(stored)
+        case .browser(var browser):
+            guard browser.account != info else { return }
+            browser.account = info
+            activeStored = .browser(browser)
+        }
+        persist()
+        publish()
+    }
+
+    // MARK: Feeds
+
+    /// The signed-in user's personal home feed (YouTube's own recommendations).
+    func homeFeed() async throws -> FeedPage {
+        let response = try await authorizedCall("browse", body: ["browseId": "FEwhat_to_watch"])
+        return videosOnly(InnerTubeParser.collectItems(response))
+    }
+
+    /// The signed-in user's subscriptions feed.
+    func subscriptionsFeed() async throws -> FeedPage {
+        let response = try await authorizedCall("browse", body: ["browseId": "FEsubscriptions"])
+        return videosOnly(InnerTubeParser.collectItems(response))
+    }
+
+    /// TV feeds are videos only, deduplicated, in feed order (like upstream `videos()`).
+    private func videosOnly(_ page: FeedPage) -> FeedPage {
+        var seen = Set<String>()
+        var out = page
+        out.items = page.items.compactMap { item -> FeedItem? in
+            guard let video = item.video, seen.insert(video.id).inserted else { return nil }
+            return .video(video)
+        }
+        return out
+    }
+
+    func browseContinue(_ token: String) async throws -> FeedPage {
+        let response = try await authorizedCall("browse", body: ["continuation": token])
+        return InnerTubeParser.collectItems(response)
+    }
+
+    /// Channels the account is subscribed to (tabs of the TV subscriptions
+    /// page, or the web subscriptions list for browser sessions).
+    func subscribedChannels() async throws -> [ChannelItem] {
+        guard let credential = activeStored else { return [] }
+        switch credential {
+        case .tv:
+            let response = try await authorizedCall("browse", body: ["browseId": "FEsubscriptions"])
+            return AccountParsing.parseSubscribedChannels(response)
+        case .browser:
+            let response = try await authorizedCall("browse", body: ["browseId": "FEchannels"])
+            if response.pointer("/responseContext/mainAppWebResponseContext/loggedOut")?.boolValue == true {
+                throw APIError.message("Your browser session expired. Sign in again to sync subscriptions.")
+            }
+            return InnerTubeParser.collectItems(response).items.compactMap { item in
+                if case .channel(let channel) = item { return channel }
+                return nil
+            }
+        }
+    }
+
+    // MARK: Subscriptions, likes
+
+    func subscribe(channelID: String, on: Bool, library: LibraryStore) async throws {
+        let identity = activeIdentity
+        let key = accountKey
+        _ = try await authorizedCall(on ? "subscription/subscribe" : "subscription/unsubscribe", body: ["channelIds": [channelID]])
+        // The account may have changed while the request was in flight: don't
+        // record the change against another account.
+        guard let identity, activeIdentity == identity, accountKey == key else { return }
+        noteAccountSubscription(channelID, on: on, library: library)
+    }
+
+    func like(videoID: String, kind: LikeKind) async throws {
+        _ = try await authorizedCall("like/\(kind.rawValue)", body: ["target": ["videoId": videoID]])
+    }
+
+    /// Copies the account's subscriptions into the local list.
+    func syncSubscriptions(into library: LibraryStore) async -> (added: Int, removed: Int)? {
+        guard let identity = activeIdentity else { return nil }
+        return await syncSubscriptions(into: library, identity: identity)
+    }
+
+    private func syncSubscriptions(into library: LibraryStore, identity: String) async -> (added: Int, removed: Int)? {
+        guard isSignedIn, activeIdentity == identity, let key = accountKey else { return nil }
+        guard let channels = try? await subscribedChannels() else { return nil }
+        // The account may have been switched or signed out while the request
+        // was in flight: never write another account's channels or record.
+        guard activeIdentity == identity, accountKey == key else { return nil }
+        var seenChannelIDs = Set<String>()
+        let uniqueChannels = channels.filter { seenChannelIDs.insert($0.id).inserted }
+        let ids = uniqueChannels.map(\.id)
+        let subscribed = Set(library.subscriptions.map(\.channelID))
+        let previous = library.accountSubscriptions()
+        let plan = AccountParsing.planAccountSwitch(previous: previous, account: key, current: ids, subscribed: { subscribed.contains($0) })
+        let added = Set(ids).subtracting(subscribed).count
+        library.applySubscriptionChanges(
+            remove: plan.remove,
+            upsert: uniqueChannels.map { (channelID: $0.id, name: $0.name, avatar: $0.avatar) }
+        )
+        library.saveAccountSubscriptions(plan.record)
+        return (added, plan.remove.count)
+    }
+
+    /// Keeps the account's record in step with a subscribe/unsubscribe made in the app.
+    func noteAccountSubscription(_ channelID: String, on: Bool, library: LibraryStore) {
+        guard let key = accountKey else { return }
+        var record = library.accountSubscriptions().flatMap { $0.account == key ? $0 : nil }
+            ?? AccountSubscriptionsRecord(account: key, channels: [], local: [])
+        record.channels.removeAll { $0 == channelID }
+        record.local.removeAll { $0 == channelID }
+        if on { record.channels.append(channelID) }
+        library.saveAccountSubscriptions(record)
+    }
+
+    // MARK: Search history
+
+    /// Brings the account's recent searches (made on the phone, TV or web) into
+    /// the local search history. YouTube offers them as the suggestions for an
+    /// empty query when the request is signed in; signed out the list is empty.
+    func syncSearchHistory(into library: LibraryStore) async -> Int {
+        guard let identity = activeIdentity else { return 0 }
+        return await syncSearchHistory(into: library, identity: identity)
+    }
+
+    private func syncSearchHistory(into library: LibraryStore, identity: String) async -> Int {
+        guard isSignedIn, activeIdentity == identity, let credential = activeStored else { return 0 }
+        let hl = client.language.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? client.language
+        var request: URLRequest
+        switch credential {
+        case .tv:
+            guard let token = await accessToken() else { return 0 }
+            guard let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube-lr&ds=yt&xhr=t&q=&hl=\(hl)") else { return 0 }
+            request = URLRequest(url: url)
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue(AccountParsing.tvUserAgent, forHTTPHeaderField: "User-Agent")
+        case .browser(let browser):
+            guard let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&xhr=t&q=&hl=\(hl)") else { return 0 }
+            request = URLRequest(url: url)
+            request.setValue(AccountParsing.cookieHeader(browser.cookies), forHTTPHeaderField: "Cookie")
+            request.setValue(InnerTubeClient.browserUA, forHTTPHeaderField: "User-Agent")
+        }
+        guard activeIdentity == identity else { return 0 }
+        guard let (data, response) = try? await networkSession.data(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+              let text = String(data: data, encoding: .utf8) else { return 0 }
+        guard activeIdentity == identity else { return 0 }
+        let queries = AccountParsing.parseSuggestedSearchesResponse(text)
+        guard !queries.isEmpty else { return 0 }
+        return library.mergeRemoteSearchHistory(queries)
+    }
+
+    // MARK: Account playlists
+
+    /// The signed-in account's playlists (own and saved), incl. Watch later and Liked.
+    func myPlaylists() async throws -> [PlaylistItem] {
+        let response = try await authorizedCall("browse", body: ["browseId": "FEplaylist_aggregation"])
+        return AccountParsing.parseAccountPlaylists(response)
+    }
+
+    /// A playlist as the signed-in account sees it (works for private/unlisted ones).
+    func playlist(id: String) async throws -> PlaylistPage {
+        let response = try await authorizedCall("browse", body: ["browseId": "VL\(id)"])
+        return AccountParsing.parseAccountPlaylistPage(response, playlistID: id)
+    }
+
+    func addToAccountPlaylist(playlistID: String, videoID: String) async throws {
+        try await editPlaylist(playlistID, actions: [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]])
+    }
+
+    func removeFromAccountPlaylist(playlistID: String, videoID: String) async throws {
+        try await editPlaylist(playlistID, actions: [["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": videoID]])
+    }
+
+    private func editPlaylist(_ playlistID: String, actions: [[String: Any]]) async throws {
+        let response = try await authorizedCall("browse/edit_playlist", body: ["playlistId": playlistID, "actions": actions])
+        if let status = response["status"]?.stringValue, status != "STATUS_SUCCEEDED" {
+            throw APIError.message("Could not update the playlist (\(status)).")
+        }
+    }
+
+    /// Which of the account's playlists already hold `video_id` (the save dialog).
+    func playlistsContaining(videoID: String) async throws -> [String: Bool] {
+        let response = try await authorizedCall("playlist/get_add_to_playlist", body: ["videoIds": [videoID]])
+        return AccountParsing.parsePlaylistsContaining(response)
+    }
+
+    // MARK: Watch history
+
+    /// Imports the account's YouTube watch history into the local history.
+    /// Entries already in the local history keep their local position.
+    func importWatchHistory(into library: LibraryStore, includeOlder: Bool = true) async -> Int {
+        guard let identity = activeIdentity else { return 0 }
+        return await importWatchHistory(into: library, identity: identity, includeOlder: includeOlder)
+    }
+
+    private func importWatchHistory(into library: LibraryStore, identity: String, includeOlder: Bool) async -> Int {
+        guard isSignedIn, activeIdentity == identity else { return 0 }
+        var requestedIDs = Set<String>()
+        var allFresh: [RemoteHistoryEntry] = []
+        var continuation: String?
+        for pageIndex in 0..<(includeOlder ? 3 : 1) {
+            guard !Task.isCancelled else { break }
+            let body: [String: Any] = continuation.map { ["continuation": $0] } ?? ["browseId": "FEhistory"]
+            guard let response = try? await authorizedCall("browse", body: body) else { break }
+            guard activeIdentity == identity else { return 0 }
+            if response.pointer("/responseContext/mainAppWebResponseContext/loggedOut")?.boolValue == true { break }
+            let page = AccountParsing.parseHistoryPage(response)
+            let fresh = page.entries.filter { requestedIDs.insert($0.video.id).inserted }
+            allFresh.append(contentsOf: fresh)
+            guard let next = page.continuation, next != continuation else { break }
+            continuation = next
+            if pageIndex == 0, fresh.isEmpty { break }
+        }
+        guard !allFresh.isEmpty, activeIdentity == identity else { return 0 }
+        return library.mergeRemoteHistory(allFresh, importedAt: Int(Date().timeIntervalSince1970))
+    }
+
+    /// The TV client's player response for a video, as the account. Carries the
+    /// `playbackTracking` URLs that watch history is reported to.
+    func tvPlaybackPlayerResponse(videoID: String, token: String) async throws -> JSONValue {
+        let payload: [String: Any] = [
+            "videoId": videoID,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": ["client": [
+                "clientName": "TVHTML5",
+                "clientVersion": AccountParsing.tvPlaybackVersion,
+                "deviceMake": "Samsung",
+                "deviceModel": "UKS9800",
+                "osName": "Tizen",
+                "osVersion": "2.4.0",
+                "userAgent": AccountParsing.tvPlaybackUserAgent,
+                "hl": client.language,
+                "gl": client.region,
+            ]],
+        ]
+        let headers = [
+            "User-Agent": AccountParsing.tvPlaybackUserAgent,
+            "Authorization": "Bearer \(token)",
+            "X-YouTube-Client-Name": "7",
+            "X-YouTube-Client-Version": AccountParsing.tvPlaybackVersion,
+            "Origin": "https://www.youtube.com",
+        ]
+        return try await client.post(endpoint: "player", payload: payload, headers: headers)
+    }
+
+    // MARK: Sync orchestration
+
+    @ObservationIgnored private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Pulls the account's subscriptions, searches and watch history into the
+    /// local library. Called after sign-in, after switching accounts, and on a
+    /// manual refresh. Concurrent requests are coalesced: callers wait for a
+    /// run of the currently active account, and an account switch in the
+    /// middle of a run is detected, the stale results dropped, and the run
+    /// repeated for the new account.
+    func syncEverything(into library: LibraryStore, settings: AppSettingsData) async {
+        guard isSignedIn else { return }
+        if isSyncing {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                syncWaiters.append(continuation)
+            }
+            return
+        }
+        isSyncing = true
+        lastSyncSummary = nil
+        var attempts = 0
+        while attempts < 8 {
+            attempts += 1
+            guard let identity = activeIdentity else { break }
+            let summary = await runSync(identity: identity, into: library, settings: settings)
+            // Account switched or signed out while syncing: results for the
+            // previous identity were dropped, run again for the new one.
+            if activeIdentity != identity { continue }
+            lastSyncSummary = summary
+            break
+        }
+        isSyncing = false
+        let waiters = syncWaiters
+        syncWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func runSync(identity: String, into library: LibraryStore, settings: AppSettingsData) async -> String {
+        let subs = await syncSubscriptions(into: library, identity: identity)
+        guard activeIdentity == identity else { return "" }
+        var searches = 0
+        if settings.searchHistoryEnabled {
+            searches = await syncSearchHistory(into: library, identity: identity)
+        }
+        guard activeIdentity == identity else { return "" }
+        let history = await importWatchHistory(into: library, identity: identity, includeOlder: true)
+        guard activeIdentity == identity else { return "" }
+        var parts: [String] = []
+        if let subs {
+            if subs.added > 0 { parts.append("\(subs.added) subscription\(subs.added == 1 ? "" : "s") added") }
+            if subs.removed > 0 { parts.append("\(subs.removed) removed") }
+        }
+        if searches > 0 { parts.append("\(searches) recent search\(searches == 1 ? "" : "es")") }
+        if history > 0 { parts.append("\(history) history entr\(history == 1 ? "y" : "ies")") }
+        return parts.isEmpty ? "Account is up to date" : parts.joined(separator: ", ")
+    }
+}

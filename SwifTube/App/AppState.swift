@@ -1,0 +1,517 @@
+import AppKit
+import Foundation
+import Observation
+import SwiftUI
+
+enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
+    case general, player, sponsorblock, filters, downloads, about
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .general: return "General"
+        case .player: return "Player"
+        case .sponsorblock: return "SponsorBlock & DeArrow"
+        case .filters: return "Content Filters"
+        case .downloads: return "Downloads"
+        case .about: return "About"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .player: return "play.circle"
+        case .sponsorblock: return "checkmark.shield"
+        case .filters: return "line.3.horizontal.decrease.circle"
+        case .downloads: return "arrow.down.circle"
+        case .about: return "info.circle"
+        }
+    }
+}
+
+enum Route: Hashable {
+    case home
+    case explore(ExploreCategory)
+    case shorts
+    case subscriptions
+    case history
+    case playlists
+    case localPlaylist(Int64)
+    case downloads
+    case settings(SettingsSection)
+    case watch(videoID: String, playlistID: String? = nil, start: Double? = nil)
+    case channel(channelID: String)
+    case remotePlaylist(playlistID: String)
+    case search(query: String)
+}
+
+extension Notification.Name {
+    static let focusSearch = Notification.Name("SwifTube.focusSearch")
+    static let dismissSearchFocus = Notification.Name("SwifTube.dismissSearchFocus")
+}
+
+struct ToastMessage: Identifiable, Equatable {
+    enum Style { case info, success, error }
+    let id = UUID()
+    var message: String
+    var style: Style = .info
+}
+
+@MainActor
+@Observable
+final class AppState {
+    let settings: AppSettings
+    let library: LibraryStore
+    let client: InnerTubeClient
+    let player: PlayerController
+    let downloads: DownloadManager
+
+    var path: [Route] = []
+    var forwardStack: [Route] = []
+    var searchText = ""
+    var sidebarVisible = true
+    var isFullscreenPlayer = false
+    var isMiniPlayerActive = false
+    var refreshID = 0
+    /// Bumped by the manual refresh button on the Home screen so it fetches a
+    /// fresh batch of recommendations instead of re-reading the same first page.
+    var homeRecommendationsRefreshID = 0
+    /// Bumped when DeArrow data is cleared so visible cards re-run lookups
+    /// without reloading whole feeds.
+    var deArrowRefreshID = 0
+    var toast: ToastMessage?
+    var saveSheetVideo: VideoItem?
+    private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var subscriptionChangesInFlight: Set<String> = []
+
+    var account: AccountManager { AccountManager.shared }
+
+    var route: Route { path.last ?? .home }
+    var canGoBack: Bool { !path.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
+    init() {
+        let settings = AppSettings()
+        let library = LibraryStore()
+        self.settings = settings
+        self.library = library
+        self.client = InnerTubeClient.shared
+        self.player = PlayerController(settings: settings, library: library)
+        self.downloads = DownloadManager(settings: settings, library: library)
+
+        client.updateLocale(language: settings.data.language, region: settings.data.region)
+        StreamResolver.shared.updateLocale(language: settings.data.language, region: settings.data.region)
+
+        switch settings.data.startPage {
+        case "subscriptions": path = [.subscriptions]
+        case "history": path = [.history]
+        case "playlists": path = [.playlists]
+        default: path = [.home]
+        }
+
+        player.onAutoplayEnd = { [weak self] in self?.advanceAfterEnd() }
+        player.onRemoteNext = { [weak self] in self?.playNext() }
+        player.onRemotePrevious = { [weak self] in self?.playPrevious() }
+        player.onToast = { [weak self] message in self?.showToast(message) }
+        player.onRequestRestorePlayerUI = { [weak self] in self?.restorePlayerFromPictureInPicture() ?? false }
+        AccountManager.shared.onAccountActivated = { [weak self] in self?.handleAccountActivated() }
+        AccountManager.shared.onSessionExpired = { [weak self] in self?.handleSessionExpired() }
+    }
+
+    // MARK: - Account
+
+    private func handleAccountActivated() {
+        guard let info = account.account else { return }
+        showToast("Signed in as \(info.name)", style: .success)
+        syncAccount(announce: true)
+    }
+
+    private func handleSessionExpired() {
+        refreshID += 1
+        showToast("Your YouTube sign-in expired. Sign in again to keep syncing.", style: .error)
+    }
+
+    /// Pulls the account's subscriptions, recent searches and watch history
+    /// into the local library and refreshes the feeds. Concurrent calls are
+    /// coalesced by `AccountManager.syncEverything`.
+    func syncAccount(announce: Bool = false) {
+        guard account.isSignedIn else { return }
+        let library = self.library
+        let settings = self.settings.data
+        Task { [weak self] in
+            await AccountManager.shared.syncEverything(into: library, settings: settings)
+            guard let self, self.account.isSignedIn else { return }
+            self.refreshID += 1
+            if announce, let summary = AccountManager.shared.lastSyncSummary, !summary.isEmpty {
+                self.showToast(summary, style: .success)
+            }
+        }
+    }
+
+    func signOutAccount() {
+        account.signOut()
+        Task { await BrowserLoginSupport.clearWebsiteData() }
+        refreshID += 1
+        showToast("Signed out of YouTube")
+    }
+
+    /// Subscribes or unsubscribes, on the YouTube account when signed in, and
+    /// always in the local list. Returns whether the channel is now subscribed.
+    @discardableResult
+    func toggleSubscription(channelID: String, name: String, avatar: String?) async -> Bool {
+        // Ignore overlapping taps while a change for this channel is in flight.
+        guard !subscriptionChangesInFlight.contains(channelID) else { return library.isSubscribed(channelID) }
+        subscriptionChangesInFlight.insert(channelID)
+        defer { subscriptionChangesInFlight.remove(channelID) }
+        let wasSubscribed = library.isSubscribed(channelID)
+        let nowSubscribed = library.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
+        if account.isSignedIn {
+            do {
+                try await account.subscribe(channelID: channelID, on: nowSubscribed, library: library)
+            } catch {
+                // Keep the local list in step with the account.
+                if library.isSubscribed(channelID) == nowSubscribed {
+                    library.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
+                }
+                showToast("YouTube did not accept the subscription change: \(error.localizedDescription)", style: .error)
+                return wasSubscribed
+            }
+        }
+        return nowSubscribed
+    }
+
+    /// The PiP window's "back to window" control was used: bring SwifTube and
+    /// its window to the front (the window may be on another desktop Space or
+    /// behind other apps) and show the watch page if the user navigated away.
+    /// Returns false when there is no window to restore (for example closed).
+    @discardableResult
+    private func restorePlayerFromPictureInPicture() -> Bool {
+        NSApp.activate()
+        guard let window = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) ?? NSApp.mainWindow else { return false }
+        window.makeKeyAndOrderFront(nil)
+        if let videoID = player.videoID, !(route.isWatchRoute || route.isShortsRoute) {
+            push(.watch(videoID: videoID, playlistID: player.playlistID))
+        }
+        return true
+    }
+
+    // MARK: - Locale
+
+    func applyLocale() {
+        client.updateLocale(language: settings.data.language, region: settings.data.region)
+        StreamResolver.shared.updateLocale(language: settings.data.language, region: settings.data.region)
+    }
+
+    // MARK: - Navigation
+
+    private func playerWillLeave(_ newRoute: Route) {
+        let old = route
+        let leavingWatch = old.isWatchRoute && !newRoute.isWatchRoute
+        let leavingShorts = old.isShortsRoute && !newRoute.isShortsRoute
+        if (leavingWatch || leavingShorts) && player.videoID != nil {
+            // Like YouTube, a loaded watch-page video shrinks into the mini
+            // player instead of stopping: paused videos stay paused and
+            // continuable, playing videos keep playing in the corner.
+            if leavingWatch, player.canContinueInMiniPlayer {
+                isMiniPlayerActive = true
+            } else if !isMiniPlayerActive {
+                player.stop(keepPictureInPicture: player.isPiPActive)
+            }
+        }
+        if newRoute.isWatchRoute || newRoute.isShortsRoute {
+            isFullscreenPlayer = false
+            // Opening the player page takes over from the floating mini player.
+            isMiniPlayerActive = false
+        }
+    }
+
+    // MARK: - Mini player
+
+    /// Shrinks the current video into the floating mini player and leaves the
+    /// watch page, like YouTube's miniplayer (I).
+    func enterMiniPlayer() {
+        guard player.videoID != nil, !isMiniPlayerActive else { return }
+        isFullscreenPlayer = false
+        isMiniPlayerActive = true
+        if route.isWatchRoute || route.isShortsRoute {
+            if canGoBack {
+                back()
+            } else {
+                goRoot(.home)
+            }
+        }
+    }
+
+    /// Opens the mini player's video back on the watch page.
+    func expandMiniPlayer() {
+        guard let videoID = player.videoID else {
+            isMiniPlayerActive = false
+            return
+        }
+        isMiniPlayerActive = false
+        push(.watch(videoID: videoID, playlistID: player.playlistID))
+    }
+
+    /// Closes the mini player and stops its playback.
+    func closeMiniPlayer() {
+        isMiniPlayerActive = false
+        player.stop()
+    }
+
+    func push(_ route: Route) {
+        playerWillLeave(route)
+        forwardStack.removeAll()
+        if path.count > 100 { path.removeFirst(path.count - 100) }
+        path.append(route)
+    }
+
+    func replaceTop(_ route: Route) {
+        playerWillLeave(route)
+        if path.isEmpty { path = [route] } else { path[path.count - 1] = route }
+    }
+
+    func goRoot(_ route: Route) {
+        playerWillLeave(route)
+        forwardStack.removeAll()
+        path = [route]
+        isFullscreenPlayer = false
+    }
+
+    func back() {
+        guard let current = path.last else { return }
+        let target: Route = path.count >= 2 ? path[path.count - 2] : .home
+        playerWillLeave(target)
+        path.removeLast()
+        forwardStack.append(current)
+        isFullscreenPlayer = false
+    }
+
+    func forward() {
+        guard let next = forwardStack.popLast() else { return }
+        playerWillLeave(next)
+        path.append(next)
+    }
+
+    func reload() {
+        if route == .home {
+            homeRecommendationsRefreshID += 1
+        } else {
+            refreshID += 1
+            if route.isWatchRoute {
+                player.refreshRecommendations()
+            }
+        }
+    }
+
+    // MARK: - Opening things
+
+    func openVideo(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
+        push(.watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start))
+    }
+
+    func openChannel(_ channelID: String) {
+        guard !channelID.isEmpty else { return }
+        push(.channel(channelID: channelID))
+    }
+
+    func openPlaylist(_ playlistID: String) {
+        guard !playlistID.isEmpty else { return }
+        push(.remotePlaylist(playlistID: playlistID))
+    }
+
+    /// Handles Enter in the top bar. A YouTube URL or video id opens directly,
+    /// anything else becomes a search. Returns true if a navigation happened.
+    @discardableResult
+    func handleSearchSubmit(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        if let resolved = InnerTubeParser.parseYouTubeURL(text) {
+            openResolved(resolved)
+            return true
+        }
+        if text.lowercased().contains("youtu"), let url = URL(string: text), url.scheme?.hasPrefix("http") == true {
+            Task {
+                do {
+                    let resolved = try await client.resolveURL(text)
+                    openResolved(resolved)
+                } catch {
+                    showToast(error.localizedDescription, style: .error)
+                }
+            }
+            return true
+        }
+        let query = text
+        if settings.data.searchHistoryEnabled { library.addSearch(query) }
+        push(.search(query: query))
+        return true
+    }
+
+    func openResolved(_ resolved: InnerTubeParser.ResolvedURL) {
+        switch resolved {
+        case .video(let id): push(.watch(videoID: id))
+        case .videoInPlaylist(let videoID, let playlistID): push(.watch(videoID: videoID, playlistID: playlistID))
+        case .channel(let id): push(.channel(channelID: id))
+        case .playlist(let id): push(.remotePlaylist(playlistID: id))
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "swiftube" else {
+            if let resolved = InnerTubeParser.parseYouTubeURL(url.absoluteString) { openResolved(resolved) }
+            return
+        }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let host = url.host?.lowercased() ?? ""
+        let queryItems = components?.queryItems ?? []
+        switch host {
+        case "account":
+            if account.isSignedIn {
+                goRoot(.settings(.general))
+            } else {
+                account.presentSignIn()
+            }
+            return
+        case "shorts":
+            goRoot(.shorts)
+            return
+        case "downloads":
+            goRoot(.downloads)
+            return
+        case "history":
+            goRoot(.history)
+            return
+        case "playlists":
+            goRoot(.playlists)
+            return
+        case "subscriptions":
+            goRoot(.subscriptions)
+            return
+        case "settings":
+            let raw = queryItems.first(where: { $0.name == "section" })?.value ?? ""
+            goRoot(.settings(SettingsSection(rawValue: raw) ?? .general))
+            return
+        case "search":
+            let query = queryItems.first(where: { $0.name == "q" })?.value ?? ""
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchText = query
+                handleSearchSubmit(query)
+                NotificationCenter.default.post(name: .dismissSearchFocus, object: nil)
+            }
+            return
+        default:
+            break
+        }
+        var converted = URLComponents()
+        converted.scheme = "https"
+        converted.host = "www.youtube.com"
+        let path = url.path == "/" ? "" : url.path
+        converted.path = "/\(host)\(path)"
+        converted.query = url.query
+        if let youtubeURL = converted.url, let resolved = InnerTubeParser.parseYouTubeURL(youtubeURL.absoluteString) {
+            openResolved(resolved)
+        } else if let youtubeURL = converted.url {
+            handleSearchSubmit(youtubeURL.absoluteString)
+        }
+    }
+
+    func openInYouTube(_ video: VideoItem) {
+        if let url = video.watchURL { NSWorkspace.shared.open(url) }
+    }
+
+    func copyLink(_ video: VideoItem, at time: Double? = nil) {
+        var string = "https://www.youtube.com/watch?v=\(video.id)"
+        if let time, time >= 1 { string += "&t=\(Int(time))s" }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        showToast("Link copied", style: .success)
+    }
+
+    func copyText(_ text: String, confirmation: String = "Copied") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(confirmation, style: .success)
+    }
+
+    // MARK: - Saving & downloading
+
+    func presentSaveSheet(_ video: VideoItem) {
+        saveSheetVideo = video
+    }
+
+    func startDownload(video: VideoItem, quality: DownloadQuality) {
+        guard downloads.ytDlpPath != nil else {
+            showToast("Install yt-dlp first in Settings → Downloads", style: .error)
+            goRoot(.settings(.downloads))
+            return
+        }
+        downloads.enqueue(video: video, quality: quality)
+        showToast("Download started: \(video.title)", style: .success)
+    }
+
+    // MARK: - Toasts
+
+    func showToast(_ message: String, style: ToastMessage.Style = .info) {
+        toastTask?.cancel()
+        let newToast = ToastMessage(message: message, style: style)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { self.toast = newToast }
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.toast?.id == newToast.id else { return }
+                withAnimation(.easeOut(duration: 0.2)) { self.toast = nil }
+            }
+        }
+    }
+
+    // MARK: - Playback navigation
+
+    private func adjacentVideo(offset: Int) -> (VideoItem, String?)? {
+        guard let info = player.watchInfo else { return nil }
+        if let playlist = info.playlist, let index = playlist.items.firstIndex(where: { $0.id == info.id }) {
+            let target = index + offset
+            if playlist.items.indices.contains(target) {
+                return (playlist.items[target], playlist.id)
+            }
+        }
+        if offset > 0 {
+            let currentChannel = info.channel.id
+            if let next = info.related.first(where: { $0.id != info.id && !$0.isShort }) {
+                return (next, nil)
+            }
+            if !currentChannel.isEmpty { return nil }
+        } else if offset < 0, let previous = library.history.first(where: { $0.video.id != info.id })?.video {
+            return (previous, nil)
+        }
+        return nil
+    }
+
+    func playNext() {
+        guard let (next, playlistID) = adjacentVideo(offset: 1) else {
+            showToast("Nothing queued up next")
+            return
+        }
+        push(.watch(videoID: next.id, playlistID: playlistID))
+    }
+
+    func playPrevious() {
+        guard let (previous, playlistID) = adjacentVideo(offset: -1) else { return }
+        push(.watch(videoID: previous.id, playlistID: playlistID))
+    }
+
+    private func advanceAfterEnd() {
+        guard settings.data.autoplayNext, !player.isLooping, player.mode == .watch,
+              route.isWatchRoute || isMiniPlayerActive else { return }
+        guard let (next, playlistID) = adjacentVideo(offset: 1) else { return }
+        showToast("Up next: \(next.title)")
+        push(.watch(videoID: next.id, playlistID: playlistID))
+    }
+}
+
+extension Route {
+    var isWatchRoute: Bool {
+        if case .watch = self { return true }
+        return false
+    }
+    var isShortsRoute: Bool { self == .shorts }
+}

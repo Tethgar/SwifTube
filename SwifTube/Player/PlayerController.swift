@@ -1,0 +1,1396 @@
+import AppKit
+import AVFoundation
+import AVKit
+import Foundation
+import MediaPlayer
+import Observation
+
+enum PlaybackMode: Equatable {
+    case watch
+    case short
+}
+
+enum PlaybackPhase: Equatable {
+    case idle
+    case loading
+    case ready
+    case failed(String)
+}
+
+struct SponsorSkipToast: Identifiable, Equatable {
+    enum Kind: Equatable { case skipped, ask }
+    let id = UUID()
+    var kind: Kind
+    var segment: SponsorSegment
+    var message: String
+}
+
+/// Owns the single AVPlayer used by the watch page and Shorts. Handles HLS
+/// playback, quality/speed/volume, captions, SponsorBlock skipping, resume
+/// positions, history persistence, Picture in Picture and Now Playing.
+@MainActor
+@Observable
+final class PlayerController {
+    let settings: AppSettings
+    let library: LibraryStore
+
+    @ObservationIgnored let player = AVPlayer()
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var infoTask: Task<Void, Never>?
+    @ObservationIgnored private var recommendationsTask: Task<Void, Never>?
+    @ObservationIgnored private var resolveTask: Task<Void, Never>?
+    @ObservationIgnored private var servicesTask: Task<Void, Never>?
+    @ObservationIgnored private var captionTask: Task<Void, Never>?
+    @ObservationIgnored private var skipToastTask: Task<Void, Never>?
+    @ObservationIgnored private var pipController: AVPictureInPictureController?
+    @ObservationIgnored private var activePiPController: AVPictureInPictureController?
+    @ObservationIgnored private var pipDelegate: PiPDelegate?
+    @ObservationIgnored private var isPiPStartPending = false
+    @ObservationIgnored private var pipStartRequestedAt: Date?
+    /// Controllers that already received `stopPictureInPicture()` and whose
+    /// `didStop` has not arrived yet; AVKit ignores repeated stop requests.
+    @ObservationIgnored private var piPStopsRequested: Set<ObjectIdentifier> = []
+    /// Off-screen window that hosts the player layer while playback is detached
+    /// in PiP: AVKit stops PiP only when its source layer belongs to a window.
+    @ObservationIgnored private var pipAnchorWindow: NSWindow?
+    @ObservationIgnored private weak var anchoredLayer: AVPlayerLayer?
+    @ObservationIgnored private let watchReporter = WatchHistoryReporter()
+    /// True while playback runs only in PiP after the user navigated away from
+    /// the player page: there is no inline player on screen to dock back into.
+    @ObservationIgnored private var isPlayerUIDetached = false
+    /// True when the current PiP session was started by auto-PiP rather than
+    /// the PiP button/shortcut, so docking only closes what it opened.
+    @ObservationIgnored private var pipStartedAutomatically = false
+    @ObservationIgnored var onRequestRestorePlayerUI: (() -> Bool)?
+    @ObservationIgnored private var autoPiPTask: Task<Void, Never>?
+    @ObservationIgnored private var spacePiPTask: Task<Void, Never>?
+    @ObservationIgnored private var dockPiPTask: Task<Void, Never>?
+    @ObservationIgnored private weak var trackedWindow: NSWindow?
+    @ObservationIgnored private var loadToken = 0
+    @ObservationIgnored private var pendingSeek: Double?
+    @ObservationIgnored private var lastPersistAt = Date.distantPast
+    @ObservationIgnored private var lastNowPlayingUpdate = Date.distantPast
+    @ObservationIgnored private var skipHandledIDs: Set<String> = []
+    @ObservationIgnored private var skipIgnoredIDs: Set<String> = []
+    @ObservationIgnored private var askShownIDs: Set<String> = []
+    @ObservationIgnored private var captionCursor = 0
+    @ObservationIgnored var onAutoplayEnd: (() -> Void)?
+    @ObservationIgnored var onRemoteNext: (() -> Void)?
+    @ObservationIgnored var onRemotePrevious: (() -> Void)?
+    @ObservationIgnored var onToast: ((String) -> Void)?
+
+    // Published playback state
+    var videoID: String?
+    var playlistID: String?
+    var mode: PlaybackMode = .watch
+    var watchInfo: WatchInfo?
+    /// Bumped after a manual Up Next refresh swaps in freshly fetched related
+    /// videos, so the watch page can reset its pagination state.
+    var recommendationsRefreshID = 0
+    var streamInfo: StreamInfo?
+    var phase: PlaybackPhase = .idle
+    var errorMessage: String?
+    var isPlaying = false
+    var isBuffering = false
+    var currentTime: Double = 0
+    var duration: Double = 0
+    var loadedTime: Double = 0
+    var speed: Double = 1.0
+    var volume: Double = 0.8
+    var isMuted = false
+    var isLooping = false
+    var endCounter = 0
+    var isPiPActive = false
+    var selectedVariantID: String?
+    var sponsorSegments: [SponsorSegment] = []
+    var activeSkipToast: SponsorSkipToast?
+    var rydVotes: RYDVotes?
+    var deArrowTitle: String?
+    var deArrowThumbnailTime: Double?
+    var captionTracks: [CaptionTrack] = []
+    var selectedCaptionID: String?
+    var captionsEnabled = false
+    var captionCues: [CaptionCue] = []
+    var currentCaption = ""
+    var captionLoading = false
+    var isCaptionOverlayVisible: Bool { captionsEnabled && !currentCaption.isEmpty }
+
+    init(settings: AppSettings, library: LibraryStore) {
+        self.settings = settings
+        self.library = library
+        player.actionAtItemEnd = .pause
+        player.automaticallyWaitsToMinimizeStalling = true
+        speed = min(2.5, max(0.25, settings.data.defaultSpeed))
+        volume = min(1, max(0, settings.data.volume))
+        player.volume = Float(volume)
+        captionsEnabled = settings.data.captionsEnabled
+        setupObservers()
+        setupRemoteCommands()
+        setupAutoPiP()
+    }
+
+    // MARK: - Derived state
+
+    var displayTitle: String {
+        if settings.data.dearrowTitles, let title = deArrowTitle, !title.isEmpty { return title }
+        return watchInfo?.title ?? streamInfo?.title ?? ""
+    }
+
+    var originalTitle: String {
+        watchInfo?.title ?? streamInfo?.title ?? ""
+    }
+
+    var displayThumbnail: String? {
+        if settings.data.dearrowThumbnails, let time = deArrowThumbnailTime, let id = videoID {
+            return DeArrowService.thumbnailURL(videoID: id, time: time)
+        }
+        return nil
+    }
+
+    var channelName: String {
+        let name = watchInfo?.channel.name ?? ""
+        return name.isEmpty ? (streamInfo?.author ?? "") : name
+    }
+
+    var variants: [VideoVariant] { streamInfo?.variants ?? [] }
+    var selectedVariant: VideoVariant? { variants.first { $0.url == selectedVariantID } }
+    var chapters: [Chapter] { watchInfo?.chapters ?? [] }
+    var isLive: Bool { watchInfo?.isLive ?? streamInfo?.isLive ?? false }
+    var isReady: Bool { phase == .ready }
+
+    /// Whether leaving the watch page should keep this video loaded in the
+    /// floating mini player (paused where the user left it, or continuing to
+    /// play like YouTube's miniplayer).
+    var canContinueInMiniPlayer: Bool {
+        guard mode == .watch, phase == .ready, !isPiPActive else { return false }
+        // An ended video should not pop back up as a paused mini player.
+        if duration > 1, currentTime >= duration - 0.5 { return false }
+        return true
+    }
+
+    /// Segments the player may skip automatically or offer to skip.
+    var skipSegments: [SponsorSegment] {
+        sponsorSegments.filter { segment in
+            let action = settings.data.sponsorBlockActions[segment.category] ?? "off"
+            return action == "skip" || action == "ask"
+        }
+    }
+
+    /// Every enabled SponsorBlock segment, including "mark on seek bar" ones.
+    var markerSegments: [SponsorSegment] { sponsorSegments }
+
+    // MARK: - Setup
+
+    private func setupObservers() {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let seconds = time.seconds
+            guard seconds.isFinite else { return }
+            MainActor.assumeIsolated {
+                self?.handleTick(seconds)
+            }
+        }
+
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPlaying = status == .playing
+                self.isBuffering = status == .waitingToPlayAtSpecifiedRate
+                self.updateNowPlaying()
+                if status == .paused { self.persistProgress(force: true) }
+                if status == .playing || status == .paused, self.settings.data.historyEnabled, let id = self.videoID {
+                    self.watchReporter.progress(videoID: id, position: self.currentTime, playing: status == .playing, force: true)
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
+            let item = notification.object as? AVPlayerItem
+            Task { @MainActor [weak self] in
+                guard let self, let item, item === self.player.currentItem else { return }
+                self.handlePlaybackEnded()
+            }
+        }
+    }
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.play() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteNext?() }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemotePrevious?() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let position = event.positionTime
+            Task { @MainActor in self?.seek(to: position) }
+            return .success
+        }
+    }
+
+    // MARK: - Loading
+
+    func load(videoID: String, playlistID: String?, mode: PlaybackMode = .watch, startAt: Double? = nil) {
+        if self.videoID == videoID, mode == self.mode, phase == .ready, startAt == nil {
+            // Re-opening the same video keeps it playing inline; if it was floating
+            // in Picture in Picture, dock it again without restarting playback.
+            isPlayerUIDetached = false
+            refreshPiPState()
+            if isPiPRunning { stopPiP() }
+            return
+        }
+
+        // Save where the previous video stopped before resetting the player state.
+        if let previousID = self.videoID, previousID != videoID {
+            persistProgress(force: true)
+            watchReporter.stop(videoID: previousID, position: currentTime)
+        }
+        loadToken += 1
+        let token = loadToken
+        infoTask?.cancel()
+        recommendationsTask?.cancel()
+        resolveTask?.cancel()
+        servicesTask?.cancel()
+        captionTask?.cancel()
+        skipToastTask?.cancel()
+        autoPiPTask?.cancel()
+        autoPiPTask = nil
+        spacePiPTask?.cancel()
+        spacePiPTask = nil
+        dockPiPTask?.cancel()
+        dockPiPTask = nil
+
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemStatusObservation = nil
+        isPlayerUIDetached = false
+        stopPiP()
+
+        self.videoID = videoID
+        self.playlistID = playlistID
+        self.mode = mode
+        watchInfo = nil
+        streamInfo = nil
+        phase = .loading
+        errorMessage = nil
+        isPlaying = false
+        isBuffering = true
+        currentTime = 0
+        duration = 0
+        loadedTime = 0
+        speed = min(2.5, max(0.25, settings.data.defaultSpeed))
+        volume = min(1, max(0, settings.data.volume))
+        player.volume = Float(volume)
+        player.isMuted = false
+        isMuted = false
+        isLooping = mode == .short
+        selectedVariantID = nil
+        sponsorSegments = []
+        activeSkipToast = nil
+        rydVotes = nil
+        deArrowTitle = nil
+        deArrowThumbnailTime = nil
+        captionTracks = []
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = ""
+        captionLoading = false
+        captionCursor = 0
+        captionsEnabled = mode == .watch && settings.data.captionsEnabled
+        skipHandledIDs = []
+        skipIgnoredIDs = []
+        askShownIDs = []
+        lastPersistAt = .distantPast
+
+        var resumeTarget = startAt
+        if resumeTarget == nil, mode == .watch, settings.data.resumePlayback,
+           let entry = library.historyEntry(for: videoID), entry.progress > 5,
+           entry.duration <= 0 || entry.progress < entry.duration - 10 {
+            resumeTarget = entry.progress
+        }
+        pendingSeek = resumeTarget
+
+        infoTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let info = try await self.fetchWatchInfo(videoID: videoID, playlistID: playlistID, mode: mode)
+                guard !Task.isCancelled, self.loadToken == token else { return }
+                self.watchInfo = info
+                self.updateNowPlaying()
+                // Look up DeArrow branding whenever either enhancement is on;
+                // both fields are kept so toggling a setting applies instantly.
+                if self.settings.data.dearrowTitles || self.settings.data.dearrowThumbnails,
+                   let branding = await DeArrowService.shared.branding(videoID: videoID),
+                   !Task.isCancelled, self.loadToken == token {
+                    self.applyDeArrow(branding)
+                }
+            } catch {
+                // Metadata failure alone should not stop playback; the stream error is shown instead.
+            }
+        }
+
+        resolveTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let info = try await StreamResolver.shared.resolve(videoID: videoID)
+                guard !Task.isCancelled, self.loadToken == token else { return }
+                self.installStream(info, token: token)
+            } catch {
+                guard !Task.isCancelled, self.loadToken == token else { return }
+                self.phase = .failed(error.localizedDescription)
+                self.errorMessage = error.localizedDescription
+                self.isBuffering = false
+                self.onToast?("Could not play this video")
+            }
+        }
+    }
+
+    private func fetchWatchInfo(videoID: String, playlistID: String?, mode: PlaybackMode) async throws -> WatchInfo {
+        try await InnerTubeClient.shared.watchNext(videoID: videoID, playlistID: playlistID, includeChannelFallback: mode == .watch)
+    }
+
+    /// Re-fetches the watch page's related videos without interrupting
+    /// playback or touching the active stream.
+    func refreshRecommendations() {
+        guard mode == .watch, let videoID, watchInfo != nil else { return }
+        let token = loadToken
+        let playlistID = self.playlistID
+        recommendationsTask?.cancel()
+        recommendationsTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let info = try await self.fetchWatchInfo(videoID: videoID, playlistID: playlistID, mode: .watch)
+                guard !Task.isCancelled, self.loadToken == token, self.videoID == videoID else { return }
+                guard var updated = self.watchInfo else { return }
+                updated.related = info.related
+                updated.relatedContinuation = info.relatedContinuation
+                self.watchInfo = updated
+                self.recommendationsRefreshID += 1
+            } catch {
+                guard !Task.isCancelled, self.loadToken == token, self.videoID == videoID else { return }
+                self.onToast?("Could not reload recommendations")
+            }
+        }
+    }
+
+    private func installStream(_ info: StreamInfo, token: Int) {
+        guard loadToken == token, let url = URL(string: info.hlsURL) else {
+            if loadToken == token { fail("The stream address was not valid.") }
+            return
+        }
+        streamInfo = info
+        captionTracks = info.captions
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 12
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            let status = item.status
+            let error = item.error
+            Task { @MainActor [weak self] in
+                guard let self, self.loadToken == token else { return }
+                switch status {
+                case .readyToPlay:
+                    self.phase = .ready
+                    self.updateDurationFromItem()
+                    if self.captionsEnabled, let track = self.preferredCaptionTrack() {
+                        self.selectCaptionTrack(track)
+                    }
+                case .failed:
+                    self.fail(error?.localizedDescription ?? "Playback failed.")
+                default:
+                    break
+                }
+            }
+        }
+        player.replaceCurrentItem(with: item)
+        if settings.data.defaultQualityHeight > 0,
+           let variant = info.variants.first(where: { $0.height <= settings.data.defaultQualityHeight }) {
+            applyQualityToItem(variant)
+            selectedVariantID = variant.url
+        } else {
+            applyQualityToItem(nil)
+            selectedVariantID = nil
+        }
+
+        if let target = pendingSeek {
+            pendingSeek = nil
+            player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            currentTime = max(0, target)
+        }
+        phase = .ready
+        let itemLength = item.duration.seconds
+        duration = (itemLength.isFinite && itemLength > 0) ? itemLength : Double(info.lengthSeconds)
+        playImmediately()
+        if settings.data.historyEnabled {
+            watchReporter.start(videoID: info.videoID, at: currentTime)
+        }
+        updateNowPlaying()
+        startAuxiliaryRequests(videoID: info.videoID, token: token)
+    }
+
+    private func startAuxiliaryRequests(videoID: String, token: Int) {
+        let snapshot = settings.data
+        servicesTask = Task { [weak self] in
+            guard let self else { return }
+            if snapshot.sponsorBlockEnabled {
+                let actions = snapshot.sponsorBlockActions
+                let categories = SponsorCategory.all.map(\.id).filter { (actions[$0] ?? "off") != "off" }
+                if let fetched = try? await SponsorBlockService.segments(videoID: videoID, server: snapshot.sponsorBlockServer, categories: categories),
+                   !Task.isCancelled, self.loadToken == token {
+                    self.sponsorSegments = fetched.filter { segment in
+                        let action = actions[segment.category] ?? "off"
+                        return action != "off" && segment.duration >= snapshot.sponsorBlockMinDuration
+                    }
+                }
+            }
+            if Task.isCancelled || self.loadToken != token { return }
+            if snapshot.rydEnabled, let votes = try? await RYDService.votes(videoID: videoID),
+               !Task.isCancelled, self.loadToken == token {
+                self.rydVotes = votes
+            }
+            if Task.isCancelled || self.loadToken != token { return }
+            if (snapshot.dearrowTitles || snapshot.dearrowThumbnails), self.deArrowTitle == nil || self.deArrowThumbnailTime == nil,
+               let branding = await DeArrowService.shared.branding(videoID: videoID),
+               !Task.isCancelled, self.loadToken == token {
+                self.applyDeArrow(branding)
+            }
+        }
+    }
+
+    /// Stores whatever DeArrow knows about the video. The settings decide at
+    /// display time whether the title/frame replace YouTube's, so switching a
+    /// toggle on later applies immediately without re-fetching.
+    private func applyDeArrow(_ branding: DeArrowBranding) {
+        if let title = branding.title, !title.isEmpty {
+            deArrowTitle = title
+            updateNowPlaying()
+        }
+        if let time = branding.thumbnailTime {
+            deArrowThumbnailTime = time
+        }
+    }
+
+    private func fail(_ message: String) {
+        phase = .failed(message)
+        errorMessage = message
+        isBuffering = false
+        isPlaying = false
+    }
+
+    func retry() {
+        guard let videoID else { return }
+        let resume = currentTime > 1 ? currentTime : nil
+        load(videoID: videoID, playlistID: playlistID, mode: mode, startAt: resume)
+    }
+
+    // MARK: - Playback controls
+
+    func play() {
+        guard player.currentItem != nil else { return }
+        if duration > 1, currentTime >= duration - 0.25 {
+            seek(to: 0, playAfter: true)
+            return
+        }
+        playImmediately()
+    }
+
+    private func playImmediately() {
+        player.playImmediately(atRate: Float(speed))
+        isPlaying = true
+        updateNowPlaying()
+    }
+
+    func pause() {
+        player.pause()
+        isPlaying = false
+        persistProgress(force: true)
+        updateNowPlaying()
+    }
+
+    func togglePlayPause() {
+        if isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func seek(to target: Double, playAfter: Bool? = nil) {
+        guard player.currentItem != nil else { return }
+        let upper = duration > 0 ? duration : target
+        let clamped = min(max(0, target), upper)
+        currentTime = clamped
+        activeSkipToast = nil
+        let shouldPlay = playAfter ?? (isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if shouldPlay, self.player.currentItem != nil {
+                    self.playImmediately()
+                }
+            }
+        }
+        updateNowPlaying()
+    }
+
+    func skip(by delta: Double) {
+        seek(to: currentTime + delta)
+    }
+
+    func setVolume(_ value: Double, persist: Bool = false) {
+        let clamped = min(1, max(0, value))
+        volume = clamped
+        player.volume = Float(clamped)
+        if clamped > 0 {
+            player.isMuted = false
+            isMuted = false
+        }
+        if persist { settings.data.volume = clamped }
+    }
+
+    func toggleMute() {
+        player.isMuted.toggle()
+        isMuted = player.isMuted
+    }
+
+    func setSpeed(_ value: Double) {
+        speed = min(2.5, max(0.25, value))
+        if player.timeControlStatus == .playing || player.rate != 0 {
+            player.rate = Float(speed)
+        }
+        updateNowPlaying()
+        let rounded = (speed * 4).rounded() / 4
+        let text = speed == rounded ? (speed == speed.rounded() ? "\(Int(speed))×" : String(format: "%.2f×", speed)) : String(format: "%.2f×", speed)
+        onToast?("Speed \(text)")
+    }
+
+    func toggleLoop() {
+        isLooping.toggle()
+        onToast?(isLooping ? "Loop on" : "Loop off")
+    }
+
+    func setQuality(_ variant: VideoVariant?) {
+        guard let variant else {
+            selectedVariantID = nil
+            applyQualityToItem(nil)
+            onToast?("Quality: Auto")
+            return
+        }
+        selectedVariantID = variant.url
+        applyQualityToItem(variant)
+        onToast?("Quality: \(variant.label)")
+    }
+
+    private func applyQualityToItem(_ variant: VideoVariant?) {
+        guard let item = player.currentItem else { return }
+        if let variant {
+            item.preferredMaximumResolution = CGSize(width: variant.width, height: variant.height)
+            item.preferredPeakBitRate = Double(variant.bandwidth) * 1.2
+        } else {
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
+        }
+    }
+
+    // MARK: - Captions
+
+    func toggleCaptions() {
+        if captionsEnabled {
+            disableCaptions()
+        } else if let track = preferredCaptionTrack() {
+            selectCaptionTrack(track)
+        } else {
+            onToast?("No captions available for this video")
+        }
+    }
+
+    func disableCaptions() {
+        captionsEnabled = false
+        selectedCaptionID = nil
+        captionCues = []
+        captionCursor = 0
+        currentCaption = ""
+        captionTask?.cancel()
+        captionLoading = false
+    }
+
+    func preferredCaptionTrack() -> CaptionTrack? {
+        if let selectedCaptionID, let selected = captionTracks.first(where: { $0.id == selectedCaptionID }) { return selected }
+        let preferred = settings.data.captionLanguage.lowercased()
+        if let match = captionTracks.first(where: { !$0.auto && $0.lang.lowercased().hasPrefix(preferred) }) { return match }
+        if let english = captionTracks.first(where: { !$0.auto && $0.lang.lowercased().hasPrefix("en") }) { return english }
+        return captionTracks.first(where: { !$0.auto }) ?? captionTracks.first
+    }
+
+    func selectCaptionTrack(_ track: CaptionTrack) {
+        captionsEnabled = true
+        selectedCaptionID = track.id
+        currentCaption = ""
+        captionCues = []
+        captionCursor = 0
+        captionLoading = true
+        captionTask?.cancel()
+        let token = loadToken
+        captionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let vtt = try await InnerTubeClient.shared.getText(track.url)
+                let cues = CaptionParser.parseVTT(vtt)
+                guard !Task.isCancelled, self.loadToken == token, self.selectedCaptionID == track.id else { return }
+                self.captionCues = cues
+                self.captionCursor = 0
+                self.captionLoading = false
+                if cues.isEmpty { self.onToast?("This caption track is empty") }
+            } catch {
+                guard !Task.isCancelled, self.loadToken == token else { return }
+                self.captionLoading = false
+                self.currentCaption = ""
+                self.onToast?("Captions could not be loaded")
+            }
+        }
+    }
+
+    // MARK: - SponsorBlock
+
+    func skipSegment(_ segment: SponsorSegment, report: Bool = true) {
+        skipHandledIDs.insert(segment.id)
+        skipIgnoredIDs.remove(segment.id)
+        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if report, settings.data.sponsorBlockNotify {
+            SponsorBlockService.reportViewed(server: settings.data.sponsorBlockServer, uuid: segment.uuid)
+            showSkipToast(SponsorSkipToast(kind: .skipped, segment: segment, message: "Skipped \(segment.categoryName.lowercased())"))
+        }
+        seek(to: segment.end, playAfter: shouldPlay)
+    }
+
+    func skipActiveSegment() {
+        guard let toast = activeSkipToast else { return }
+        skipSegment(toast.segment)
+    }
+
+    func undoLastSkip() {
+        guard let toast = activeSkipToast, toast.kind == .skipped else { return }
+        let segment = toast.segment
+        skipIgnoredIDs.insert(segment.id)
+        skipHandledIDs.remove(segment.id)
+        activeSkipToast = nil
+        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        seek(to: segment.start + 0.1, playAfter: shouldPlay)
+    }
+
+    func dismissSkipToast() {
+        activeSkipToast = nil
+        skipToastTask?.cancel()
+    }
+
+    private func showSkipToast(_ toast: SponsorSkipToast) {
+        activeSkipToast = toast
+        skipToastTask?.cancel()
+        skipToastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.activeSkipToast?.id == toast.id else { return }
+                self.activeSkipToast = nil
+            }
+        }
+    }
+
+    private func evaluateSponsorBlock(at time: Double) {
+        guard settings.data.sponsorBlockEnabled else { return }
+        for segment in sponsorSegments where time >= segment.start && time < segment.end - 0.3 {
+            let action = settings.data.sponsorBlockActions[segment.category] ?? "off"
+            guard action == "skip" || action == "ask" else { continue }
+            guard segment.action == "skip" else { continue }
+            if skipIgnoredIDs.contains(segment.id) || skipHandledIDs.contains(segment.id) { continue }
+            if action == "skip" {
+                skipSegment(segment)
+                return
+            }
+            if action == "ask", askShownIDs.insert(segment.id).inserted {
+                showSkipToast(SponsorSkipToast(kind: .ask, segment: segment, message: "Skip \(segment.categoryName.lowercased())?"))
+                return
+            }
+        }
+    }
+
+    // MARK: - Time updates
+
+    private func handleTick(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        if isPiPActive || isPiPStartPending || activePiPController != nil || pipController?.isPictureInPictureActive == true {
+            refreshPiPState()
+        }
+        let time = max(0, seconds)
+        if abs(time - currentTime) > 0.0001 { currentTime = time }
+        updateDurationFromItem()
+        if let item = player.currentItem, let range = item.loadedTimeRanges.last {
+            let end = CMTimeRangeGetEnd(range.timeRangeValue).seconds
+            if end.isFinite {
+                let loaded = max(0, end)
+                if abs(loaded - loadedTime) > 0.01 { loadedTime = loaded }
+            }
+        }
+        if captionsEnabled, !captionCues.isEmpty {
+            let caption = captionText(at: seconds + 0.05)
+            if caption != currentCaption { currentCaption = caption }
+        } else if !currentCaption.isEmpty {
+            currentCaption = ""
+        }
+        if isPlaying {
+            evaluateSponsorBlock(at: seconds)
+            persistProgress(force: false)
+            if Date().timeIntervalSince(lastNowPlayingUpdate) >= 1 {
+                updateNowPlaying()
+            }
+            if settings.data.historyEnabled, let id = videoID {
+                watchReporter.progress(videoID: id, position: seconds, playing: true, force: false)
+            }
+        }
+    }
+
+    private func captionText(at time: Double) -> String {
+        let cues = captionCues
+        guard !cues.isEmpty else { return "" }
+        if captionCursor >= cues.count { captionCursor = cues.count - 1 }
+        if captionCursor < 0 { captionCursor = 0 }
+        if cues[captionCursor].start > time {
+            var low = 0
+            var high = cues.count - 1
+            var found = -1
+            while low <= high {
+                let mid = (low + high) / 2
+                if cues[mid].start <= time {
+                    found = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            captionCursor = max(0, min(found, cues.count - 1))
+        } else {
+            while captionCursor + 1 < cues.count, cues[captionCursor + 1].start <= time {
+                captionCursor += 1
+            }
+        }
+        let cue = cues[captionCursor]
+        return cue.contains(time) ? cue.text : ""
+    }
+
+    private func updateDurationFromItem() {
+        guard let item = player.currentItem else { return }
+        let itemDuration = item.duration.seconds
+        if itemDuration.isFinite, itemDuration > 0 {
+            if abs(itemDuration - duration) > 0.01 { duration = itemDuration }
+        } else if duration == 0 {
+            let fallback = Double(streamInfo?.lengthSeconds ?? 0)
+            if abs(fallback - duration) > 0.01 { duration = fallback }
+        }
+    }
+
+    private func handlePlaybackEnded() {
+        isPlaying = false
+        currentTime = duration
+        persistProgress(force: true)
+        if isLooping || mode == .short {
+            seek(to: 0, playAfter: true)
+        } else {
+            endCounter += 1
+            updateNowPlaying()
+            onAutoplayEnd?()
+        }
+    }
+
+    // MARK: - History & Now Playing
+
+    private func persistProgress(force: Bool) {
+        guard settings.data.historyEnabled, let videoID else { return }
+        let now = Date()
+        guard force || now.timeIntervalSince(lastPersistAt) >= 10 else { return }
+        guard duration > 1, currentTime >= 0.5 else { return }
+        lastPersistAt = now
+        let original = watchInfo
+        let title = original.flatMap { $0.title.isEmpty ? nil : $0.title } ?? streamInfo?.title ?? ""
+        let channel = original.flatMap { $0.channel.name.isEmpty ? nil : $0.channel.name } ?? streamInfo?.author ?? ""
+        let channelID = original.flatMap { $0.channel.id.isEmpty ? nil : $0.channel.id } ?? streamInfo?.channelID
+        let video = VideoItem(
+            id: videoID,
+            title: title,
+            channelName: channel,
+            channelID: channelID,
+            channelAvatar: original?.channel.avatar,
+            thumbnail: InnerTubeParser.defaultThumbnail(videoID),
+            durationText: TimeFormat.duration(Int(duration)),
+            durationSeconds: Int(duration),
+            viewsText: original?.viewsText,
+            isLive: isLive,
+            isShort: mode == .short
+        )
+        library.recordHistory(video: video, progress: currentTime, duration: duration)
+    }
+
+    private func updateNowPlaying() {
+        lastNowPlayingUpdate = Date()
+        var inactive = videoID == nil
+        if case .idle = phase { inactive = true }
+        if case .failed = phase { inactive = true }
+        guard !inactive else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        let title = displayTitle
+        guard !title.isEmpty else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: channelName,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? speed : 0.0,
+            MPNowPlayingInfoPropertyIsLiveStream: isLive,
+        ]
+        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - Picture in Picture
+
+    /// SwiftUI may recreate the player surface (and with it the layer and its
+    /// `AVPictureInPictureController`) at any time, for example when changing
+    /// layouts. Every controller shares one retained delegate so a PiP session
+    /// that was started by a previous controller still reports its end, and
+    /// the controller that actually owns the floating window stays tracked.
+    private func makePiPDelegate() -> PiPDelegate {
+        let delegate = PiPDelegate()
+        delegate.onStart = { [weak self] controller in
+            guard let self else { return }
+            let id = ObjectIdentifier(controller)
+            // A start that finishes after the player was torn down or another
+            // video loaded (the user navigated away / switched videos while
+            // PiP was still starting) must not leave a blank floating window
+            // or resurrect state on the wrong video.
+            if self.videoID == nil || self.phase == .idle || self.piPStopsRequested.contains(id) {
+                self.isPiPStartPending = false
+                self.pipStartRequestedAt = nil
+                if controller.isPictureInPictureActive {
+                    self.piPStopsRequested.insert(id)
+                    controller.stopPictureInPicture()
+                } else {
+                    // Nothing to stop: don't leave a stale stop marker behind.
+                    self.piPStopsRequested.remove(id)
+                }
+                return
+            }
+            self.piPStopsRequested.remove(id)
+            self.isPiPStartPending = false
+            self.pipStartRequestedAt = nil
+            self.activePiPController = controller
+            self.isPiPActive = true
+        }
+        delegate.onStop = { [weak self] controller in
+            guard let self else { return }
+            self.piPStopsRequested.remove(ObjectIdentifier(controller))
+            let isActive = self.activePiPController === controller
+            let isCurrent = self.pipController === controller
+            // Ignore a late stop from a superseded controller while another
+            // one is still running; otherwise clear the floating state.
+            guard isActive || isCurrent || self.activePiPController == nil else { return }
+            if isActive { self.activePiPController = nil }
+            if self.activePiPController == nil {
+                self.isPiPActive = false
+                self.isPiPStartPending = false
+                self.pipStartRequestedAt = nil
+                self.pipStartedAutomatically = false
+                // PiP was the only place this video was playing: once it ends
+                // there is no UI to fall back to, so stop playback instead of
+                // leaving audio running on an unrelated page.
+                if AutoPiPDecision.shouldStopPlaybackWhenPiPStops(isDetached: self.isPlayerUIDetached,
+                                                                  isPiPRunning: self.isPiPRunning) {
+                    self.stop()
+                } else {
+                    self.releasePiPAnchorWindow()
+                }
+            }
+        }
+        delegate.onRestoreUserInterface = { [weak self] in
+            guard let self else { return }
+            // The PiP window's "back to window" control: bring SwifTube and
+            // its player window to the front (the window may be on another
+            // desktop Space or behind other apps) and show the player page
+            // again if the user navigated away while floating. Clear
+            // detachment first so the resulting didStop keeps playback alive;
+            // if no window could be restored, treat playback as detached so
+            // the PiP stop ends it instead of stranding audio.
+            self.isPlayerUIDetached = false
+            if self.onRequestRestorePlayerUI?() == false {
+                self.isPlayerUIDetached = true
+            }
+        }
+        return delegate
+    }
+
+    func attachPiPController(_ controller: AVPictureInPictureController) {
+        guard pipController !== controller else { return }
+        if let previous = pipController, previous.isPictureInPictureActive,
+           piPStopsRequested.insert(ObjectIdentifier(previous)).inserted {
+            // The surface that hosted the previous controller is going away;
+            // dock its floating video. Its shared delegate still reports the stop.
+            previous.stopPictureInPicture()
+        }
+        pipController = controller
+        if pipDelegate == nil { pipDelegate = makePiPDelegate() }
+        controller.delegate = pipDelegate
+    }
+
+    func togglePictureInPicture() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(), let pipController else {
+            onToast?("Picture in Picture is not available right now")
+            return
+        }
+        refreshPiPState()
+        if isPiPRunning {
+            stopPiP()
+        } else {
+            isPiPStartPending = true
+            pipStartRequestedAt = Date()
+            pipStartedAutomatically = false
+            pipController.startPictureInPicture()
+        }
+    }
+
+    // MARK: - Automatic Picture in Picture
+
+    /// Watches app activation and desktop Space changes so playback can float
+    /// into PiP on its own when a Space switch or a focus loss would otherwise
+    /// strand it, and dock back when the player window is on screen again.
+    private func setupAutoPiP() {
+        let center = NotificationCenter.default
+        center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleAppDidResignActive() }
+        }
+        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleAppDidBecomeActive() }
+        }
+        // Keep a direct reference to the player window: NSApp.mainWindow/keyWindow
+        // are nil while the app is inactive, which hides the real Space state.
+        center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+            guard let window = note.object as? NSWindow, !(window is NSPanel), window.level == .normal else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.trackedWindow = window
+                if self.isPiPRunning { self.scheduleDockCheck(after: .milliseconds(150)) }
+            }
+        }
+        // Space switches are reported here. This is the only reliable signal
+        // when SwifTube was not the active app at the moment of the switch:
+        // the app never activates or resigns, yet its window leaves or returns
+        // to the active Space.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleActiveSpaceDidChange() }
+        }
+    }
+
+    /// The window that hosts the player. When the app is inactive, AppKit's
+    /// `mainWindow`/`keyWindow` are nil, so prefer the window we saw become key.
+    private var playerWindow: NSWindow? {
+        if let trackedWindow { return trackedWindow }
+        return NSApp.windows.first { !($0 is NSPanel) && $0.level == .normal && $0.canBecomeMain }
+    }
+
+    /// True from the moment PiP is requested until it stops, derived from the
+    /// controller's live state so a lost callback can never wedge it on.
+    private var isPiPRunning: Bool {
+        if isPiPStartPending { return true }
+        if activePiPController?.isPictureInPictureActive == true { return true }
+        return pipController?.isPictureInPictureActive ?? false
+    }
+
+    /// Reconciles the published PiP flag with what the controllers actually
+    /// report, recovering if a stop callback was missed (for example when the
+    /// surface and its controller were replaced around the same moment).
+    private func refreshPiPState() {
+        let active = [activePiPController, pipController].compactMap { $0 }.first { $0.isPictureInPictureActive }
+        if let active {
+            if !isPiPActive { isPiPActive = true }
+            if activePiPController !== active { activePiPController = active }
+            isPiPStartPending = false
+            pipStartRequestedAt = nil
+            return
+        }
+        if isPiPStartPending, let requestedAt = pipStartRequestedAt, Date().timeIntervalSince(requestedAt) < 5 {
+            return
+        }
+        if isPiPActive || isPiPStartPending {
+            isPiPActive = false
+            isPiPStartPending = false
+            pipStartRequestedAt = nil
+            pipStartedAutomatically = false
+            activePiPController = nil
+            // A PiP session ended without a stop callback while the video
+            // only existed in the floating window: finish what onStop would
+            // have done instead of leaving audio playing with no UI.
+            if isPlayerUIDetached {
+                stop()
+            } else {
+                // A missed stop (for example after switching videos) must not
+                // leave the anchor window and old layer behind.
+                releasePiPAnchorWindow()
+            }
+        }
+    }
+
+    private func isPlaybackEligibleForPiP() -> Bool {
+        AVPictureInPictureController.isPictureInPictureSupported() && pipController != nil
+            && phase == .ready && videoID != nil && (isPlaying || isBuffering)
+    }
+
+    /// The app lost focus — a Space switch, Cmd-Tab, or a minimize. The first
+    /// look happens after the Space-switch animation settles; if that was too
+    /// early (the Space flag can lag the notification), keep re-checking for a
+    /// few seconds so a lagging `isOnActiveSpace` still triggers the
+    /// space-switch case.
+    private func handleAppDidResignActive() {
+        autoPiPTask?.cancel()
+        autoPiPTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            for attempt in 0..<16 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled else { return }
+                }
+                if self.evaluateAutoPiPOnFocusLoss() { return }
+                // Nothing to wait for once focus returns, PiP runs, or playback ends.
+                if NSApp.isActive || self.videoID == nil || self.isPiPRunning { return }
+            }
+        }
+    }
+
+    /// The app regained focus. If the user came back to the main window, dock a
+    /// floating PiP video back inline.
+    private func handleAppDidBecomeActive() {
+        autoPiPTask?.cancel()
+        scheduleDockCheck(after: .milliseconds(250))
+    }
+
+    /// Reacts to a desktop Space change by re-checking the window's Space
+    /// state for a few seconds: flags and occlusion can lag the animation.
+    private func handleActiveSpaceDidChange() {
+        spacePiPTask?.cancel()
+        spacePiPTask = Task { [weak self] in
+            for attempt in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(attempt == 0 ? 350 : 300))
+                guard !Task.isCancelled, let self else { return }
+                if self.reconcileAfterSpaceChange() { return }
+            }
+        }
+    }
+
+    /// One post-Space-change check. Returns true when nothing more needs waiting for.
+    private func reconcileAfterSpaceChange() -> Bool {
+        guard let window = playerWindow else { return true }
+        refreshPiPState()
+        // With no inline player on screen there is nothing to dock into; the
+        // floating window simply follows the user across Spaces.
+        if isPlayerUIDetached { return true }
+        let visibleOnActiveSpace = window.isOnActiveSpace && window.occlusionState.contains(.visible) && !window.isMiniaturized
+        if isPiPRunning {
+            // Floating: dock back as soon as the player window's desktop is
+            // active and visible again — SwifTube does not need to be focused.
+            guard AutoPiPDecision.shouldDockPiPOnDesktopReturn(mode: settings.data.autoPiP, isPiPActive: true,
+                                                               autoStarted: pipStartedAutomatically,
+                                                               windowVisibleOnActiveSpace: visibleOnActiveSpace) else { return false }
+            dockPiPTask?.cancel()
+            stopPiP()
+            return true
+        }
+        let eligible = isPlaybackEligibleForPiP()
+        guard eligible else { return true }
+        guard AutoPiPDecision.shouldEnterPiP(mode: settings.data.autoPiP, appIsActive: NSApp.isActive,
+                                             windowOnActiveSpace: window.isOnActiveSpace,
+                                             playbackEligible: eligible, isPiPActive: false),
+              let pipController else { return false }
+        autoPiPTask?.cancel()
+        requestAutoPiP(pipController)
+        return true
+    }
+
+    /// Re-checks whether a floating PiP video should dock back. Retries briefly
+    /// so a lagging Space/key-window flag still settles correctly.
+    private func scheduleDockCheck(after delay: Duration) {
+        dockPiPTask?.cancel()
+        dockPiPTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            for attempt in 0..<8 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                }
+                if self.dockPictureInPictureIfPossible() { return }
+                if !self.isPiPRunning { return }
+            }
+        }
+    }
+
+    private func dockPictureInPictureIfPossible() -> Bool {
+        guard settings.data.autoPiP.isEnabled, !isPlayerUIDetached, let window = playerWindow else { return false }
+        refreshPiPState()
+        guard isPiPRunning else { return false }
+        let onActiveSpace = window.isOnActiveSpace
+        let visibleOnActiveSpace = onActiveSpace && window.occlusionState.contains(.visible) && !window.isMiniaturized
+        let keyAndActive = NSApp.isActive && window.isKeyWindow && onActiveSpace
+        let focusReturn = AutoPiPDecision.shouldDockPiPBack(mode: settings.data.autoPiP, appIsActive: NSApp.isActive,
+                                                            mainWindowFocused: keyAndActive, isPiPActive: isPiPRunning,
+                                                            autoStarted: pipStartedAutomatically)
+        let desktopReturn = AutoPiPDecision.shouldDockPiPOnDesktopReturn(mode: settings.data.autoPiP, isPiPActive: isPiPRunning,
+                                                                         autoStarted: pipStartedAutomatically,
+                                                                         windowVisibleOnActiveSpace: visibleOnActiveSpace)
+        guard focusReturn || desktopReturn else { return false }
+        stopPiP()
+        return true
+    }
+
+    private func evaluateAutoPiPOnFocusLoss() -> Bool {
+        refreshPiPState()
+        let pipRunning = isPiPRunning
+        if pipRunning { return true }
+        let playbackEligible = isPlaybackEligibleForPiP()
+        // A window left behind on another Space reports false here; the grace
+        // delay above covers the Space-switch animation.
+        let window = playerWindow
+        let windowOnActiveSpace = window?.isOnActiveSpace ?? true
+        guard AutoPiPDecision.shouldEnterPiP(mode: settings.data.autoPiP, appIsActive: NSApp.isActive,
+                                             windowOnActiveSpace: windowOnActiveSpace,
+                                             playbackEligible: playbackEligible, isPiPActive: pipRunning),
+              let pipController else { return false }
+        requestAutoPiP(pipController)
+        return true
+    }
+
+    private func requestAutoPiP(_ controller: AVPictureInPictureController) {
+        guard !isPiPRunning else { return }
+        isPiPStartPending = true
+        pipStartRequestedAt = Date()
+        pipStartedAutomatically = true
+        controller.startPictureInPicture()
+    }
+
+    /// Stops whichever controller actually owns the floating window (which may
+    /// be a superseded one after the player surface was rebuilt).
+    private func stopPiP() {
+        var seen = Set<ObjectIdentifier>()
+        let running = [activePiPController, pipController].compactMap { $0 }.filter {
+            $0.isPictureInPictureActive && seen.insert(ObjectIdentifier($0)).inserted
+        }
+        let wasPending = isPiPStartPending
+        isPiPStartPending = false
+        pipStartRequestedAt = nil
+        if !running.isEmpty {
+            for controller in running where piPStopsRequested.insert(ObjectIdentifier(controller)).inserted {
+                controller.stopPictureInPicture()
+            }
+        } else {
+            if wasPending, let current = pipController, piPStopsRequested.insert(ObjectIdentifier(current)).inserted {
+                current.stopPictureInPicture()
+            }
+            activePiPController = nil
+            isPiPActive = false
+        }
+    }
+
+    /// While detached, the PiP window is the only place the video plays. The
+    /// layer's SwiftUI view is gone with the player page, though, and AVKit
+    /// quietly ignores `stopPictureInPicture()` for a layer that no longer
+    /// belongs to a window. Park the layer in a tiny off-screen window so
+    /// docking and closing still work normally.
+    private func anchorDetachedPlayerLayer() {
+        guard pipAnchorWindow == nil, let layer = (activePiPController ?? pipController)?.playerLayer else { return }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        host.wantsLayer = true
+        layer.removeFromSuperlayer()
+        layer.frame = host.bounds
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        host.layer?.addSublayer(layer)
+        anchoredLayer = layer
+        let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 320, height: 180),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        window.contentView = host
+        window.orderFrontRegardless()
+        pipAnchorWindow = window
+    }
+
+    private func releasePiPAnchorWindow() {
+        guard let window = pipAnchorWindow else { return }
+        pipAnchorWindow = nil
+        if let layer = anchoredLayer {
+            anchoredLayer = nil
+            // Let go of the old surface's layer: detach it from the player and
+            // the superseded controller so nothing keeps it alive.
+            if let current = pipController, current.playerLayer === layer { pipController = nil }
+            if let active = activePiPController, active.playerLayer === layer { activePiPController = nil }
+            layer.player = nil
+            layer.removeFromSuperlayer()
+        }
+        window.orderOut(nil)
+        window.close()
+    }
+
+    // MARK: - Lifecycle
+
+    /// Stops playback when leaving the player page. If `keepPictureInPicture`
+    /// is true, playback continues in the floating PiP window.
+    func stop(keepPictureInPicture: Bool = false) {
+        refreshPiPState()
+        if keepPictureInPicture, isPiPRunning {
+            // Playback continues in the floating PiP window while the user is
+            // on another page. Nothing on screen can dock the video back into.
+            isPlayerUIDetached = true
+            anchorDetachedPlayerLayer()
+            return
+        }
+        persistProgress(force: true)
+        if let id = videoID { watchReporter.stop(videoID: id, position: currentTime) }
+        loadToken += 1
+        infoTask?.cancel()
+        recommendationsTask?.cancel()
+        resolveTask?.cancel()
+        servicesTask?.cancel()
+        captionTask?.cancel()
+        skipToastTask?.cancel()
+        autoPiPTask?.cancel()
+        spacePiPTask?.cancel()
+        dockPiPTask?.cancel()
+        stopPiP()
+        // If a PiP stop is still animating, keep the anchor window until
+        // didStop arrives (it is released there).
+        if !isPiPRunning { releasePiPAnchorWindow() }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemStatusObservation = nil
+        videoID = nil
+        playlistID = nil
+        watchInfo = nil
+        streamInfo = nil
+        phase = .idle
+        errorMessage = nil
+        isPlaying = false
+        isBuffering = false
+        currentTime = 0
+        duration = 0
+        loadedTime = 0
+        sponsorSegments = []
+        activeSkipToast = nil
+        rydVotes = nil
+        deArrowTitle = nil
+        deArrowThumbnailTime = nil
+        captionTracks = []
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = ""
+        captionCursor = 0
+        captionsEnabled = false
+        captionLoading = false
+        selectedVariantID = nil
+        isPiPActive = false
+        skipHandledIDs.removeAll()
+        skipIgnoredIDs.removeAll()
+        askShownIDs.removeAll()
+        activePiPController = nil
+        pipStartRequestedAt = nil
+        isPlayerUIDetached = false
+        pipStartedAutomatically = false
+        piPStopsRequested.removeAll()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+}
+
+/// Pure decision logic behind automatic Picture in Picture, kept separate from
+/// the AppKit notification plumbing so it can be unit-tested.
+enum AutoPiPDecision {
+    /// `appIsActive == false` means the app just lost focus. `windowOnActiveSpace`
+    /// distinguishes a Space switch (the window was left behind) from a focus
+    /// loss on the current Space.
+    static func shouldEnterPiP(mode: AutoPiPMode, appIsActive: Bool, windowOnActiveSpace: Bool,
+                               playbackEligible: Bool, isPiPActive: Bool) -> Bool {
+        guard mode.isEnabled, !appIsActive, !isPiPActive, playbackEligible else { return false }
+        return windowOnActiveSpace ? mode.handlesFocusLoss : mode.handlesSpaceSwitch
+    }
+
+    /// Docks a floating PiP video back inline when the user returns to the app
+    /// and its main window is key again on its own Space. Only PiP sessions
+    /// that auto-PiP started itself are docked; a manual PiP stays put.
+    static func shouldDockPiPBack(mode: AutoPiPMode, appIsActive: Bool, mainWindowFocused: Bool,
+                                  isPiPActive: Bool, autoStarted: Bool) -> Bool {
+        guard mode.isEnabled, appIsActive, isPiPActive, mainWindowFocused, autoStarted else { return false }
+        return true
+    }
+
+    /// Docks a floating PiP video back inline when the player window is visible
+    /// on the active desktop again — the user came back to its Space. Unlike
+    /// `shouldDockPiPBack`, this does not require SwifTube to be the active app:
+    /// when SwifTube was not selected while switching Spaces, returning to its
+    /// desktop never activates it, so the window's own state is the signal.
+    static func shouldDockPiPOnDesktopReturn(mode: AutoPiPMode, isPiPActive: Bool,
+                                             autoStarted: Bool,
+                                             windowVisibleOnActiveSpace: Bool) -> Bool {
+        guard mode.isEnabled, isPiPActive, autoStarted, windowVisibleOnActiveSpace else { return false }
+        return true
+    }
+
+    /// When the user navigated away from the player page, the floating window
+    /// is the only place the video plays. If PiP then ends for any reason
+    /// (closed by the user, replaced surface, failed restore), playback must
+    /// stop rather than continue invisibly on an unrelated page.
+    static func shouldStopPlaybackWhenPiPStops(isDetached: Bool, isPiPRunning: Bool) -> Bool {
+        isDetached && !isPiPRunning
+    }
+}
+
+private final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate {
+    var onStart: ((AVPictureInPictureController) -> Void)?
+    var onStop: ((AVPictureInPictureController) -> Void)?
+    var onRestoreUserInterface: (() -> Void)?
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onStart?(pictureInPictureController)
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onStop?(pictureInPictureController)
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        onStop?(pictureInPictureController)
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        onRestoreUserInterface?()
+        completionHandler(true)
+    }
+}
