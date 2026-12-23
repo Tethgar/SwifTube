@@ -20,6 +20,224 @@ struct SwifTubeCoreTests {
         #expect(SearchFilter(hd: true).encode() == "EgIgAQ==")
     }
 
+    // MARK: Minimal title-bar layout
+
+    @Test func minimalTitleBarReclaimsTopBarHeight() {
+        var data = AppSettingsData()
+        #expect(!data.isMinimalTitleBar)
+        data.setMinimalTitleBar(true)
+        #expect(data.isMinimalTitleBar)
+        #expect(TopBarView.resolvedHeight(for: data) == 0)
+        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.compactHeight)
+
+        data.compactTitleBarHeight = false
+        #expect(!data.isMinimalTitleBar)
+        #expect(TopBarView.resolvedHeight(for: data) == TopBarView.height)
+        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.height)
+
+        data = AppSettingsData()
+        data.compactTitleBarHeight = true
+        #expect(TopBarView.resolvedHeight(for: data) == TopBarView.compactHeight)
+        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.compactHeight)
+    }
+
+    // MARK: Sidebar navigation
+
+    @Test func sidebarAutoCollapsesOnWatchAndRestoresOnLeave() {
+        var state = SidebarNavigationState(visible: true)
+        state.move(from: .home, to: .watch(videoID: "v1"))
+        #expect(!state.visible)
+        #expect(state.autoCollapsed)
+        state.move(from: .watch(videoID: "v1"), to: .home)
+        #expect(state.visible)
+        #expect(!state.autoCollapsed)
+
+        var hidden = SidebarNavigationState(visible: false)
+        hidden.move(from: .home, to: .watch(videoID: "v1"))
+        #expect(!hidden.visible)
+        #expect(!hidden.autoCollapsed)
+        hidden.move(from: .watch(videoID: "v1"), to: .settings(.general))
+        #expect(!hidden.visible)
+        #expect(!hidden.autoCollapsed)
+
+        var reopened = SidebarNavigationState(visible: true)
+        reopened.move(from: .home, to: .watch(videoID: "v1"))
+        reopened.toggle()
+        #expect(reopened.visible)
+        #expect(!reopened.autoCollapsed)
+        reopened.move(from: .watch(videoID: "v1"), to: .watch(videoID: "v2"))
+        #expect(!reopened.visible)
+        #expect(reopened.autoCollapsed)
+        reopened.toggle()
+        reopened.move(from: .watch(videoID: "v2"), to: .home)
+        #expect(reopened.visible)
+    }
+
+    // MARK: Watch sidebar responsive layout
+
+    @Test func watchSidebarSwitchesToCompactLayout() {
+        #expect(WatchSidebarLayout.isCompact(contentWidth: 1131))
+        #expect(WatchSidebarLayout.isCompact(contentWidth: 1199))
+        #expect(!WatchSidebarLayout.isCompact(contentWidth: 1200))
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1131, isTheater: false) == WatchSidebarLayout.compactWidth)
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1131, isTheater: true) == WatchSidebarLayout.compactWidth)
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1200, isTheater: false) == WatchSidebarLayout.regularWidth)
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1440, isTheater: true) == WatchSidebarLayout.theaterWidth)
+    }
+
+    // MARK: Shorts shelf metadata
+
+    @Test func shortsLockupReadsViewCountFromSecondRow() throws {
+        let modern = try JSONValue.parse(Data(#"""
+        {
+          "entityId": "shorts-shelf-item-5-1Ven8-FsQ",
+          "overlayMetadata": {
+            "primaryText": { "content": "A Short title" },
+            "secondRow": { "metadataParts": [{ "text": { "content": "27M views" } }] }
+          }
+        }
+        """#.utf8))
+        let shorts = InnerTubeParser.parseShortsLockup(modern)
+        #expect(shorts?.id == "5-1Ven8-FsQ")
+        #expect(shorts?.title == "A Short title")
+        #expect(shorts?.viewsText == "27M views")
+        #expect(shorts?.isShort == true)
+
+        let legacy = try JSONValue.parse(Data(#"""
+        {
+          "entityId": "shorts-shelf-item-legacy123",
+          "overlayMetadata": {
+            "primaryText": { "content": "Legacy Short" },
+            "secondaryText": { "content": "13M views" }
+          }
+        }
+        """#.utf8))
+        let legacyShorts = InnerTubeParser.parseShortsLockup(legacy)
+        #expect(legacyShorts?.id == "legacy123")
+        #expect(legacyShorts?.viewsText == "13M views")
+    }
+
+    @Test func videoAuthorOEmbedParsing() {
+        #expect(VideoAuthorService.parseAuthor(Data(#"{"author_name":"Kseniia"}"#.utf8)) == "Kseniia")
+        #expect(VideoAuthorService.parseAuthor(Data(#"{"author_name":"  "}"#.utf8)) == nil)
+        #expect(VideoAuthorService.parseAuthor(Data("not json".utf8)) == nil)
+        let url = VideoAuthorService.url(for: "5-1Ven8-FsQ")
+        #expect(url != nil)
+        let items = URLComponents(url: url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(items.contains { $0.name == "url" && $0.value == "https://www.youtube.com/watch?v=5-1Ven8-FsQ" })
+    }
+
+    @Test func watchLayoutNarrowModeAndWindowMinimum() {
+        #expect(WatchSidebarLayout.isNarrow(contentWidth: 540))
+        #expect(WatchSidebarLayout.isNarrow(contentWidth: 759))
+        #expect(!WatchSidebarLayout.isNarrow(contentWidth: 760))
+        #expect(WatchSidebarLayout.isCompact(contentWidth: 540))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 540, isTheater: false))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 759, isTheater: false))
+        #expect(!WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 760, isTheater: false))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 1440, isTheater: true))
+        #expect(AppWindowMetrics.minWidth == 540)
+        #expect(AppWindowMetrics.minHeight == 360)
+    }
+
+    @Test func sidebarIconsOnlyNarrowsSidebar() {
+        var data = AppSettingsData()
+        #expect(SidebarLayout.width(for: data) == SidebarLayout.regularWidth)
+        data.setMinimalTitleBar(true)
+        #expect(SidebarLayout.width(for: data) == SidebarLayout.minimalWidth)
+        data.sidebarIconsOnly = true
+        #expect(SidebarLayout.width(for: data) == SidebarLayout.iconsOnlyWidth)
+        #expect(SidebarLayout.iconsOnlyWidth == 80)
+    }
+
+    // MARK: Scrub bar chapter lookup
+
+    @Test func scrubBarChapterLookupMatchesHoveredTime() {
+        let chapters = [
+            Chapter(title: "Intro", start: 0, thumbnail: nil),
+            Chapter(title: "Middle", start: 120, thumbnail: nil),
+            Chapter(title: "End", start: 300, thumbnail: nil),
+        ]
+        #expect(PlayerScrubBar.chapter(at: 0, in: chapters)?.title == "Intro")
+        #expect(PlayerScrubBar.chapter(at: 119.9, in: chapters)?.title == "Intro")
+        #expect(PlayerScrubBar.chapter(at: 120, in: chapters)?.title == "Middle")
+        #expect(PlayerScrubBar.chapter(at: 299.9, in: chapters)?.title == "Middle")
+        #expect(PlayerScrubBar.chapter(at: 300, in: chapters)?.title == "End")
+        #expect(PlayerScrubBar.chapter(at: 500, in: chapters)?.title == "End")
+        #expect(PlayerScrubBar.chapter(at: -1, in: chapters) == nil)
+        #expect(PlayerScrubBar.chapter(at: 10, in: []) == nil)
+        let lateStart = [Chapter(title: "After intro", start: 15, thumbnail: nil)]
+        #expect(PlayerScrubBar.chapter(at: 10, in: lateStart) == nil)
+    }
+
+    // MARK: Signed-in playback helpers
+
+    @Test func ytDlpStreamHelpersFormatCookiesAndParseOutput() throws {
+        let cookies = ["SID": "sid-value", "SAPISID": "sapi-value"]
+        let contents = YtDlpStreamOutput.cookieFileContents(cookies: cookies)
+        #expect(contents.hasPrefix("# Netscape HTTP Cookie File\n"))
+        #expect(contents.contains(".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsapi-value"))
+        #expect(contents.contains(".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsid-value"))
+        #expect(contents.split(separator: "\n").count == 3)
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftube-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cookieURL = try YtDlpStreamOutput.writeCookieFile(cookies: cookies, in: directory)
+        #expect(cookieURL.lastPathComponent.hasPrefix("swiftube-cookies-"))
+        #expect((try String(contentsOf: cookieURL, encoding: .utf8)) == contents)
+        let attributes = try FileManager.default.attributesOfItem(atPath: cookieURL.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        let arguments = YtDlpStreamOutput.arguments(cookiePath: cookieURL.path, videoID: "vid123")
+        #expect(arguments.contains("--cookies"))
+        #expect(arguments.contains(cookieURL.path))
+        #expect(arguments.last == "https://www.youtube.com/watch?v=vid123")
+
+        let parsed = YtDlpStreamOutput.parse("640\n360\n25\nhttps://cdn.example/video.mp4\n")
+        #expect(parsed?.url == "https://cdn.example/video.mp4")
+        #expect(parsed?.width == 640)
+        #expect(parsed?.height == 360)
+        #expect(parsed?.fps == 25)
+        let missing = YtDlpStreamOutput.parse("NA\nNA\nNA\nhttps://cdn.example/video.mp4")
+        #expect(missing?.width == 0)
+        #expect(missing?.fps == 0)
+        #expect(YtDlpStreamOutput.parse("no stream here") == nil)
+    }
+
+    @Test @MainActor func playbackAuthUsesActiveAccountCredential() async {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let browserManager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let browserAuth = await browserManager.playbackAuth()
+        if case .browser(let cookies)? = browserAuth {
+            #expect(cookies["SID"] == "sid-value")
+            #expect(cookies["SAPISID"] == "sapi-value")
+        } else {
+            Issue.record("Expected browser playback auth")
+        }
+
+        let tvJSON = """
+        {"active":{"tv":{"_0":{"accessToken":"tv-token","refreshToken":"refresh-token","expiresAt":9999999999,"account":{"name":"TV User","handle":null,"avatar":null}}}},"saved":[]}
+        """
+        let tvManager = AccountManager(credentials: MemoryCredentialStore(initial: Data(tvJSON.utf8)))
+        let tvAuth = await tvManager.playbackAuth()
+        if case .tv(let token)? = tvAuth {
+            #expect(token == "tv-token")
+        } else {
+            Issue.record("Expected TV playback auth")
+        }
+
+        let signedOut = AccountManager(credentials: MemoryCredentialStore())
+        let signedOutAuth = await signedOut.playbackAuth()
+        if case nil = signedOutAuth {
+        } else {
+            Issue.record("Signed-out manager should not provide playback auth")
+        }
+    }
+
     // MARK: Time helpers
 
     @Test func durationFormattingAndParsing() {

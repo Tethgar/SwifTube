@@ -22,6 +22,25 @@ struct ActiveDownload: Identifiable, Equatable {
     var filePath: String?
 }
 
+/// Finds the yt-dlp executable used for downloads and signed-in stream fallback.
+enum YtDlpLocator {
+    static func locate(custom: String) -> String? {
+        var candidates: [String] = []
+        let custom = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty { candidates.append(custom) }
+        if let bundled = Bundle.main.path(forResource: "yt-dlp", ofType: nil) { candidates.append(bundled) }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("SwifTube/bin/yt-dlp").path
+        if let support { candidates.append(support) }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/opt/local/bin/yt-dlp",
+            "/run/current-system/sw/bin/yt-dlp", NSString(string: "~/.local/bin/yt-dlp").expandingTildeInPath,
+            "/usr/bin/yt-dlp",
+        ])
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+}
+
 /// Downloads videos with yt-dlp, mirroring the original desktop app's download
 /// manager. yt-dlp is optional and can be located automatically or installed
 /// with Homebrew from Settings.
@@ -72,18 +91,7 @@ final class DownloadManager {
         if let cached = cachedYtDlp, cached.revision == revision, cached.custom == custom {
             return cached.path
         }
-        var candidates: [String] = []
-        if !custom.isEmpty { candidates.append(custom) }
-        if let bundled = Bundle.main.path(forResource: "yt-dlp", ofType: nil) { candidates.append(bundled) }
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("SwifTube/bin/yt-dlp").path
-        if let support { candidates.append(support) }
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/opt/local/bin/yt-dlp",
-            "/run/current-system/sw/bin/yt-dlp", NSString(string: "~/.local/bin/yt-dlp").expandingTildeInPath,
-            "/usr/bin/yt-dlp",
-        ])
-        let found = candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        let found = YtDlpLocator.locate(custom: custom)
         cachedYtDlp = (revision, custom, found)
         return found
     }

@@ -4,12 +4,13 @@ import Observation
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
-    case general, player, sponsorblock, filters, downloads, about
+    case general, visual, player, sponsorblock, filters, downloads, about
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .general: return "General"
+        case .visual: return "Visual Settings"
         case .player: return "Player"
         case .sponsorblock: return "SponsorBlock & DeArrow"
         case .filters: return "Content Filters"
@@ -20,6 +21,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     var symbol: String {
         switch self {
         case .general: return "gearshape"
+        case .visual: return "eye"
         case .player: return "play.circle"
         case .sponsorblock: return "checkmark.shield"
         case .filters: return "line.3.horizontal.decrease.circle"
@@ -57,6 +59,30 @@ struct ToastMessage: Identifiable, Equatable {
     var style: Style = .info
 }
 
+/// Route-driven sidebar visibility: collapses on entering a watch page and
+/// restores only when that collapse was automatic.
+struct SidebarNavigationState: Equatable {
+    var visible: Bool = true
+    var autoCollapsed: Bool = false
+
+    mutating func move(from oldRoute: Route, to newRoute: Route) {
+        if newRoute.isWatchRoute {
+            if visible {
+                visible = false
+                autoCollapsed = true
+            }
+        } else if oldRoute.isWatchRoute, autoCollapsed {
+            visible = true
+            autoCollapsed = false
+        }
+    }
+
+    mutating func toggle() {
+        autoCollapsed = false
+        visible.toggle()
+    }
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -71,6 +97,7 @@ final class AppState {
     var searchText = ""
     var sidebarVisible = true
     var isFullscreenPlayer = false
+    var isWatchTheater = false
     var isMiniPlayerActive = false
     var refreshID = 0
     /// Bumped by the manual refresh button on the Home screen so it fetches a
@@ -83,6 +110,7 @@ final class AppState {
     var saveSheetVideo: VideoItem?
     private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var subscriptionChangesInFlight: Set<String> = []
+    @ObservationIgnored private var sidebarAutoCollapsed = false
 
     var account: AccountManager { AccountManager.shared }
 
@@ -260,6 +288,7 @@ final class AppState {
 
     func push(_ route: Route) {
         playerWillLeave(route)
+        updateSidebarForRouteChange(to: route)
         forwardStack.removeAll()
         if path.count > 100 { path.removeFirst(path.count - 100) }
         path.append(route)
@@ -267,11 +296,13 @@ final class AppState {
 
     func replaceTop(_ route: Route) {
         playerWillLeave(route)
+        updateSidebarForRouteChange(to: route)
         if path.isEmpty { path = [route] } else { path[path.count - 1] = route }
     }
 
     func goRoot(_ route: Route) {
         playerWillLeave(route)
+        updateSidebarForRouteChange(to: route)
         forwardStack.removeAll()
         path = [route]
         isFullscreenPlayer = false
@@ -281,6 +312,7 @@ final class AppState {
         guard let current = path.last else { return }
         let target: Route = path.count >= 2 ? path[path.count - 2] : .home
         playerWillLeave(target)
+        updateSidebarForRouteChange(to: target)
         path.removeLast()
         forwardStack.append(current)
         isFullscreenPlayer = false
@@ -289,7 +321,24 @@ final class AppState {
     func forward() {
         guard let next = forwardStack.popLast() else { return }
         playerWillLeave(next)
+        updateSidebarForRouteChange(to: next)
         path.append(next)
+    }
+
+    /// Hides the sidebar while watching a video, restoring it on leaving the
+    /// watch page unless the user changed the sidebar manually in the meantime.
+    private func updateSidebarForRouteChange(to newRoute: Route) {
+        var state = SidebarNavigationState(visible: sidebarVisible, autoCollapsed: sidebarAutoCollapsed)
+        state.move(from: route, to: newRoute)
+        sidebarVisible = state.visible
+        sidebarAutoCollapsed = state.autoCollapsed
+    }
+
+    func toggleSidebar() {
+        var state = SidebarNavigationState(visible: sidebarVisible, autoCollapsed: sidebarAutoCollapsed)
+        state.toggle()
+        sidebarVisible = state.visible
+        sidebarAutoCollapsed = state.autoCollapsed
     }
 
     func reload() {

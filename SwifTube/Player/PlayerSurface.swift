@@ -80,6 +80,13 @@ struct PlayerLayerView: NSViewRepresentable {
 
 // MARK: - Scrub bar
 
+private struct ScrubTooltipWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct PlayerScrubBar: View {
     let duration: Double
     let currentTime: Double
@@ -89,7 +96,20 @@ struct PlayerScrubBar: View {
     let onSeek: (Double) -> Void
 
     @State private var dragFraction: Double?
+    @State private var hoverFraction: Double?
+    @State private var tooltipWidth: CGFloat = 0
     @State private var hovering = false
+
+    static func chapter(at time: Double, in chapters: [Chapter]) -> Chapter? {
+        chapters
+            .filter { $0.start <= time }
+            .max { $0.start < $1.start }
+    }
+
+    private var hoveredChapter: Chapter? {
+        guard let hoverFraction, duration > 0 else { return nil }
+        return Self.chapter(at: hoverFraction * duration, in: chapters)
+    }
 
     private var playedFraction: Double {
         if let dragFraction { return dragFraction }
@@ -136,8 +156,56 @@ struct PlayerScrubBar: View {
                     .opacity(hovering || dragFraction != nil || duration > 0 ? 1 : 0)
             }
             .frame(width: width, height: 20)
+            .overlay(alignment: .topLeading) {
+                if let chapter = hoveredChapter, let hoverFraction, width > 0 {
+                    let trimmed = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = trimmed.isEmpty ? chapter.startText : trimmed
+                    let measured = tooltipWidth > 0 ? tooltipWidth : 120
+                    let clampedWidth = min(measured, max(60, width - 8))
+                    let half = clampedWidth / 2
+                    let minX = min(width / 2, half + 4)
+                    let maxX = max(minX, width - half - 4)
+                    let x = min(max(width * hoverFraction, minX), maxX)
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.black.opacity(0.82))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                        .frame(maxWidth: 260)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: ScrubTooltipWidthKey.self, value: proxy.size.width)
+                            }
+                        )
+                        .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
+                        .position(x: x, y: -8)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
             .contentShape(Rectangle())
-            .onHover { hovering = $0 }
+            .onHover { inside in
+                hovering = inside
+                if !inside { hoverFraction = nil }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    hoverFraction = width > 0 ? min(1, max(0, location.x / width)) : nil
+                case .ended:
+                    hoverFraction = nil
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -202,20 +270,51 @@ struct PlayerControlsBar: View {
         VStack(spacing: 7) {
             PlayerScrubBarHost(player: player)
 
-            HStack(spacing: 4) {
-                PlayerIconButton(symbol: player.isPlaying ? "pause.fill" : "play.fill", help: "Play/Pause (Space)", size: 17) {
-                    player.togglePlayPause()
-                }
-                PlayerIconButton(symbol: "gobackward.10", help: "Back 10 seconds (J)") {
-                    player.skip(by: -10)
-                }
-                PlayerIconButton(symbol: "goforward.10", help: "Forward 10 seconds (L)") {
-                    player.skip(by: 10)
-                }
+            ViewThatFits(in: .horizontal) {
+                controlsRow(
+                    showVolumeSlider: true, showQuality: true, showSpeed: true,
+                    showPiP: true, showMiniPlayer: true, showTheater: true,
+                    showFullscreen: true, showCaptions: true
+                )
+                controlsRow(
+                    showVolumeSlider: false, showQuality: true, showSpeed: true,
+                    showPiP: false, showMiniPlayer: false, showTheater: true,
+                    showFullscreen: true, showCaptions: true
+                )
+                controlsRow(
+                    showVolumeSlider: false, showQuality: false, showSpeed: false,
+                    showPiP: false, showMiniPlayer: false, showTheater: false,
+                    showFullscreen: true, showCaptions: true
+                )
+            }
+        }
+    }
 
-                PlayerIconButton(symbol: player.isMuted || player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill", help: "Mute (M)") {
-                    player.toggleMute()
-                }
+    private func controlsRow(
+        showVolumeSlider: Bool,
+        showQuality: Bool,
+        showSpeed: Bool,
+        showPiP: Bool,
+        showMiniPlayer: Bool,
+        showTheater: Bool,
+        showFullscreen: Bool,
+        showCaptions: Bool
+    ) -> some View {
+        HStack(spacing: 4) {
+            PlayerIconButton(symbol: player.isPlaying ? "pause.fill" : "play.fill", help: "Play/Pause (Space)", size: 17) {
+                player.togglePlayPause()
+            }
+            PlayerIconButton(symbol: "gobackward.10", help: "Back 10 seconds (J)") {
+                player.skip(by: -10)
+            }
+            PlayerIconButton(symbol: "goforward.10", help: "Forward 10 seconds (L)") {
+                player.skip(by: 10)
+            }
+
+            PlayerIconButton(symbol: player.isMuted || player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill", help: "Mute (M)") {
+                player.toggleMute()
+            }
+            if showVolumeSlider {
                 Slider(
                     value: Binding(get: { player.volume }, set: { player.setVolume($0) }),
                     in: 0...1,
@@ -224,48 +323,50 @@ struct PlayerControlsBar: View {
                 .controlSize(.mini)
                 .frame(width: 72)
                 .tint(.white)
+            }
 
-                PlayerTimeLabel(player: player)
-                    .padding(.leading, 8)
+            PlayerTimeLabel(player: player)
+                .padding(.leading, 8)
 
-                Spacer(minLength: 8)
+            Spacer(minLength: 8)
 
-                if !player.captionTracks.isEmpty {
-                    Menu {
-                        captionMenuContent
-                    } label: {
-                        menuLabel(player.captionsEnabled ? "CC" : "CC", symbol: player.captionsEnabled ? "captions.bubble.fill" : "captions.bubble", dimmed: !player.captionsEnabled)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Captions")
+            if showCaptions, !player.captionTracks.isEmpty {
+                Menu {
+                    captionMenuContent
+                } label: {
+                    menuLabel(player.captionsEnabled ? "CC" : "CC", symbol: player.captionsEnabled ? "captions.bubble.fill" : "captions.bubble", dimmed: !player.captionsEnabled)
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Captions")
+            }
 
-                if !player.variants.isEmpty {
-                    Menu {
+            if showQuality, !player.variants.isEmpty {
+                Menu {
+                    Button {
+                        player.setQuality(nil)
+                    } label: {
+                        menuChoice("Auto", selected: player.selectedVariantID == nil)
+                    }
+                    Divider()
+                    ForEach(player.variants) { variant in
                         Button {
-                            player.setQuality(nil)
+                            player.setQuality(variant)
                         } label: {
-                            menuChoice("Auto", selected: player.selectedVariantID == nil)
+                            menuChoice("\(variant.label)  ·  \(bitrateLabel(variant.bandwidth))", selected: player.selectedVariantID == variant.url)
                         }
-                        Divider()
-                        ForEach(player.variants) { variant in
-                            Button {
-                                player.setQuality(variant)
-                            } label: {
-                                menuChoice("\(variant.label)  ·  \(bitrateLabel(variant.bandwidth))", selected: player.selectedVariantID == variant.url)
-                            }
-                        }
-                    } label: {
-                        menuLabel(player.selectedVariant?.label ?? "Auto", symbol: "slider.horizontal.3", dimmed: false)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Quality")
+                } label: {
+                    menuLabel(player.selectedVariant?.label ?? "Auto", symbol: "slider.horizontal.3", dimmed: false)
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Quality")
+            }
 
+            if showSpeed {
                 Menu {
                     ForEach(speeds, id: \.self) { value in
                         Button {
@@ -281,33 +382,35 @@ struct PlayerControlsBar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("Playback speed")
+            }
 
+            if showPiP {
                 PlayerIconButton(symbol: player.isPiPActive ? "pip.exit" : "pip.enter", help: "Picture in Picture (P)", active: player.isPiPActive) {
                     player.togglePictureInPicture()
                 }
-
-                if let onMiniPlayer {
-                    PlayerIconButton(symbol: "rectangle.bottomthird.inset.filled", help: "Miniplayer (I)") {
-                        onMiniPlayer()
-                    }
-                }
-
-                if showTheaterButton, !isFullscreen {
-                    PlayerIconButton(symbol: "rectangle.inset.filled", help: "Theater Mode (T)", active: isTheater) {
-                        onToggleTheater?()
-                    }
-                }
-                if showFullscreenButton {
-                    PlayerIconButton(
-                        symbol: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        help: isFullscreen ? "Exit Fullscreen (Esc)" : "Fullscreen (F)"
-                    ) {
-                        onToggleFullscreen?()
-                    }
-                }
-
-                PlayerMoreMenu(player: player)
             }
+
+            if showMiniPlayer, let onMiniPlayer {
+                PlayerIconButton(symbol: "rectangle.bottomthird.inset.filled", help: "Miniplayer (I)") {
+                    onMiniPlayer()
+                }
+            }
+
+            if showTheaterButton, showTheater, !isFullscreen {
+                PlayerIconButton(symbol: "rectangle.inset.filled", help: "Theater Mode (T)", active: isTheater) {
+                    onToggleTheater?()
+                }
+            }
+            if showFullscreenButton, showFullscreen {
+                PlayerIconButton(
+                    symbol: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    help: isFullscreen ? "Exit Fullscreen (Esc)" : "Fullscreen (F)"
+                ) {
+                    onToggleFullscreen?()
+                }
+            }
+
+            PlayerMoreMenu(player: player)
         }
     }
 
@@ -462,6 +565,9 @@ private struct PlayerMoreMenu: View {
 
 private final class ChromeActivityClock {
     private var lastTouch = ProcessInfo.processInfo.systemUptime
+    var menuTrackingDepth = 0
+
+    var isMenuTracking: Bool { menuTrackingDepth > 0 }
 
     func touch() {
         lastTouch = ProcessInfo.processInfo.systemUptime
@@ -490,6 +596,7 @@ struct PlayerChrome: View {
     @State private var hovering = false
     @State private var interactionIdle = false
     @State private var cursorHidden = false
+    @State private var isMenuTracking = false
     @State private var hideChromeTask: Task<Void, Never>?
     @State private var activityClock = ChromeActivityClock()
 
@@ -498,7 +605,7 @@ struct PlayerChrome: View {
     }
 
     private var controlsVisible: Bool {
-        !playbackActive || (hovering && !interactionIdle)
+        !playbackActive || isMenuTracking || (hovering && !interactionIdle)
     }
 
     var body: some View {
@@ -646,6 +753,12 @@ struct PlayerChrome: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if hovering { pointerActivity() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            menuTrackingBegan()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            menuTrackingEnded()
+        }
         .onDisappear {
             stopHidingChrome()
         }
@@ -677,6 +790,25 @@ struct PlayerChrome: View {
         showCursor()
     }
 
+    /// Keep the pointer and controls alive while any AppKit menu (including
+    /// nested download/quality menus) is tracking. Menu tracking runs its own
+    /// event loop, so the normal hover/activity monitor stops receiving the
+    /// pointer events that would otherwise keep the chrome awake.
+    private func menuTrackingBegan() {
+        activityClock.menuTrackingDepth += 1
+        isMenuTracking = true
+        activityClock.touch()
+        stopHidingChrome()
+    }
+
+    private func menuTrackingEnded() {
+        activityClock.menuTrackingDepth = max(0, activityClock.menuTrackingDepth - 1)
+        guard activityClock.menuTrackingDepth == 0 else { return }
+        isMenuTracking = false
+        activityClock.touch()
+        pointerActivity()
+    }
+
     /// Starts a single polling task that hides the controls once the pointer
     /// has been idle long enough. Pointer events only touch the clock; they do
     /// not cancel or recreate the task.
@@ -690,6 +822,10 @@ struct PlayerChrome: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
                 if Task.isCancelled { return }
+                if activityClock.isMenuTracking {
+                    activityClock.touch()
+                    continue
+                }
                 guard playbackActive, hovering else { return }
                 // Keep the controls up while the user is dragging or holding a click.
                 if NSEvent.pressedMouseButtons != 0 {

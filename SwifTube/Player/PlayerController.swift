@@ -351,7 +351,9 @@ final class PlayerController {
         resolveTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let info = try await StreamResolver.shared.resolve(videoID: videoID)
+                let auth = await AccountManager.shared.playbackAuth()
+                let ytDlp = YtDlpLocator.locate(custom: settings.data.ytDlpPath)
+                let info = try await StreamResolver.shared.resolve(videoID: videoID, auth: auth, ytDlpPath: ytDlp)
                 guard !Task.isCancelled, self.loadToken == token else { return }
                 self.installStream(info, token: token)
             } catch {

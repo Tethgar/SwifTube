@@ -328,12 +328,13 @@ struct ThumbnailView: View {
 struct MetadataLine: View {
     let video: VideoItem
     var hideViewCounts = false
+    var fontSize: CGFloat = 12
     @Environment(\.theme) private var theme
 
     var body: some View {
         let parts = metadataParts
         Text(parts.joined(separator: "  ·  "))
-            .font(.system(size: 12))
+            .font(.system(size: fontSize))
             .foregroundStyle(theme.textSecondary)
             .lineLimit(1)
     }

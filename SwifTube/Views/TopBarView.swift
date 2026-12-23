@@ -2,12 +2,26 @@ import SwiftUI
 
 struct TopBarView: View {
     static let height: CGFloat = 52
+    static let compactHeight: CGFloat = 36
+
+    static func resolvedHeight(for data: AppSettingsData) -> CGFloat {
+        if data.isMinimalTitleBar { return 0 }
+        return data.compactTitleBarHeight ? compactHeight : height
+    }
+
+    /// Height of the navigation axis that the floating traffic lights align to.
+    /// In pure minimal mode the bar collapses to zero, but the hover chrome
+    /// still centers on the compact-bar axis.
+    static func chromeAnchorHeight(for data: AppSettingsData) -> CGFloat {
+        data.isMinimalTitleBar ? compactHeight : resolvedHeight(for: data)
+    }
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @Bindable private var boundApp: AppState
     @FocusState private var searchFocused: Bool
     @State private var showAccountPopover = false
+    @State private var searchExpanded = false
     @State private var searchButtonHovering = false
     @State private var suggestions: [String] = []
     @State private var selectedIndex = -1
@@ -18,51 +32,61 @@ struct TopBarView: View {
         self.boundApp = app
     }
 
+    private var barHeight: CGFloat {
+        Self.resolvedHeight(for: app.settings.data)
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 2) {
-                if !app.sidebarVisible { Spacer().frame(width: 80) }
-                IconButton(symbol: "line.3.horizontal", help: "Toggle Sidebar") {
-                    withAnimation(.easeInOut(duration: 0.2)) { app.sidebarVisible.toggle() }
-                }
-                if !app.sidebarVisible {
-                    IconButton(symbol: "house", help: "Home", active: app.route == .home) {
-                        app.goRoot(.home)
+            if !app.settings.data.hideNavigationButtons {
+                HStack(spacing: 2) {
+                    if !app.sidebarVisible { Spacer().frame(width: 80) }
+                    IconButton(symbol: "line.3.horizontal", help: "Toggle Sidebar") {
+                        withAnimation(.easeInOut(duration: 0.2)) { app.toggleSidebar() }
                     }
-                    .transition(.opacity.combined(with: .move(edge: .leading)))
+                    if !app.sidebarVisible {
+                        IconButton(symbol: "house", help: "Home", active: app.route == .home) {
+                            app.goRoot(.home)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .leading)))
+                    }
+                    IconButton(symbol: "arrow.left", help: "Back (⌘[)") { app.back() }
+                        .disabled(!app.canGoBack)
+                        .opacity(app.canGoBack ? 1 : 0.35)
+                    IconButton(symbol: "arrow.right", help: "Forward (⌘])") { app.forward() }
+                        .disabled(!app.canGoForward)
+                        .opacity(app.canGoForward ? 1 : 0.35)
+                    IconButton(symbol: "arrow.clockwise", help: "Reload (⌘R)") {
+                        app.reload()
+                    }
+                    .accessibilityLabel("Reload")
                 }
-                IconButton(symbol: "arrow.left", help: "Back (⌘[)") { app.back() }
-                    .disabled(!app.canGoBack)
-                    .opacity(app.canGoBack ? 1 : 0.35)
-                IconButton(symbol: "arrow.right", help: "Forward (⌘])") { app.forward() }
-                    .disabled(!app.canGoForward)
-                    .opacity(app.canGoForward ? 1 : 0.35)
-                IconButton(symbol: "arrow.clockwise", help: "Reload (⌘R)") {
-                    app.reload()
-                }
-                .accessibilityLabel("Reload")
             }
 
             Spacer(minLength: 8)
 
-            searchField
+            if !app.settings.data.hideTitleBarIcons {
+                searchControl
 
-            Spacer(minLength: 8)
-
-            HStack(spacing: 4) {
-                IconButton(symbol: "arrow.down.circle", help: "Downloads") {
-                    app.goRoot(.downloads)
+                HStack(spacing: 4) {
+                    IconButton(symbol: "arrow.down.circle", help: "Downloads") {
+                        app.goRoot(.downloads)
+                    }
+                    IconButton(symbol: "gearshape", help: "Settings (⌘,)", active: app.route.isSettingsRoute) {
+                        app.goRoot(.settings(.general))
+                    }
+                    accountControl
                 }
-                IconButton(symbol: "gearshape", help: "Settings (⌘,)", active: app.route.isSettingsRoute) {
-                    app.goRoot(.settings(.general))
-                }
-                accountControl
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: searchExpanded)
         .padding(.horizontal, 9)
-        .frame(height: Self.height)
+        .frame(height: barHeight)
         .background(theme.topBar)
         .zIndex(30)
+        .onChange(of: app.settings.data.hideTitleBarIcons) { _, hidden in
+            if hidden { closeSearch() }
+        }
     }
 
     @ViewBuilder
@@ -127,7 +151,11 @@ struct TopBarView: View {
 
     private var searchButton: some View {
         Button {
-            submit()
+            if searchExpanded {
+                submit()
+            } else {
+                openSearch()
+            }
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 14, weight: .bold))
@@ -152,7 +180,67 @@ struct TopBarView: View {
         .accessibilityLabel("Search")
     }
 
-    private var searchField: some View {
+    private var searchControl: some View {
+        HStack(spacing: 8) {
+            if searchExpanded {
+                searchInputContent
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+            searchButton
+        }
+        .padding(.leading, searchExpanded ? 12 : 0)
+        .padding(.trailing, 2)
+        .frame(height: 36)
+        .frame(maxWidth: searchExpanded ? 640 : 34)
+        .background(theme.field, in: Capsule(style: .continuous))
+        .clipShape(Capsule(style: .continuous))
+        .overlay(alignment: .top) {
+            if searchFocused, interactionActive, !dropdownEntries.isEmpty {
+                suggestionPanel
+                    .offset(y: 46)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        // Clicking anywhere outside the field (or its suggestions panel)
+        // dismisses the suggestions and closes the search box.
+        .background(
+            OutsideClickMonitor(
+                isActive: searchExpanded,
+                extraBottomInset: dropdownEntries.isEmpty ? 0 : 420
+            ) {
+                closeSearch()
+            }
+        )
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if searchExpanded { closeSearch() }
+        }
+        .onChange(of: app.searchText) { _, newValue in
+            selectedIndex = -1
+            if searchFocused { interactionActive = true }
+            scheduleSuggestions(newValue)
+        }
+        .onChange(of: searchFocused) { _, focused in
+            if !focused {
+                suggestTask?.cancel()
+                suggestions = []
+                selectedIndex = -1
+                interactionActive = false
+            } else if interactionActive {
+                scheduleSuggestions(app.searchText)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in
+            openSearch()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dismissSearchFocus)) { _ in
+            closeSearch()
+        }
+        .onChange(of: app.route) { _, _ in
+            closeSearch()
+        }
+    }
+
+    private var searchInputContent: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 14, weight: .medium))
@@ -179,7 +267,7 @@ struct TopBarView: View {
                     return .handled
                 }
                 .onKeyPress(.escape) {
-                    dismissSuggestions()
+                    closeSearch()
                     return .handled
                 }
             if !app.searchText.isEmpty {
@@ -200,58 +288,27 @@ struct TopBarView: View {
                 .help("Clear search")
                 .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
-            searchButton
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 2)
-        .frame(height: 36)
-        .frame(maxWidth: 640)
-        .background(theme.field, in: Capsule(style: .continuous))
-        .overlay(alignment: .top) {
-            if searchFocused, interactionActive, !dropdownEntries.isEmpty {
-                suggestionPanel
-                    .offset(y: 46)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private func openSearch() {
+        if !searchExpanded {
+            withAnimation(.easeOut(duration: 0.2)) {
+                searchExpanded = true
             }
         }
-        // Clicking anywhere outside the field (or its suggestions panel)
-        // dismisses the suggestions, like a native popup menu.
-        .background(
-            OutsideClickMonitor(
-                isActive: searchFocused && interactionActive && !dropdownEntries.isEmpty,
-                extraBottomInset: dropdownEntries.isEmpty ? 0 : 420
-            ) {
-                dismissSuggestions()
-            }
-        )
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            if searchFocused { dismissSuggestions() }
-        }
-        .onChange(of: app.searchText) { _, newValue in
-            selectedIndex = -1
-            if searchFocused { interactionActive = true }
-            scheduleSuggestions(newValue)
-        }
-        .onChange(of: searchFocused) { _, focused in
-            if !focused {
-                suggestTask?.cancel()
-                suggestions = []
-                selectedIndex = -1
-                interactionActive = false
-            } else if interactionActive {
-                scheduleSuggestions(app.searchText)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in
+        interactionActive = true
+        DispatchQueue.main.async {
             searchFocused = true
-            interactionActive = true
             scheduleSuggestions(app.searchText)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .dismissSearchFocus)) { _ in
-            dismissSuggestions()
-        }
-        .onChange(of: app.route) { _, _ in
-            dismissSuggestions()
+    }
+
+    private func closeSearch() {
+        dismissSuggestions()
+        guard searchExpanded else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            searchExpanded = false
         }
     }
 
@@ -362,8 +419,11 @@ struct TopBarView: View {
         suggestTask?.cancel()
         suggestions = []
         selectedIndex = -1
-        searchFocused = false
+        if searchFocused { searchFocused = false }
         interactionActive = false
+        withAnimation(.easeOut(duration: 0.2)) {
+            searchExpanded = false
+        }
         app.handleSearchSubmit(resolved)
     }
 }
@@ -543,6 +603,241 @@ struct OutsideClickMonitor: NSViewRepresentable {
 
         deinit {
             if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
+
+/// Top-level application menu with a search field, recent searches, and live
+/// YouTube suggestions (similar to the Help menu's search field).
+@MainActor
+final class SearchMenuController: NSObject, NSMenuDelegate, NSSearchFieldDelegate {
+    private let app: AppState
+    let menuItem = NSMenuItem(title: "Search", action: nil, keyEquivalent: "")
+    private let menu = NSMenu(title: "Search")
+    private let searchField = NSSearchField(frame: .zero)
+    private let searchItem = NSMenuItem()
+    private let separatorItem = NSMenuItem.separator()
+    private var suggestionTask: Task<Void, Never>?
+    private var suggestionGeneration = 0
+    private var query = ""
+    private var suggestions: [String] = []
+
+    init(app: AppState) {
+        self.app = app
+        super.init()
+        configureMenu()
+    }
+
+    deinit {
+        suggestionTask?.cancel()
+    }
+
+    private func configureMenu() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 40))
+        searchField.frame = NSRect(x: 10, y: 8, width: 300, height: 24)
+        searchField.autoresizingMask = [.width]
+        searchField.placeholderString = "Search YouTube"
+        searchField.delegate = self
+        searchField.sendsSearchStringImmediately = true
+        searchField.sendsWholeSearchString = false
+        container.addSubview(searchField)
+
+        searchItem.title = "Search"
+        searchItem.view = container
+        menu.addItem(searchItem)
+        menu.addItem(separatorItem)
+        menu.delegate = self
+        menu.autoenablesItems = false
+        rebuildMenu()
+        menuItem.submenu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        rebuildMenu()
+    }
+
+    func menuDidOpen(_ menu: NSMenu) {
+        focusSearchField()
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            self?.focusSearchField()
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        suggestionTask?.cancel()
+        suggestionGeneration += 1
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.query = ""
+            self.suggestions = []
+            if !self.searchField.stringValue.isEmpty {
+                self.searchField.stringValue = ""
+            }
+            self.rebuildMenu()
+        }
+    }
+
+    private func focusSearchField() {
+        guard let window = searchField.window else { return }
+        window.makeFirstResponder(searchField)
+        searchField.currentEditor()?.selectedRange = NSRange(location: searchField.stringValue.utf16.count, length: 0)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSSearchField, field === searchField else { return }
+        query = searchField.stringValue
+        suggestions = []
+        rebuildMenu()
+        scheduleSuggestions(query)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            submitCurrent()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            menu.cancelTracking()
+            return true
+        }
+        return false
+    }
+
+    private func scheduleSuggestions(_ raw: String) {
+        suggestionTask?.cancel()
+        suggestionGeneration += 1
+        let generation = suggestionGeneration
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, InnerTubeParser.parseYouTubeURL(trimmed) == nil else {
+            suggestionTask = nil
+            return
+        }
+        // Menu tracking runs in a modal run-loop mode, so fetch off the main
+        // actor and apply results through common run-loop modes.
+        suggestionTask = Task.detached(priority: .userInitiated) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            let fetched = (try? await InnerTubeClient.shared.suggestions(trimmed)) ?? []
+            guard !Task.isCancelled else { return }
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.suggestionGeneration == generation else { return }
+                    self.suggestions = fetched
+                    self.rebuildMenu()
+                }
+            }
+        }
+    }
+
+    private func rebuildMenu() {
+        while menu.items.count > 2 {
+            menu.removeItem(at: menu.items.count - 1)
+        }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            let history = app.settings.data.searchHistoryEnabled
+                ? Array(app.library.searchHistory.prefix(12))
+                : []
+            if history.isEmpty {
+                addMessage(app.settings.data.searchHistoryEnabled ? "No recent searches" : "Search YouTube")
+            } else {
+                addHeader("Recent searches")
+                for entry in history {
+                    addAction(title: displayTitle(entry), fullTitle: entry, query: entry, symbol: "clock")
+                }
+            }
+        } else {
+            let usableSuggestions = suggestions.filter {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if !usableSuggestions.isEmpty {
+                addHeader("Suggestions")
+                for entry in usableSuggestions.prefix(10) {
+                    addAction(title: displayTitle(entry), fullTitle: entry, query: entry, symbol: "magnifyingglass")
+                }
+                menu.addItem(.separator())
+            }
+            addAction(
+                title: "Search for “\(displayTitle(trimmed))”",
+                fullTitle: "Search for “\(trimmed)”",
+                query: trimmed,
+                symbol: "magnifyingglass"
+            )
+        }
+        menu.update()
+    }
+
+    private func displayTitle(_ title: String, limit: Int = 42) -> String {
+        let singleLine = title
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard singleLine.count > limit else { return singleLine }
+        let prefix = String(singleLine.prefix(limit - 1)).trimmingCharacters(in: .whitespaces)
+        return prefix + "…"
+    }
+
+    private func addHeader(_ title: String) {
+        let item = NSMenuItem()
+        item.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    private func addMessage(_ title: String) {
+        let item = NSMenuItem()
+        item.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12.5),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ])
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    private func addAction(title: String, fullTitle: String, query: String, symbol: String) {
+        let item = NSMenuItem(title: title, action: #selector(selectResult(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = query as NSString
+        item.toolTip = fullTitle
+        item.isEnabled = true
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            item.image = image
+        }
+        menu.addItem(item)
+    }
+
+    @objc private func selectResult(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? NSString else { return }
+        submit(String(raw))
+    }
+
+    private func submitCurrent() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let selected = suggestions.first {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? trimmed
+        submit(selected)
+    }
+
+    private func submit(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        suggestionTask?.cancel()
+        suggestionGeneration += 1
+        menu.cancelTracking()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.query = ""
+            self.suggestions = []
+            self.searchField.stringValue = ""
+            self.rebuildMenu()
+            self.app.searchText = text
+            self.app.handleSearchSubmit(text)
+            MainWindowRouter.shared.openMainWindow()
         }
     }
 }

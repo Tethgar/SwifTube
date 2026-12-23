@@ -2,6 +2,12 @@ import AppKit
 import Foundation
 import Observation
 
+/// Credentials for a playback request, snapshotted from the active account.
+enum PlaybackAuth: Sendable {
+    case tv(accessToken: String)
+    case browser(cookies: [String: String])
+}
+
 // MARK: - Credential storage
 
 protocol AccountCredentialStore {
@@ -458,6 +464,19 @@ final class AccountManager {
     }
 
     // MARK: Tokens & API clients
+
+    /// Auth for the stream resolver: TV bearer tokens are refreshed here;
+    /// browser accounts contribute their youtube.com session cookies.
+    func playbackAuth() async -> PlaybackAuth? {
+        guard let credential = activeStored else { return nil }
+        switch credential {
+        case .tv:
+            guard let token = await accessToken() else { return nil }
+            return .tv(accessToken: token)
+        case .browser(let browser):
+            return .browser(cookies: browser.cookies)
+        }
+    }
 
     /// A valid TV access token, refreshed when near expiry. Returns nil for
     /// browser-session accounts, when signed out, or when Google revoked the

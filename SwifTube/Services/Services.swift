@@ -87,6 +87,72 @@ enum SponsorBlockService {
     }
 }
 
+// MARK: - Video author lookup
+
+/// Some renderer variants (such as the Shorts shelf in Up Next) omit the
+/// uploader name. Resolve it lazily from YouTube's public oEmbed endpoint and
+/// cache it for the session.
+actor VideoAuthorService {
+    static let shared = VideoAuthorService()
+
+    private var cache: [String: String] = [:]
+    private var pending: [String: Task<String?, Never>] = [:]
+    private let session: URLSession
+
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 10
+            configuration.timeoutIntervalForResource = 20
+            configuration.requestCachePolicy = .useProtocolCachePolicy
+            configuration.urlCache = URLCache.shared
+            configuration.httpAdditionalHeaders = [
+                "User-Agent": InnerTubeClient.browserUA,
+                "Accept": "application/json",
+            ]
+            self.session = URLSession(configuration: configuration)
+        }
+    }
+
+    nonisolated static func url(for videoID: String) -> URL? {
+        var components = URLComponents(string: "https://www.youtube.com/oembed")
+        components?.queryItems = [
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "url", value: "https://www.youtube.com/watch?v=\(videoID)"),
+        ]
+        return components?.url
+    }
+
+    nonisolated static func parseAuthor(_ data: Data) -> String? {
+        guard let json = try? JSONValue.parse(data) else { return nil }
+        let name = json["author_name"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? nil : name
+    }
+
+    func author(videoID: String) async -> String? {
+        if let cached = cache[videoID] { return cached }
+        if let running = pending[videoID] { return await running.value }
+        let session = self.session
+        let task = Task<String?, Never> {
+            guard let url = Self.url(for: videoID) else { return nil }
+            var request = URLRequest(url: url)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else { return nil }
+            return Self.parseAuthor(data)
+        }
+        pending[videoID] = task
+        let name = await task.value
+        pending[videoID] = nil
+        if let name { cache[videoID] = name }
+        return name
+    }
+}
+
 // MARK: - DeArrow
 
 struct DeArrowBranding: Equatable, Sendable {

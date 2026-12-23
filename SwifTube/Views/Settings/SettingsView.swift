@@ -25,6 +25,7 @@ struct SettingsView: View {
                         .padding(.bottom, 2)
                     switch section {
                     case .general: generalSection
+                    case .visual: visualSection
                     case .player: playerSection
                     case .sponsorblock: sponsorBlockSection
                     case .filters: filtersSection
@@ -173,6 +174,61 @@ struct SettingsView: View {
             .foregroundStyle(theme.textTertiary)
             .padding(.horizontal, 4)
             .padding(.top, 4)
+    }
+
+    // MARK: - Visual settings
+
+    private var minimalTitleBarBinding: Binding<Bool> {
+        Binding(
+            get: { app.settings.data.isMinimalTitleBar },
+            set: { enabled in app.settings.data.setMinimalTitleBar(enabled) }
+        )
+    }
+
+    private var visualSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            cardHeader("Title Bar")
+            card {
+                toggleRow(
+                    "Minimal title bar",
+                    subtitle: "Removes the navigation buttons, title-bar icons, and branding, and decreases the title-bar height.",
+                    isOn: minimalTitleBarBinding
+                )
+                DividerLine()
+                toggleRow(
+                    "Hide navigation buttons",
+                    subtitle: "Hides the sidebar toggle, home, back, forward, and reload buttons.",
+                    isOn: binding(\.hideNavigationButtons)
+                )
+                DividerLine()
+                toggleRow(
+                    "Hide title-bar icons",
+                    subtitle: "Hides the search control and the downloads, settings, and profile buttons.",
+                    isOn: binding(\.hideTitleBarIcons)
+                )
+                DividerLine()
+                toggleRow(
+                    "Hide branding",
+                    subtitle: "Hides the SwiftTube logo in the sidebar.",
+                    isOn: binding(\.hideBranding)
+                )
+                DividerLine()
+                toggleRow(
+                    "Decrease title-bar height",
+                    subtitle: "Uses a compact 36-point title bar.",
+                    isOn: binding(\.compactTitleBarHeight)
+                )
+            }
+            cardHeader("Sidebar")
+            card {
+                toggleRow(
+                    "Sidebar icons only",
+                    subtitle: "Show only sidebar icons, without labels or branding.",
+                    isOn: binding(\.sidebarIconsOnly)
+                )
+            }
+            sectionNote("The same options are available from the View menu in the menu bar.")
+        }
     }
 
     // MARK: - Account

@@ -50,6 +50,24 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var region: String = "US"
     var language: String = "en"
 
+    // Minimal title bar / visual settings
+    var hideNavigationButtons: Bool = false
+    var hideTitleBarIcons: Bool = false
+    var hideBranding: Bool = false
+    var compactTitleBarHeight: Bool = false
+    var sidebarIconsOnly: Bool = false
+
+    var isMinimalTitleBar: Bool {
+        hideNavigationButtons && hideTitleBarIcons && hideBranding && compactTitleBarHeight
+    }
+
+    mutating func setMinimalTitleBar(_ enabled: Bool) {
+        hideNavigationButtons = enabled
+        hideTitleBarIcons = enabled
+        hideBranding = enabled
+        compactTitleBarHeight = enabled
+    }
+
     // Playback
     var defaultQualityHeight: Int = 0
     var autoplayNext: Bool = true

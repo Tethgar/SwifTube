@@ -2,20 +2,142 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let appState = AppState()
+    private var searchMenuController: SearchMenuController?
+    private var menuObservers: [NSObjectProtocol] = []
+    private var reinstallWorkItem: DispatchWorkItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        searchMenuController = SearchMenuController(app: appState)
+        observeMainMenuChanges()
+        DispatchQueue.main.async { [weak self] in
+            self?.installSearchMenu(attemptsRemaining: 20)
+        }
+    }
+
+    deinit {
+        menuObservers.forEach(NotificationCenter.default.removeObserver)
+        reinstallWorkItem?.cancel()
+    }
+
+    private func observeMainMenuChanges() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSMenu.didAddItemNotification,
+            NSMenu.didRemoveItemNotification,
+            NSMenu.didChangeItemNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                DispatchQueue.main.async {
+                    self?.handleMainMenuChange(note)
+                }
+            }
+            menuObservers.append(token)
+        }
+    }
+
+    private func handleMainMenuChange(_ note: Notification) {
+        guard let menu = note.object as? NSMenu, menu === NSApp.mainMenu,
+              let controller = searchMenuController else { return }
+        if menu.items.contains(where: { $0 === controller.menuItem }) { return }
+        scheduleSearchMenuReinstall()
+    }
+
+    private func scheduleSearchMenuReinstall() {
+        reinstallWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.reinstallWorkItem = nil
+            self?.installSearchMenu(attemptsRemaining: 20)
+        }
+        reinstallWorkItem = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func installSearchMenu(attemptsRemaining: Int) {
+        guard let controller = searchMenuController else { return }
+        guard let mainMenu = NSApp.mainMenu else {
+            retryMenuInstall(attemptsRemaining: attemptsRemaining)
+            return
+        }
+        if mainMenu.items.contains(where: { $0 === controller.menuItem }) { return }
+        let hasAppMenus = mainMenu.items.contains { ["Edit", "View", "Navigate", "Window", "Help"].contains($0.title) }
+        guard hasAppMenus || attemptsRemaining <= 0 else {
+            retryMenuInstall(attemptsRemaining: attemptsRemaining)
+            return
+        }
+        let preferredTitles = ["Edit", "View", "Window", "Help"]
+        let insertIndex = preferredTitles
+            .compactMap { title in mainMenu.items.firstIndex(where: { $0.title == title }) }
+            .min() ?? min(1, mainMenu.items.count)
+        mainMenu.insertItem(controller.menuItem, at: insertIndex)
+    }
+
+    private func retryMenuInstall(attemptsRemaining: Int) {
+        guard attemptsRemaining > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.installSearchMenu(attemptsRemaining: attemptsRemaining - 1)
+        }
+    }
+}
+
+/// Bridges SwiftUI's `openWindow` action so the AppKit menu-bar search can bring
+/// the main window forward, even if it was closed.
+@MainActor
+final class MainWindowRouter {
+    static let shared = MainWindowRouter()
+    var open: (() -> Void)?
+
+    func openMainWindow() {
+        if let open {
+            open()
+            return
+        }
+        NSApp.activate()
+        NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct MenuBarWindowRegistrar: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                MainWindowRouter.shared.open = {
+                    openWindow(id: "main")
+                    NSApp.activate()
+                    DispatchQueue.main.async {
+                        NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }?.makeKeyAndOrderFront(nil)
+                    }
+                }
+            }
+    }
+}
+
+enum AppWindowMetrics {
+    static let minWidth: CGFloat = 540
+    static let minHeight: CGFloat = 360
+}
+
 @main
 struct SwifTubeApp: App {
-    @State private var appState = AppState()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         Window("SwifTube", id: "main") {
             RootView()
-                .environment(appState)
-                .frame(minWidth: 1060, minHeight: 680)
+                .environment(appDelegate.appState)
+                .background(MenuBarWindowRegistrar())
+                .frame(minWidth: AppWindowMetrics.minWidth, minHeight: AppWindowMetrics.minHeight)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1440, height: 900)
-        .commands { AppCommands(app: appState) }
+        .commands { AppCommands(app: appDelegate.appState) }
     }
 }
 
@@ -23,6 +145,7 @@ struct RootView: View {
     @Environment(AppState.self) private var app
     @Environment(\.colorScheme) private var colorScheme
     @State private var isWindowFullScreen = false
+    @State private var isTopAreaHovering = false
 
     private var theme: Theme {
         Theme(colorScheme: colorScheme, accent: Color(hex: app.settings.data.accentHex), accentHex: app.settings.data.accentHex)
@@ -31,10 +154,15 @@ struct RootView: View {
     var body: some View {
         @Bindable var bindableApp = app
         let theme = theme
+        let topBarHeight = TopBarView.chromeAnchorHeight(for: app.settings.data)
+        let isMinimalTitleBar = app.settings.data.isMinimalTitleBar
+        let showsTitleBarControls = !isMinimalTitleBar || (isTopAreaHovering && !isWindowFullScreen)
         // In light mode the white viewport rounds its corners over black in
         // full screen so it blends into a black menu bar; when windowed, the
         // corner backing matches the white window so no black wedges show.
-        let cornerRadius: CGFloat = theme.isDark ? 0 : 17
+        // Theater mode lets the native window mask round the full-bleed video
+        // directly, avoiding a light antialias hairline at the top corners.
+        let cornerRadius: CGFloat = (theme.isDark || app.isWatchTheater) ? 0 : 17
         let cornerBacking: Color = theme.isDark || isWindowFullScreen ? .black : .white
         ZStack(alignment: .bottom) {
             HStack(spacing: 0) {
@@ -75,8 +203,17 @@ struct RootView: View {
         .ignoresSafeArea(edges: .top)
         .environment(\.theme, theme)
         .preferredColorScheme(app.settings.resolvedColorScheme)
+        .background(
+            TopAreaHoverMonitor(
+                topBand: TopBarView.compactHeight,
+                isEnabled: isMinimalTitleBar && !isWindowFullScreen,
+                hovering: $isTopAreaHovering
+            )
+        )
         .background(WindowConfigurator(windowTitle: Branding.displayName(for: app.settings.data),
-                                       isDark: (app.settings.resolvedColorScheme ?? colorScheme) == .dark))
+                                       isDark: (app.settings.resolvedColorScheme ?? colorScheme) == .dark,
+                                       topBarHeight: topBarHeight,
+                                       showsTitleBarControls: showsTitleBarControls))
         .animation(.easeInOut(duration: 0.2), value: app.sidebarVisible)
         .animation(.easeInOut(duration: 0.2), value: app.isMiniPlayerActive)
         .onAppear {
@@ -86,9 +223,17 @@ struct RootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
             isWindowFullScreen = true
+            isTopAreaHovering = false
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
             isWindowFullScreen = false
+            isTopAreaHovering = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            isTopAreaHovering = false
+        }
+        .onChange(of: app.settings.data.isMinimalTitleBar) { _, _ in
+            isTopAreaHovering = false
         }
         .onChange(of: app.settings.data.brandingMode) { _, _ in Branding.apply(app.settings.data) }
         .onChange(of: app.settings.data.appIcon) { _, _ in Branding.apply(app.settings.data) }
@@ -209,27 +354,46 @@ struct ToastView: View {
 struct WindowConfigurator: NSViewRepresentable {
     var windowTitle = "SwifTube"
     var isDark = true
+    var topBarHeight: CGFloat = TopBarView.height
+    var showsTitleBarControls = true
 
     func makeNSView(context: Context) -> NSView {
-        let view = WindowConfiguratorView(title: windowTitle, isDark: isDark)
-        DispatchQueue.main.async { view.configureWindow() }
+        let view = WindowConfiguratorView(
+            title: windowTitle,
+            isDark: isDark,
+            topBarHeight: topBarHeight,
+            showsTitleBarControls: showsTitleBarControls
+        )
+        DispatchQueue.main.async { view.configureWindow(animated: false) }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let view = nsView as? WindowConfiguratorView else { return }
-        view.update(title: windowTitle, isDark: isDark)
+        view.update(
+            title: windowTitle,
+            isDark: isDark,
+            topBarHeight: topBarHeight,
+            showsTitleBarControls: showsTitleBarControls
+        )
     }
 
     final class WindowConfiguratorView: NSView {
         private var title: String
         private var isDark: Bool
+        private var topBarHeight: CGFloat
+        private var showsTitleBarControls: Bool
+        private var appliedChromeVisibility: Bool?
+        private var hideWorkItem: DispatchWorkItem?
+        private var chromeAnimationGeneration = 0
         private weak var capsuleView: TitlebarCapsuleView?
         private var layoutObservers: [NSObjectProtocol] = []
 
-        init(title: String, isDark: Bool) {
+        init(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool) {
             self.title = title
             self.isDark = isDark
+            self.topBarHeight = topBarHeight
+            self.showsTitleBarControls = showsTitleBarControls
             super.init(frame: .zero)
         }
 
@@ -238,27 +402,29 @@ struct WindowConfigurator: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             observeWindowLayout()
-            configureWindow()
+            configureWindow(animated: false)
         }
 
         deinit {
             layoutObservers.forEach(NotificationCenter.default.removeObserver)
         }
 
-        func update(title: String, isDark: Bool) {
+        func update(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool) {
             self.title = title
             self.isDark = isDark
-            configureWindow()
+            self.topBarHeight = topBarHeight
+            self.showsTitleBarControls = showsTitleBarControls
+            configureWindow(animated: true)
         }
 
-        func configureWindow() {
+        func configureWindow(animated: Bool) {
             guard let window else { return }
             window.title = title
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
             window.isMovableByWindowBackground = true
-            window.minSize = NSSize(width: 1060, height: 680)
+            window.minSize = NSSize(width: AppWindowMetrics.minWidth, height: AppWindowMetrics.minHeight)
             // Keep native window chrome and the transparent title bar in step
             // with the app's color mode instead of the system appearance.
             window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
@@ -266,15 +432,27 @@ struct WindowConfigurator: NSViewRepresentable {
             window.tabbingMode = .disallowed
 
             guard let titlebarView = titlebarView(in: window) else { return }
-            if let container = titlebarView.superview {
-                container.isHidden = false
-            }
-            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-                window.standardWindowButton(type)?.isHidden = false
-                window.standardWindowButton(type)?.isEnabled = true
-            }
             installCapsule(in: titlebarView, window: window)
             positionTitlebarControls()
+
+            if appliedChromeVisibility != showsTitleBarControls {
+                let hadState = appliedChromeVisibility != nil
+                appliedChromeVisibility = showsTitleBarControls
+                setChromeVisible(showsTitleBarControls, animated: animated && hadState)
+            } else {
+                reassertChromeVisibility()
+            }
+        }
+
+        private func reassertChromeVisibility() {
+            guard let window,
+                  let titlebarView = titlebarView(in: window),
+                  let container = titlebarView.superview else { return }
+            if showsTitleBarControls {
+                if container.isHidden { setChromeVisible(true, animated: false) }
+            } else if hideWorkItem == nil, !container.isHidden {
+                setChromeVisible(false, animated: false)
+            }
         }
 
         private func observeWindowLayout() {
@@ -292,8 +470,10 @@ struct WindowConfigurator: NSViewRepresentable {
             for name in names {
                 let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                     self?.positionTitlebarControls()
+                    self?.reassertChromeVisibility()
                     DispatchQueue.main.async { [weak self] in
                         self?.positionTitlebarControls()
+                        self?.reassertChromeVisibility()
                     }
                 }
                 layoutObservers.append(token)
@@ -307,7 +487,7 @@ struct WindowConfigurator: NSViewRepresentable {
             let containerHeight = container.frame.height > 0 ? container.frame.height : 32
             // Center the native traffic lights on the same axis as the top-bar
             // buttons instead of leaving them in the shallow native titlebar.
-            let topInset = max(0, TopBarView.height / 2 - containerHeight / 2)
+            let topInset = max(0, topBarHeight / 2 - containerHeight / 2)
             let targetY = window.frame.height - topInset - containerHeight
             if abs(container.frame.origin.y - targetY) > 0.5 {
                 container.frame.origin.y = targetY
@@ -316,6 +496,99 @@ struct WindowConfigurator: NSViewRepresentable {
             // pill has equal top and side padding.
             if abs(container.frame.origin.x - topInset) > 0.5 {
                 container.frame.origin.x = topInset
+            }
+        }
+
+        private func setChromeVisible(_ visible: Bool, animated: Bool) {
+            guard let window,
+                  let titlebarView = titlebarView(in: window),
+                  let container = titlebarView.superview else { return }
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            chromeAnimationGeneration += 1
+            let generation = chromeAnimationGeneration
+            let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+            container.wantsLayer = true
+            guard let layer = container.layer else {
+                container.isHidden = !visible
+                return
+            }
+
+            let offset = max(container.bounds.height, 32) + 4
+            let dy = (container.isFlipped || layer.isGeometryFlipped) ? -offset : offset
+            let hiddenTransform = CATransform3DMakeTranslation(0, dy, 0)
+
+            if visible {
+                let wasHidden = container.isHidden
+                let startTransform: CATransform3D
+                let startOpacity: Float
+                if wasHidden {
+                    startTransform = hiddenTransform
+                    startOpacity = 0
+                } else {
+                    let presentation = layer.presentation()
+                    startTransform = presentation?.transform ?? CATransform3DIdentity
+                    startOpacity = presentation?.opacity ?? 1
+                }
+                container.isHidden = false
+                for button in buttons {
+                    button.isHidden = false
+                    button.isEnabled = true
+                }
+                layer.transform = CATransform3DIdentity
+                layer.opacity = 1
+                guard animated else { return }
+
+                let slide = CABasicAnimation(keyPath: "transform")
+                slide.fromValue = NSValue(caTransform3D: startTransform)
+                slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                slide.duration = 0.18
+                slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(slide, forKey: "swiftube.chrome.slide")
+
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = startOpacity
+                fade.toValue = 1
+                fade.duration = 0.18
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(fade, forKey: "swiftube.chrome.fade")
+            } else {
+                for button in buttons {
+                    button.isEnabled = false
+                }
+                let presentation = layer.presentation()
+                let startTransform = presentation?.transform
+                    ?? (container.isHidden ? hiddenTransform : CATransform3DIdentity)
+                let startOpacity = presentation?.opacity ?? (container.isHidden ? 0 : 1)
+                layer.transform = hiddenTransform
+                layer.opacity = 0
+                guard animated else {
+                    container.isHidden = true
+                    return
+                }
+
+                let slide = CABasicAnimation(keyPath: "transform")
+                slide.fromValue = NSValue(caTransform3D: startTransform)
+                slide.toValue = NSValue(caTransform3D: hiddenTransform)
+                slide.duration = 0.18
+                slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.add(slide, forKey: "swiftube.chrome.slide")
+
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = startOpacity
+                fade.toValue = 0
+                fade.duration = 0.18
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.add(fade, forKey: "swiftube.chrome.fade")
+
+                let work = DispatchWorkItem { [weak self, weak container] in
+                    guard let self, self.chromeAnimationGeneration == generation else { return }
+                    container?.isHidden = true
+                    self.hideWorkItem = nil
+                }
+                hideWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
             }
         }
 
@@ -343,6 +616,116 @@ struct WindowConfigurator: NSViewRepresentable {
                 titlebarView.addSubview(capsule, positioned: .below, relativeTo: nil)
             }
             capsuleView = capsule
+        }
+    }
+}
+
+/// Tracks when the pointer enters the top strip of the window so minimal mode
+/// can reveal the hidden title bar and traffic lights on hover.
+struct TopAreaHoverMonitor: NSViewRepresentable {
+    let topBand: CGFloat
+    let isEnabled: Bool
+    @Binding var hovering: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.onExit = { [weak coordinator = context.coordinator] in
+            coordinator?.report(false)
+        }
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        context.coordinator.parent = self
+        if !isEnabled { context.coordinator.report(false) }
+    }
+
+    static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class MonitorView: NSView {
+        var onExit: (() -> Void)?
+        private var trackingArea: NSTrackingArea?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.acceptsMouseMovedEvents = true
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea { removeTrackingArea(trackingArea) }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onExit?()
+        }
+    }
+
+    final class Coordinator {
+        var parent: TopAreaHoverMonitor
+        private weak var view: MonitorView?
+        private var monitor: Any?
+
+        init(parent: TopAreaHoverMonitor) {
+            self.parent = parent
+        }
+
+        func attach(to view: MonitorView) {
+            self.view = view
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            ) { [weak self] event in
+                self?.handle(event)
+                return event
+            }
+        }
+
+        func detach() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func handle(_ event: NSEvent) {
+            guard let view, let window = view.window, event.window === window else { return }
+            guard parent.isEnabled else {
+                report(false)
+                return
+            }
+            let location = event.locationInWindow
+            let height = window.contentView?.bounds.height ?? window.frame.height
+            let width = window.contentView?.bounds.width ?? window.frame.width
+            let inside = location.x >= 0
+                && location.x <= width
+                && location.y >= height - parent.topBand
+                && location.y <= height
+            report(inside)
+        }
+
+        func report(_ reveal: Bool) {
+            let value = parent.isEnabled && reveal
+            guard value != parent.hovering else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                parent.hovering = value
+            }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
         }
     }
 }
@@ -417,5 +800,32 @@ struct AppCommands: Commands {
                 }
             }
         }
+        CommandGroup(after: .toolbar) {
+            Button("Toggle Sidebar") { app.toggleSidebar() }
+                .keyboardShortcut("s", modifiers: [.command, .option])
+            Divider()
+            Toggle("Minimal Title Bar", isOn: minimalTitleBarBinding)
+            Divider()
+            Toggle("Hide Navigation Buttons", isOn: settingBinding(\.hideNavigationButtons))
+            Toggle("Hide Title Bar Icons", isOn: settingBinding(\.hideTitleBarIcons))
+            Toggle("Hide Branding", isOn: settingBinding(\.hideBranding))
+            Toggle("Decrease Title Bar Height", isOn: settingBinding(\.compactTitleBarHeight))
+            Divider()
+            Toggle("Sidebar Icons Only", isOn: settingBinding(\.sidebarIconsOnly))
+        }
+    }
+
+    private var minimalTitleBarBinding: Binding<Bool> {
+        Binding(
+            get: { app.settings.data.isMinimalTitleBar },
+            set: { enabled in app.settings.data.setMinimalTitleBar(enabled) }
+        )
+    }
+
+    private func settingBinding(_ keyPath: WritableKeyPath<AppSettingsData, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { app.settings.data[keyPath: keyPath] },
+            set: { value in app.settings.data[keyPath: keyPath] = value }
+        )
     }
 }

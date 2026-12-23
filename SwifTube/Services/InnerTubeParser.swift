@@ -285,7 +285,15 @@ enum InnerTubeParser {
         }
         guard let id else { return nil }
         let title = r.pointer("/overlayMetadata/primaryText/content")?.stringValue ?? ""
-        let views = r.pointer("/overlayMetadata/secondaryText/content")?.stringValue
+        var views = r.pointer("/overlayMetadata/secondaryText/content")?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if views?.isEmpty != false {
+            let parts = (r.pointer("/overlayMetadata/secondRow/metadataParts")?.arrayValue ?? []).compactMap { part -> String? in
+                let text = part.pointer("/text/content")?.stringValue?.trimmingCharacters(in: .whitespaces) ?? ""
+                return text.isEmpty ? nil : text
+            }
+            views = parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
         let thumb = JSONHelpers.bestThumb(r["thumbnail"]) ?? "https://i.ytimg.com/vi/\(id)/oar2.jpg"
         return VideoItem(id: id, title: title, thumbnail: thumb, viewsText: views, isShort: true)
     }

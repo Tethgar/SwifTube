@@ -1,6 +1,46 @@
 import AppKit
 import SwiftUI
 
+enum WatchSidebarLayout {
+    static let compactThreshold: CGFloat = 1200
+    static let narrowThreshold: CGFloat = 760
+    static let compactWidth: CGFloat = 220
+    static let regularWidth: CGFloat = 360
+    static let theaterWidth: CGFloat = 370
+
+    static func isCompact(contentWidth: CGFloat) -> Bool {
+        contentWidth < compactThreshold
+    }
+
+    static func isNarrow(contentWidth: CGFloat) -> Bool {
+        contentWidth < narrowThreshold
+    }
+
+    static func sidebarWidth(contentWidth: CGFloat, isTheater: Bool) -> CGFloat {
+        if isCompact(contentWidth: contentWidth) { return compactWidth }
+        return isTheater ? theaterWidth : regularWidth
+    }
+
+    /// Below the narrow threshold Up Next and Comments share one column via
+    /// a toggle, so the player gets the full theater-style viewport.
+    static func usesEdgeToEdgeVideo(contentWidth: CGFloat, isTheater: Bool) -> Bool {
+        isTheater || isNarrow(contentWidth: contentWidth)
+    }
+}
+
+private enum WatchNarrowSection: String, CaseIterable, Identifiable {
+    case comments
+    case upNext
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .upNext: return "Up Next"
+        case .comments: return "Comments"
+        }
+    }
+}
+
 struct WatchView: View {
     let videoID: String
     let playlistID: String?
@@ -9,7 +49,9 @@ struct WatchView: View {
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var isTheater = false
+    @State private var narrowSection: WatchNarrowSection = .upNext
     @State private var descriptionExpanded = false
+    @State private var chaptersExpanded = false
     @State private var showingAllChapters = false
     @State private var extraRelated: [VideoItem] = []
     @State private var relatedContinuation: String?
@@ -25,76 +67,127 @@ struct WatchView: View {
 
     private var player: PlayerController { app.player }
 
+    private var commentsToken: String? {
+        guard !app.settings.data.hideComments,
+              let token = player.watchInfo?.commentsToken,
+              !token.isEmpty else { return nil }
+        return token
+    }
+
+    private var hasComments: Bool { commentsToken != nil }
+
+    private var playerChrome: some View {
+        PlayerChrome(
+            player: player, showTheaterButton: true, isTheater: isTheater,
+            onToggleTheater: { isTheater.toggle() },
+            showFullscreenButton: true, isFullscreen: false,
+            onToggleFullscreen: { app.isFullscreenPlayer = true },
+            onMiniPlayer: { app.enterMiniPlayer() }
+        )
+    }
+
+    /// A fixed 16:9 sizing shell; the player chrome lives in an overlay so
+    /// wide paused controls can never force the whole page wider than the window.
+    private var playerSurface: some View {
+        Color.clear
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .overlay {
+                GeometryReader { geo in
+                    playerChrome
+                        .frame(width: geo.size.width, height: geo.size.height)
+                }
+            }
+    }
+
+    private var theaterPlayerClip: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: 17,
+            bottomTrailingRadius: 17,
+            topTrailingRadius: 0,
+            style: .continuous
+        )
+    }
+
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                Color.clear.frame(height: 0).id("watch-top")
-                VStack(alignment: .leading, spacing: 22) {
-                    if isTheater {
-                        PlayerChrome(
-                            player: player, showTheaterButton: true, isTheater: true,
-                            onToggleTheater: { isTheater.toggle() },
-                            showFullscreenButton: true, isFullscreen: false,
-                            onToggleFullscreen: { app.isFullscreenPlayer = true },
-                            onMiniPlayer: { app.enterMiniPlayer() }
-                        )
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        GeometryReader { geo in
+            let compactSidebar = WatchSidebarLayout.isCompact(contentWidth: geo.size.width)
+            let narrowWatch = WatchSidebarLayout.isNarrow(contentWidth: geo.size.width)
+            let edgeToEdgeVideo = WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: geo.size.width, isTheater: isTheater)
+            let sidebarWidth = WatchSidebarLayout.sidebarWidth(contentWidth: geo.size.width, isTheater: isTheater)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id("watch-top")
+                        VStack(alignment: .leading, spacing: 22) {
+                            if narrowWatch {
+                                narrowWatchContent(compactSidebar: compactSidebar)
+                            } else if isTheater {
+                                playerSurface
+                                    // Top corners come from the window/viewport clip;
+                                    // rounding them here too leaves a white hairline.
+                                    .clipShape(theaterPlayerClip)
 
-                        HStack(alignment: .top, spacing: 26) {
-                            VStack(alignment: .leading, spacing: 18) {
-                                detailsColumn
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            sidebarColumn
-                                .frame(width: 370)
-                        }
-                    } else {
-                        HStack(alignment: .top, spacing: 24) {
-                            VStack(alignment: .leading, spacing: 18) {
-                                PlayerChrome(
-                                    player: player, showTheaterButton: true, isTheater: false,
-                                    onToggleTheater: { isTheater.toggle() },
-                                    showFullscreenButton: true, isFullscreen: false,
-                                    onToggleFullscreen: { app.isFullscreenPlayer = true },
-                                    onMiniPlayer: { app.enterMiniPlayer() }
-                                )
-                                .aspectRatio(16 / 9, contentMode: .fit)
-                                .frame(maxWidth: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                HStack(alignment: .top, spacing: 26) {
+                                    VStack(alignment: .leading, spacing: 18) {
+                                        detailsColumn()
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    sidebarColumn(stacked: compactSidebar)
+                                        .frame(width: sidebarWidth)
+                                }
+                                .padding(.horizontal, 14)
+                            } else {
+                                HStack(alignment: .top, spacing: 24) {
+                                    VStack(alignment: .leading, spacing: 18) {
+                                        playerSurface
+                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                                detailsColumn
+                                        detailsColumn()
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    sidebarColumn(stacked: compactSidebar)
+                                        .frame(width: sidebarWidth)
+                                }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            sidebarColumn
-                                .frame(width: 360)
                         }
+                        .padding(.horizontal, edgeToEdgeVideo ? 0 : 14)
+                        .padding(.top, edgeToEdgeVideo ? 0 : 14)
+                        .padding(.bottom, 40)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 6)
-                .padding(.bottom, 40)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .task(id: "\(videoID)|\(playlistID ?? "none")|\(startAt ?? 0)") {
-                descriptionExpanded = false
-                showingAllChapters = false
-                resetRelatedPagination(to: nil)
-                likeState = nil
-                player.load(videoID: videoID, playlistID: playlistID, mode: .watch, startAt: startAt)
-            }
-            .onChange(of: videoID) { _, _ in
-                proxy.scrollTo("watch-top", anchor: .top)
-            }
-            .onChange(of: player.watchInfo?.id, initial: true) { _, _ in
-                resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
-                if let info = player.watchInfo, app.library.isSubscribed(info.channel.id) {
-                    app.library.updateSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                .task(id: "\(videoID)|\(playlistID ?? "none")|\(startAt ?? 0)") {
+                    descriptionExpanded = false
+                    chaptersExpanded = false
+                    showingAllChapters = false
+                    narrowSection = .upNext
+                    resetRelatedPagination(to: nil)
+                    likeState = nil
+                    player.load(videoID: videoID, playlistID: playlistID, mode: .watch, startAt: startAt)
                 }
-            }
-            .onChange(of: player.recommendationsRefreshID) { _, _ in
-                resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
+                .onChange(of: videoID) { _, _ in
+                    proxy.scrollTo("watch-top", anchor: .top)
+                }
+                .onChange(of: isTheater) { _, _ in
+                    proxy.scrollTo("watch-top", anchor: .top)
+                }
+                .onChange(of: edgeToEdgeVideo, initial: true) { _, value in
+                    app.isWatchTheater = value
+                }
+                .onChange(of: player.watchInfo?.id, initial: true) { _, _ in
+                    resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
+                    if let info = player.watchInfo, app.library.isSubscribed(info.channel.id) {
+                        app.library.updateSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                    }
+                }
+                .onChange(of: player.recommendationsRefreshID) { _, _ in
+                    resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
+                }
+                .onDisappear {
+                    app.isWatchTheater = false
+                }
             }
         }
         .background(theme.background)
@@ -111,10 +204,57 @@ struct WatchView: View {
         )
     }
 
+    // MARK: - Narrow watch layout
+
+    @ViewBuilder
+    private func narrowWatchContent(compactSidebar: Bool) -> some View {
+        playerSurface
+            .clipShape(theaterPlayerClip)
+
+        VStack(alignment: .leading, spacing: 18) {
+            detailsColumn(includeComments: false)
+
+            if hasComments {
+                Picker("Show Up Next or Comments", selection: $narrowSection) {
+                    ForEach(WatchNarrowSection.allCases) { section in
+                        Text(section.title).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Show Up Next or Comments")
+            }
+
+            if let playlist = player.watchInfo?.playlist, !playlist.items.isEmpty {
+                playlistPanel(playlist)
+            }
+
+            if narrowSection == .comments, hasComments {
+                commentsSection
+            } else {
+                upNext(stacked: compactSidebar)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var commentsSection: some View {
+        if let info = player.watchInfo, let token = commentsToken {
+            CommentsSection(
+                watchInfo: info,
+                initialToken: token,
+                sortTopToken: info.commentsSortTopToken,
+                sortNewToken: info.commentsSortNewToken
+            )
+        }
+    }
+
     // MARK: - Details column
 
     @ViewBuilder
-    private var detailsColumn: some View {
+    private func detailsColumn(includeComments: Bool = true) -> some View {
         let title = player.displayTitle
         let original = player.originalTitle
 
@@ -152,8 +292,13 @@ struct WatchView: View {
                 chaptersCard(info.chapters)
             }
 
-            if let info = player.watchInfo, !app.settings.data.hideComments, let token = info.commentsToken {
-                CommentsSection(watchInfo: info, initialToken: token, sortTopToken: info.commentsSortTopToken, sortNewToken: info.commentsSortNewToken)
+            if includeComments, let info = player.watchInfo, let token = commentsToken {
+                CommentsSection(
+                    watchInfo: info,
+                    initialToken: token,
+                    sortTopToken: info.commentsSortTopToken,
+                    sortNewToken: info.commentsSortNewToken
+                )
             }
         }
     }
@@ -296,29 +441,43 @@ struct WatchView: View {
 
     private func chaptersCard(_ chapters: [Chapter]) -> some View {
         let visible = showingAllChapters ? chapters : Array(chapters.prefix(6))
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Label("Chapters", systemImage: "list.number")
-                    .font(.system(size: 14.5, weight: .bold))
-                    .foregroundStyle(theme.textPrimary)
-                Spacer()
-                Text("\(chapters.count)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            .padding(.bottom, 4)
-            ForEach(Array(visible.enumerated()), id: \.element.id) { index, chapter in
-                WatchChapterRow(player: player, chapter: chapter, index: index, chapters: chapters)
-            }
-            if chapters.count > 6 {
-                Button(showingAllChapters ? "Show fewer chapters" : "View all \(chapters.count) chapters") {
-                    withAnimation(.easeInOut(duration: 0.18)) { showingAllChapters.toggle() }
+        return VStack(alignment: .leading, spacing: chaptersExpanded ? 4 : 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { chaptersExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Chapters", systemImage: "list.number")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    Text("\(chapters.count)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.textTertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(theme.textTertiary)
+                        .rotationEffect(.degrees(chaptersExpanded ? 180 : 0))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12.5, weight: .bold))
-                .foregroundStyle(theme.accent)
-                .padding(.horizontal, 6)
-                .padding(.top, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(chaptersExpanded ? "Minimize chapters" : "Expand chapters")
+            .accessibilityLabel(chaptersExpanded ? "Minimize chapters" : "Expand chapters")
+
+            if chaptersExpanded {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, chapter in
+                    WatchChapterRow(player: player, chapter: chapter, index: index, chapters: chapters)
+                }
+                if chapters.count > 6 {
+                    Button(showingAllChapters ? "Show fewer chapters" : "View all \(chapters.count) chapters") {
+                        withAnimation(.easeInOut(duration: 0.18)) { showingAllChapters.toggle() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 4)
+                }
             }
         }
         .padding(14)
@@ -328,12 +487,12 @@ struct WatchView: View {
     // MARK: - Sidebar column
 
     @ViewBuilder
-    private var sidebarColumn: some View {
+    private func sidebarColumn(stacked: Bool) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             if let playlist = player.watchInfo?.playlist, !playlist.items.isEmpty {
                 playlistPanel(playlist)
             }
-            upNext
+            upNext(stacked: stacked)
         }
     }
 
@@ -429,8 +588,12 @@ struct WatchView: View {
         .cardSurface(theme)
     }
 
-    private var upNext: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var stackedUpNextColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: 210, maximum: 340), spacing: 14, alignment: .top)]
+    }
+
+    private func upNext(stacked: Bool) -> some View {
+        VStack(alignment: .leading, spacing: stacked ? 10 : 8) {
             HStack {
                 Text("Up Next")
                     .font(.system(size: 16, weight: .bold))
@@ -453,37 +616,63 @@ struct WatchView: View {
                         .foregroundStyle(theme.textSecondary)
                         .padding(.vertical, 14)
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(related) { video in
-                            VideoRow(video: video, style: .related, playlistID: info.playlist?.id)
-                        }
-                        if let token = relatedContinuation {
-                            HStack {
-                                Spacer()
-                                ProgressView().controlSize(.small).tint(theme.accent)
-                                Spacer()
+                    if stacked {
+                        LazyVGrid(columns: stackedUpNextColumns, alignment: .leading, spacing: 10) {
+                            ForEach(related) { video in
+                                VideoRow(video: video, style: .related, playlistID: info.playlist?.id, stacked: true)
                             }
-                            .frame(height: 36)
-                            .id("\(relatedLoadGeneration)|\(token)")
-                            .onAppear { Task { await loadMoreRelated(token: token) } }
                         }
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(related) { video in
+                                VideoRow(video: video, style: .related, playlistID: info.playlist?.id, stacked: false)
+                            }
+                        }
+                    }
+                    if let token = relatedContinuation {
+                        HStack {
+                            Spacer()
+                            ProgressView().controlSize(.small).tint(theme.accent)
+                            Spacer()
+                        }
+                        .frame(height: 36)
+                        .id("\(relatedLoadGeneration)|\(token)")
+                        .onAppear { Task { await loadMoreRelated(token: token) } }
                     }
                 }
             } else if player.phase == .loading {
-                VStack(spacing: 12) {
-                    ForEach(0..<4, id: \.self) { _ in
-                        HStack(alignment: .top, spacing: 10) {
-                            RoundedRectangle(cornerRadius: 8).fill(theme.elevated).frame(width: 168, height: 94)
-                            VStack(alignment: .leading, spacing: 7) {
+                if stacked {
+                    LazyVGrid(columns: stackedUpNextColumns, alignment: .leading, spacing: 12) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(theme.elevated)
+                                    .aspectRatio(16 / 9, contentMode: .fit)
                                 RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(height: 11)
                                 RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 110, height: 10)
                                 RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 80, height: 9)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
+                    .redacted(reason: .placeholder)
+                    .padding(.top, 4)
+                } else {
+                    VStack(spacing: 12) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            HStack(alignment: .top, spacing: 10) {
+                                RoundedRectangle(cornerRadius: 8).fill(theme.elevated).frame(width: 168, height: 94)
+                                VStack(alignment: .leading, spacing: 7) {
+                                    RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(height: 11)
+                                    RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 110, height: 10)
+                                    RoundedRectangle(cornerRadius: 4).fill(theme.elevated).frame(width: 80, height: 9)
+                                }
+                            }
+                        }
+                    }
+                    .redacted(reason: .placeholder)
+                    .padding(.top, 4)
                 }
-                .redacted(reason: .placeholder)
-                .padding(.top, 4)
             }
         }
     }

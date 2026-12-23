@@ -93,85 +93,112 @@ struct VideoRow: View {
     let video: VideoItem
     var style: Style = .search
     var playlistID: String? = nil
+    var stacked = false
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var hovering = false
+    @State private var resolvedAuthor: String?
 
-    var body: some View {
-        let thumbWidth: CGFloat = style == .related ? 168 : 260
-        HStack(alignment: .top, spacing: 14) {
+    private var isStackedRelated: Bool { stacked && style == .related }
+
+    private var displayChannelName: String {
+        video.channelName.isEmpty ? (resolvedAuthor ?? "") : video.channelName
+    }
+
+    private var thumbnailButton: some View {
+        Button {
+            app.openVideo(video, playlistID: playlistID ?? video.playlistID)
+        } label: {
+            ZStack {
+                ThumbnailView(
+                    video: video,
+                    progress: app.library.historyEntry(for: video.id)?.fraction ?? 0,
+                    showProgress: app.settings.data.historyEnabled,
+                    badgeText: style == .related ? video.durationText : nil
+                )
+                .aspectRatio(16 / 9, contentMode: .fit)
+                if hovering {
+                    Circle().fill(Color.black.opacity(0.55)).frame(width: 40, height: 40)
+                        .overlay(Image(systemName: "play.fill").font(.system(size: 15, weight: .bold)).foregroundStyle(.white).offset(x: 1))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+
+    private var textColumn: some View {
+        VStack(alignment: .leading, spacing: style == .related ? 4 : 6) {
             Button {
                 app.openVideo(video, playlistID: playlistID ?? video.playlistID)
             } label: {
-                ZStack {
-                    ThumbnailView(
-                        video: video,
-                        progress: app.library.historyEntry(for: video.id)?.fraction ?? 0,
-                        showProgress: app.settings.data.historyEnabled,
-                        badgeText: style == .related ? video.durationText : nil
-                    )
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    if hovering {
-                        Circle().fill(Color.black.opacity(0.55)).frame(width: 40, height: 40)
-                            .overlay(Image(systemName: "play.fill").font(.system(size: 15, weight: .bold)).foregroundStyle(.white).offset(x: 1))
-                    }
-                }
+                let title = DeArrowService.displayTitle(for: video, settings: app.settings.data)
+                Text(title.isEmpty ? "Untitled video" : title)
+                    .font(.system(size: style == .related ? (isStackedRelated ? 13 : 13.5) : 16, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(style == .related ? 2 : 3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .buttonStyle(.plain)
-            .frame(width: thumbWidth)
-            .onHover { hovering = $0 }
-
-            VStack(alignment: .leading, spacing: style == .related ? 4 : 6) {
-                Button {
-                    app.openVideo(video, playlistID: playlistID ?? video.playlistID)
-                } label: {
-                    let title = DeArrowService.displayTitle(for: video, settings: app.settings.data)
-                    Text(title.isEmpty ? "Untitled video" : title)
-                        .font(.system(size: style == .related ? 13.5 : 16, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(style == .related ? 2 : 3)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .buttonStyle(.plain)
-                .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
-
-                if style == .search {
-                    MetadataLine(video: video, hideViewCounts: app.settings.data.hideViewCounts)
-                }
-
-                if !video.channelName.isEmpty {
-                    Button {
-                        if let id = video.channelID { app.openChannel(id) }
-                    } label: {
-                        HStack(spacing: 7) {
-                            if style == .search, let avatar = video.channelAvatar, !avatar.isEmpty {
-                                AvatarView(url: avatar, size: 24)
-                            }
-                            Text(video.channelName)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(theme.textSecondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(video.channelID == nil)
-                }
-
-                if style == .related {
-                    MetadataLine(video: video, hideViewCounts: app.settings.data.hideViewCounts)
-                } else if let snippet = video.descriptionSnippet, !snippet.isEmpty {
-                    Text(snippet)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.textTertiary)
-                        .lineLimit(2)
-                        .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
             if style == .search {
-                VideoActionsMenu(video: video, playlistID: playlistID ?? video.playlistID)
+                MetadataLine(video: video, hideViewCounts: app.settings.data.hideViewCounts)
+            }
+
+            if !displayChannelName.isEmpty {
+                Button {
+                    if let id = video.channelID { app.openChannel(id) }
+                } label: {
+                    HStack(spacing: 7) {
+                        if style == .search, let avatar = video.channelAvatar, !avatar.isEmpty {
+                            AvatarView(url: avatar, size: 24)
+                        }
+                        Text(displayChannelName)
+                            .font(.system(size: isStackedRelated ? 12 : 12.5))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(video.channelID == nil)
+            }
+
+            if style == .related {
+                MetadataLine(
+                    video: video,
+                    hideViewCounts: app.settings.data.hideViewCounts,
+                    fontSize: isStackedRelated ? 11.5 : 12
+                )
+            } else if let snippet = video.descriptionSnippet, !snippet.isEmpty {
+                Text(snippet)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(2)
+                    .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        Group {
+            if isStackedRelated {
+                VStack(alignment: .leading, spacing: 8) {
+                    thumbnailButton
+                        .frame(maxWidth: .infinity)
+                    textColumn
+                }
+            } else {
+                HStack(alignment: .top, spacing: 14) {
+                    thumbnailButton
+                        .frame(width: style == .related ? 168 : 260)
+                    textColumn
+                    if style == .search {
+                        VideoActionsMenu(video: video, playlistID: playlistID ?? video.playlistID)
+                    }
+                }
             }
         }
         .padding(.vertical, style == .related ? 6 : 8)
@@ -182,6 +209,13 @@ struct VideoRow: View {
         )
         .onHover { hovering = $0 }
         .contextMenu { VideoContextMenu(video: video) }
+        .task(id: video.id) {
+            guard video.channelName.isEmpty else { return }
+            resolvedAuthor = nil
+            if let name = await VideoAuthorService.shared.author(videoID: video.id), !Task.isCancelled {
+                resolvedAuthor = name
+            }
+        }
     }
 }
 

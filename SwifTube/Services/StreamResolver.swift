@@ -1,6 +1,50 @@
 import Foundation
 import os
 
+/// Pure helpers for the signed-in yt-dlp playback fallback.
+enum YtDlpStreamOutput {
+    static func cookieFileContents(cookies: [String: String]) -> String {
+        var text = "# Netscape HTTP Cookie File\n"
+        for (name, value) in cookies.sorted(by: { $0.key < $1.key }) {
+            text += ".youtube.com\tTRUE\t/\tTRUE\t2147483647\t\(name)\t\(value)\n"
+        }
+        return text
+    }
+
+    static func writeCookieFile(cookies: [String: String], in directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let url = directory.appendingPathComponent("swiftube-cookies-\(UUID().uuidString).txt")
+        guard FileManager.default.createFile(
+            atPath: url.path, contents: Data(cookieFileContents(cookies: cookies).utf8),
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw APIError.message("Signed in (yt-dlp): could not prepare session cookies")
+        }
+        return url
+    }
+
+    static func arguments(cookiePath: String, videoID: String) -> [String] {
+        [
+            "--cookies", cookiePath,
+            "--no-warnings", "--no-playlist", "--no-color",
+            "-f", "b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/b",
+            "--print", "%(width)s", "--print", "%(height)s", "--print", "%(fps)s", "--print", "%(url)s",
+            "https://www.youtube.com/watch?v=\(videoID)",
+        ]
+    }
+
+    static func parse(_ output: String) -> (url: String, width: Int, height: Int, fps: Int)? {
+        let lines = output
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard let url = lines.first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
+              !url.isEmpty else { return nil }
+        let width = !lines.isEmpty ? Int(lines[0]) ?? 0 : 0
+        let height = lines.count > 1 ? Int(lines[1]) ?? 0 : 0
+        let fps = lines.count > 2 ? Int(Double(lines[2]).map { $0.rounded() } ?? 0) : 0
+        return (url, width, height, fps)
+    }
+}
+
 /// Resolves a video to a playable HLS manifest using YouTube's Apple clients
 /// (visionOS first, then iOS). AVPlayer plays these manifests natively with
 /// adaptive quality, separate audio renditions and live streams.
@@ -70,15 +114,31 @@ final class StreamResolver: @unchecked Sendable {
 
     // MARK: - Public API
 
-    func resolve(videoID: String) async throws -> StreamInfo {
+    func resolve(videoID: String, auth: PlaybackAuth? = nil, ytDlpPath: String? = nil) async throws -> StreamInfo {
         if let cached = await cache.get(videoID) { return cached }
 
         var errors: [String] = []
-        let attempts: [(String, () async throws -> StreamInfo)] = [
+        var attempts: [(String, () async throws -> StreamInfo)] = [
             ("visionOS", { try await self.hlsClient(videoID: videoID, client: Self.visionClient) }),
             ("iOS", { try await self.hlsClient(videoID: videoID, client: Self.iosClient) }),
-            ("Android", { try await self.androidClient(videoID: videoID) }),
         ]
+        // Signed-in accounts play videos that refuse anonymous callers (age
+        // checks, "confirm you're not a bot") through their own session.
+        if let auth {
+            switch auth {
+            case .browser(let cookies):
+                if let ytDlpPath {
+                    attempts.append(("Signed in (yt-dlp)", {
+                        try await self.signedInYtDlpClient(videoID: videoID, cookies: cookies, executable: ytDlpPath)
+                    }))
+                }
+            case .tv(let token):
+                attempts.append(("TV", {
+                    try await self.signedInTVClient(videoID: videoID, token: token)
+                }))
+            }
+        }
+        attempts.append(("Android", { try await self.androidClient(videoID: videoID) }))
         for (label, attempt) in attempts {
             do {
                 let info = try await attempt()
@@ -159,14 +219,23 @@ final class StreamResolver: @unchecked Sendable {
             }
         }
         guard let response else { throw APIError.message("\(client.label): no player response") }
-        guard let hlsURL = response.pointer("/streamingData/hlsManifestUrl")?.stringValue, !hlsURL.isEmpty else {
-            throw APIError.message("\(client.label): no HLS manifest")
+        return try await hlsStreamInfo(
+            from: response, videoID: videoID, label: client.label,
+            userAgent: client.userAgent, source: client.source
+        )
+    }
+
+    private func hlsStreamInfo(from response: JSONValue, videoID: String, label: String,
+                               userAgent: String, source: String) async throws -> StreamInfo {
+        guard let hlsURL = response.pointer("/streamingData/hlsManifestUrl")?.stringValue,
+              !hlsURL.isEmpty else {
+            throw APIError.message("\(label): no HLS manifest")
         }
         let details = Self.playerDetails(from: response, fallbackID: videoID)
-        let master = try await fetchMaster(hlsURL, userAgent: client.userAgent)
+        let master = try await fetchMaster(hlsURL, userAgent: userAgent)
         let variants = Self.parseVariants(master, masterURL: hlsURL)
         guard !variants.isEmpty || isLiveManifest(master) else {
-            throw APIError.message("\(client.label): empty HLS manifest")
+            throw APIError.message("\(label): empty HLS manifest")
         }
         return StreamInfo(
             videoID: videoID,
@@ -180,7 +249,183 @@ final class StreamResolver: @unchecked Sendable {
             variants: variants,
             captions: details.captions,
             originalLanguage: details.originalLanguage,
-            source: client.source
+            source: source
+        )
+    }
+
+    // MARK: - Signed-in clients
+
+    /// Browser-sign-in fallback. YouTube refuses age-restricted videos to
+    /// anonymous callers, and its Apple clients do not accept website cookies.
+    /// yt-dlp can use the same browser cookies to solve the player challenge and
+    /// hand back a direct muxed MP4 URL that AVPlayer opens. The cookie file is
+    /// temporary, private to this process, and removed as soon as it returns.
+    private func signedInYtDlpClient(videoID: String, cookies: [String: String], executable: String) async throws -> StreamInfo {
+        let label = "Signed in (yt-dlp)"
+        let cookieURL = try YtDlpStreamOutput.writeCookieFile(cookies: cookies)
+        defer { try? FileManager.default.removeItem(at: cookieURL) }
+
+        let output = try await runProcess(
+            executable: executable,
+            arguments: YtDlpStreamOutput.arguments(cookiePath: cookieURL.path, videoID: videoID),
+            label: label
+        )
+        guard let parsed = YtDlpStreamOutput.parse(output) else {
+            throw APIError.message("\(label): no playable stream returned")
+        }
+        let quality = Self.qualityClass(width: parsed.width, height: parsed.height)
+        let variant = VideoVariant(
+            url: parsed.url, width: parsed.width, height: parsed.height, fps: parsed.fps,
+            bandwidth: 0, codecs: "avc1", label: "\(quality)p", isHDR: false
+        )
+        return StreamInfo(
+            videoID: videoID, title: "", author: "", channelID: "",
+            lengthSeconds: 0, description: "", isLive: false,
+            hlsURL: parsed.url, variants: [variant], captions: [], originalLanguage: nil,
+            source: "yt-dlp-account"
+        )
+    }
+
+    private static func readAll(_ pipe: Pipe) -> Data {
+        var data = Data()
+        let handle = pipe.fileHandleForReading
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 65_536)
+            } catch {
+                break
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
+        return data
+    }
+
+    /// Runs yt-dlp while draining both pipes concurrently, with a bounded
+    /// timeout and cancellation: navigating away terminates the child instead
+    /// of leaving it holding the temporary cookie file.
+    private func runProcess(executable: String, arguments: [String], label: String,
+                            timeout: TimeInterval = 30) async throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["PYTHONIOENCODING"] = "utf-8"
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.environment = environment
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+        let termination = ProcessTerminationWaiter()
+        process.terminationHandler = { finished in
+            termination.complete(finished.terminationStatus)
+        }
+        do {
+            try process.run()
+        } catch {
+            throw APIError.message("\(label): \(error.localizedDescription)")
+        }
+        let outputReader = Task.detached { Self.readAll(outputPipe) }
+        let errorReader = Task.detached { Self.readAll(errorPipe) }
+        let handle = ProcessTerminateHandle(process)
+        do {
+            let status = try await withTaskCancellationHandler {
+                try await withThrowingTaskGroup(of: Int32.self) { group in
+                    group.addTask { await termination.wait() }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(timeout))
+                        handle.terminate()
+                        throw APIError.message("\(label): timed out")
+                    }
+                    guard let status = try await group.next() else {
+                        throw APIError.message("\(label): no exit status")
+                    }
+                    group.cancelAll()
+                    if Task.isCancelled { throw CancellationError() }
+                    return status
+                }
+            } onCancel: {
+                handle.terminate()
+            }
+            let outputData = await outputReader.value
+            let errorData = await errorReader.value
+            if status == 0 {
+                return String(data: outputData, encoding: .utf8) ?? ""
+            }
+            let errorText = String(data: errorData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = errorText.isEmpty
+                ? "yt-dlp exited with status \(status)"
+                : String(errorText.prefix(300))
+            throw APIError.message("\(label): \(detail)")
+        } catch {
+            handle.terminate()
+            throw error
+        }
+    }
+
+    /// TV device sign-ins authenticate the TVHTML5 player with a bearer token.
+    /// It is the client that accepts the TV grant; its response may carry an
+    /// HLS manifest or a muxed format that AVPlayer can open directly.
+    private func signedInTVClient(videoID: String, token: String) async throws -> StreamInfo {
+        let label = "TV"
+        let version = AccountParsing.tvPlaybackVersion
+        let userAgent = AccountParsing.tvPlaybackUserAgent
+        let payload: [String: Any] = [
+            "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
+            "context": ["client": [
+                "clientName": "TVHTML5", "clientVersion": version,
+                "deviceMake": "Samsung", "deviceModel": "UKS9800",
+                "osName": "Tizen", "osVersion": "2.4.0", "userAgent": userAgent,
+                "hl": language, "gl": region,
+            ]],
+        ]
+        let headers = [
+            "User-Agent": userAgent,
+            "Authorization": "Bearer \(token)",
+            "X-YouTube-Client-Name": "7",
+            "X-YouTube-Client-Version": version,
+            "Origin": "https://www.youtube.com",
+        ]
+        let response = try await InnerTubeClient.shared.post(
+            endpoint: "player", payload: payload, headers: headers, session: session
+        )
+        if let error = Self.playabilityError(response, label: label) { throw error }
+        if response.pointer("/streamingData/hlsManifestUrl")?.stringValue != nil {
+            return try await hlsStreamInfo(
+                from: response, videoID: videoID, label: label,
+                userAgent: userAgent, source: "tv-account"
+            )
+        }
+        let details = Self.playerDetails(from: response, fallbackID: videoID)
+        var best: (url: String, width: Int, height: Int, fps: Int, bitrate: Int)?
+        for format in response.pointer("/streamingData/formats")?.arrayValue ?? [] {
+            guard let url = format["url"]?.stringValue, !url.isEmpty else { continue }
+            guard (format["mimeType"]?.stringValue ?? "").contains("mp4") else { continue }
+            let height = format["height"]?.intValue ?? 0
+            let bitrate = format["bitrate"]?.intValue ?? 0
+            let candidate = (url, format["width"]?.intValue ?? 0, height,
+                             format["fps"]?.intValue ?? 0, bitrate)
+            if let current = best {
+                if (candidate.2, candidate.4) > (current.height, current.bitrate) { best = candidate }
+            } else {
+                best = candidate
+            }
+        }
+        guard let best else { throw APIError.message("\(label): no playable format") }
+        let quality = Self.qualityClass(width: best.width, height: best.height)
+        let variant = VideoVariant(
+            url: best.url, width: best.width, height: best.height, fps: best.fps,
+            bandwidth: best.bitrate, codecs: "avc1", label: "\(quality)p", isHDR: false
+        )
+        return StreamInfo(
+            videoID: videoID, title: details.title, author: details.author,
+            channelID: details.channelID, lengthSeconds: details.lengthSeconds,
+            description: details.description, isLive: details.isLive,
+            hlsURL: best.url, variants: [variant], captions: details.captions,
+            originalLanguage: details.originalLanguage, source: "tv-account"
         )
     }
 
@@ -375,6 +620,44 @@ final class StreamResolver: @unchecked Sendable {
             if $0.fps != $1.fps { return $0.fps > $1.fps }
             return $0.bandwidth > $1.bandwidth
         }
+    }
+}
+
+private final class ProcessTerminationWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var status: Int32?
+    private var waiters: [CheckedContinuation<Int32, Never>] = []
+
+    func complete(_ status: Int32) {
+        lock.lock()
+        guard self.status == nil else { lock.unlock(); return }
+        self.status = status
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for waiter in pending { waiter.resume(returning: status) }
+    }
+
+    func wait() async -> Int32 {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let status {
+                lock.unlock()
+                continuation.resume(returning: status)
+            } else {
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+}
+
+private final class ProcessTerminateHandle: @unchecked Sendable {
+    private let process: Process
+    init(_ process: Process) { self.process = process }
+
+    func terminate() {
+        if process.isRunning { process.terminate() }
     }
 }
 
