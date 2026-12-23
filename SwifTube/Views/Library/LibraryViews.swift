@@ -379,6 +379,7 @@ struct HistoryRow: View {
                 .frame(width: 224, height: 126)
             }
             .buttonStyle(.plain)
+            .onMiddleClick { app.openVideoInNewTab(entry.video) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -393,6 +394,7 @@ struct HistoryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
+                .onMiddleClick { app.openVideoInNewTab(entry.video) }
                 .help(DeArrowService.displayTitle(for: entry.video, settings: app.settings.data))
                 if !entry.video.channelName.isEmpty {
                     Button {
@@ -920,6 +922,7 @@ struct LocalPlaylistEntryRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
+            .onMiddleClick { app.openVideoInNewTab(video) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -934,6 +937,7 @@ struct LocalPlaylistEntryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
+                .onMiddleClick { app.openVideoInNewTab(video) }
                 .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
                 if !video.channelName.isEmpty {
                     Button {

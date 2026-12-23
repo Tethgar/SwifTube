@@ -63,15 +63,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if mainMenu.items.contains(where: { $0 === controller.menuItem }) { return }
-        let hasAppMenus = mainMenu.items.contains { ["Edit", "View", "Navigate", "Window", "Help"].contains($0.title) }
-        guard hasAppMenus || attemptsRemaining <= 0 else {
+        let titles = mainMenu.items.map(\.title)
+        let hasAppMenus = titles.contains { ["Edit", "View", "Navigate", "Window", "Help"].contains($0) }
+        let hasHelpMenu = titles.contains("Help")
+        guard (hasAppMenus && hasHelpMenu) || attemptsRemaining <= 0 else {
             retryMenuInstall(attemptsRemaining: attemptsRemaining)
             return
         }
-        let preferredTitles = ["Edit", "View", "Window", "Help"]
-        let insertIndex = preferredTitles
-            .compactMap { title in mainMenu.items.firstIndex(where: { $0.title == title }) }
-            .min() ?? min(1, mainMenu.items.count)
+        let insertIndex: Int
+        if let helpIndex = titles.firstIndex(of: "Help") {
+            insertIndex = helpIndex
+        } else if let windowIndex = titles.firstIndex(of: "Window") {
+            insertIndex = windowIndex + 1
+        } else {
+            insertIndex = titles.count
+        }
         mainMenu.insertItem(controller.menuItem, at: insertIndex)
     }
 
@@ -155,8 +161,30 @@ struct RootView: View {
         @Bindable var bindableApp = app
         let theme = theme
         let topBarHeight = TopBarView.chromeAnchorHeight(for: app.settings.data)
+        let resolvedTopBarHeight = TopBarView.resolvedHeight(for: app.settings.data)
         let isMinimalTitleBar = app.settings.data.isMinimalTitleBar
-        let showsTitleBarControls = !isMinimalTitleBar || (isTopAreaHovering && !isWindowFullScreen)
+        let restBand = TopBarView.hoverRestBand(for: app.settings.data)
+        let revealedBand = TabStripVisibility.hoverRevealedBand(
+            restBand: restBand,
+            topBarHeight: resolvedTopBarHeight
+        )
+        let isHomePage = app.route == .home
+        let isFullScreen = isWindowFullScreen || app.isFullscreenPlayer
+        let showsTitleBarControls = !isMinimalTitleBar
+            || (!isWindowFullScreen && (isTopAreaHovering || isHomePage))
+        let showsTabStrip = TabStripVisibility.isVisible(
+            tabCount: app.tabs.count,
+            isFullScreen: isFullScreen,
+            isPointerInTopBand: isTopAreaHovering,
+            isHomePage: isHomePage
+        )
+        let reservesTabStripSpace = TabStripVisibility.reservesContentSpace(
+            isHomePage: isHomePage,
+            isFullScreen: isFullScreen
+        )
+        let tabStripLeadingInset = TabStripVisibility.leadingInset(
+            sidebarWidth: SidebarLayout.width(for: app.settings.data)
+        )
         // In light mode the white viewport rounds its corners over black in
         // full screen so it blends into a black menu bar; when windowed, the
         // corner backing matches the white window so no black wedges show.
@@ -173,6 +201,8 @@ struct RootView: View {
                 VStack(spacing: 0) {
                     TopBarView(app: app)
                     routeContent
+                        .id(app.activeTabID)
+                        .padding(.top, reservesTabStripSpace ? TabStripVisibility.height : 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(theme.background)
                 }
@@ -184,6 +214,17 @@ struct RootView: View {
                     .padding(.bottom, 24)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(40)
+            }
+        }
+        // The strip lives outside the sidebar/content HStack so the sidebar's
+        // auto-collapse animation on video tabs cannot slide the tabs around.
+        .overlay(alignment: .topLeading) {
+            if showsTabStrip {
+                TabStripView()
+                    .padding(.leading, tabStripLeadingInset)
+                    .padding(.top, resolvedTopBarHeight)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(20)
             }
         }
         .background(theme.background)
@@ -205,10 +246,20 @@ struct RootView: View {
         .preferredColorScheme(app.settings.resolvedColorScheme)
         .background(
             TopAreaHoverMonitor(
-                topBand: TopBarView.compactHeight,
-                isEnabled: isMinimalTitleBar && !isWindowFullScreen,
+                restBand: restBand,
+                revealedBand: revealedBand,
+                isEnabled: !isWindowFullScreen && !app.tabs.isEmpty,
                 hovering: $isTopAreaHovering
             )
+        )
+        .background(KeyMonitorView { handleTabShortcut($0) })
+        .background(
+            SwipeNavigationMonitor(isEnabled: !app.isFullscreenPlayer) { direction in
+                switch direction {
+                case .back: app.back()
+                case .forward: app.forward()
+                }
+            }
         )
         .background(WindowConfigurator(windowTitle: Branding.displayName(for: app.settings.data),
                                        isDark: (app.settings.resolvedColorScheme ?? colorScheme) == .dark,
@@ -274,6 +325,17 @@ struct RootView: View {
         .onOpenURL { url in
             app.handleIncomingURL(url)
         }
+    }
+
+    /// Close the active tab with ⌘W while multiple tabs exist. With one tab
+    /// the event passes through to the standard window close command, and
+    /// sheets/browser panels keep their own handling.
+    private func handleTabShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" else { return false }
+        guard app.tabs.count > 1, !app.isSheetOrPanelKeyWindow() else { return false }
+        app.closeTab(app.activeTabID)
+        return true
     }
 
     @ViewBuilder
@@ -621,9 +683,12 @@ struct WindowConfigurator: NSViewRepresentable {
 }
 
 /// Tracks when the pointer enters the top strip of the window so minimal mode
-/// can reveal the hidden title bar and traffic lights on hover.
+/// can reveal the hidden title bar and traffic lights and multiple tabs can
+/// reveal the tab strip. Once revealed, a taller band keeps it visible while
+/// the pointer travels down onto the strip itself.
 struct TopAreaHoverMonitor: NSViewRepresentable {
-    let topBand: CGFloat
+    let restBand: CGFloat
+    let revealedBand: CGFloat
     let isEnabled: Bool
     @Binding var hovering: Bool
 
@@ -639,8 +704,13 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
+        let wasEnabled = context.coordinator.parent.isEnabled
         context.coordinator.parent = self
-        if !isEnabled { context.coordinator.report(false) }
+        if !isEnabled {
+            context.coordinator.report(false)
+        } else if !wasEnabled {
+            context.coordinator.recheckPointer()
+        }
     }
 
     static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
@@ -678,6 +748,7 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
 
     final class Coordinator {
         var parent: TopAreaHoverMonitor
+        private var isRevealed = false
         private weak var view: MonitorView?
         private var monitor: Any?
 
@@ -706,18 +777,36 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
                 report(false)
                 return
             }
-            let location = event.locationInWindow
+            report(insideTopBand(event.locationInWindow, in: window))
+        }
+
+        /// Re-evaluates the pointer when hover tracking turns on (for example
+        /// after exiting full screen) so the strip appears without waiting for
+        /// the next mouse move.
+        func recheckPointer() {
+            guard parent.isEnabled, NSApp.isActive,
+                  let view, let window = view.window,
+                  window.isKeyWindow, window.attachedSheet == nil else {
+                report(false)
+                return
+            }
+            let location = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            report(insideTopBand(location, in: window))
+        }
+
+        private func insideTopBand(_ location: NSPoint, in window: NSWindow) -> Bool {
             let height = window.contentView?.bounds.height ?? window.frame.height
             let width = window.contentView?.bounds.width ?? window.frame.width
-            let inside = location.x >= 0
+            let band = isRevealed ? parent.revealedBand : parent.restBand
+            return location.x >= 0
                 && location.x <= width
-                && location.y >= height - parent.topBand
+                && location.y >= height - band
                 && location.y <= height
-            report(inside)
         }
 
         func report(_ reveal: Bool) {
             let value = parent.isEnabled && reveal
+            isRevealed = value
             guard value != parent.hovering else { return }
             withAnimation(.easeOut(duration: 0.18)) {
                 parent.hovering = value
@@ -751,14 +840,21 @@ private final class TitlebarCapsuleView: NSView {
 
     func apply(isDark: Bool) {
         layer?.cornerRadius = bounds.height / 2
-        let fill = isDark
-            ? NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 0.92)
-            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
-        layer?.backgroundColor = fill.cgColor
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = isDark ? 0.55 : 0.18
-        layer?.shadowRadius = 7
-        layer?.shadowOffset = .zero
+        if isDark {
+            // Keep the traffic lights directly on the dark chrome without a
+            // visible gray capsule/outline around them.
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.shadowColor = NSColor.clear.cgColor
+            layer?.shadowOpacity = 0
+            layer?.shadowRadius = 0
+        } else {
+            let fill = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
+            layer?.backgroundColor = fill.cgColor
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = 0.18
+            layer?.shadowRadius = 7
+            layer?.shadowOffset = .zero
+        }
     }
 }
 
@@ -766,7 +862,10 @@ struct AppCommands: Commands {
     let app: AppState
 
     var body: some Commands {
-        CommandGroup(replacing: .newItem) {}
+        CommandGroup(replacing: .newItem) {
+            Button("New Tab") { app.newTab() }
+                .keyboardShortcut("t", modifiers: .command)
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { app.goRoot(.settings(.general)) }
                 .keyboardShortcut(",", modifiers: .command)
@@ -792,6 +891,22 @@ struct AppCommands: Commands {
             Divider()
             Button("Reload") { app.reload() }
                 .keyboardShortcut("r", modifiers: .command)
+        }
+        CommandMenu("Tabs") {
+            Button(app.tabs.count > 1 ? "Close Tab" : "Close Window") { app.closeActiveTabOrWindow() }
+                .keyboardShortcut("w", modifiers: .command)
+            Divider()
+            Button("Next Tab") { app.cycleTab(by: 1) }
+                .keyboardShortcut(.tab, modifiers: .control)
+                .disabled(app.tabs.count < 2)
+            Button("Previous Tab") { app.cycleTab(by: -1) }
+                .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                .disabled(app.tabs.count < 2)
+            Divider()
+            ForEach(Array(app.tabs.prefix(9).enumerated()), id: \.element.id) { index, tab in
+                Button("Show Tab \(index + 1)") { app.selectTab(number: index + 1) }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+            }
         }
         CommandGroup(replacing: .help) {
             Button("\(Branding.displayName(for: app.settings.data)) Help") {

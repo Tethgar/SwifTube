@@ -25,7 +25,7 @@ struct SettingsView: View {
                         .padding(.bottom, 2)
                     switch section {
                     case .general: generalSection
-                    case .visual: visualSection
+                    case .appearance: appearanceSection
                     case .player: playerSection
                     case .sponsorblock: sponsorBlockSection
                     case .filters: filtersSection
@@ -185,8 +185,83 @@ struct SettingsView: View {
         )
     }
 
-    private var visualSection: some View {
+    private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 14) {
+            cardHeader("Theme & Branding")
+            card {
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Theme").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                        Text("Dark is a true-black AMOLED look").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 2) {
+                        ForEach(ThemeMode.allCases) { mode in
+                            let selected = app.settings.data.themeMode == mode
+                            Button {
+                                app.settings.data.themeMode = mode
+                            } label: {
+                                Text(mode.label)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(selected ? Color.white : theme.textSecondary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? theme.accent : Color.clear))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                    .background(theme.chip, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                DividerLine()
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Accent color").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                        Text("Buttons, highlights, progress and the seek bar").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 9) {
+                        ForEach(AccentOption.all) { option in
+                            let selected = app.settings.data.accentHex == option.hex
+                            Button {
+                                app.settings.data.accentHex = option.hex
+                            } label: {
+                                Circle()
+                                    .fill(Color(hex: option.hex))
+                                    .frame(width: 22, height: 22)
+                                    .overlay {
+                                        if selected {
+                                            Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundStyle(.white)
+                                        }
+                                    }
+                                    .overlay(Circle().strokeBorder(selected ? theme.textPrimary : theme.hairline, lineWidth: selected ? 2 : 1).padding(-3))
+                            }
+                            .buttonStyle(.plain)
+                            .help(option.name)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                DividerLine()
+                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the sidebar, About page, window title and Help menu.", selection: binding(\.brandingMode)) {
+                    Text("SwifTube").tag(BrandingMode.swiftube)
+                    Text("YouTube").tag(BrandingMode.youtube)
+                }
+                DividerLine()
+                pickerRow("Dock icon", subtitle: "The icon shown in the Dock and app switcher. The YouTube option mirrors YouTube's app icon and is drawn in-app; the installed app itself stays SwifTube.", selection: binding(\.appIcon)) {
+                    Text("SwifTube").tag(AppIconChoice.swiftube)
+                    Text("YouTube").tag(AppIconChoice.youtube)
+                }
+                DividerLine()
+                pickerRow("Start page", selection: binding(\.startPage)) {
+                    Text("Home").tag("home")
+                    Text("Subscriptions").tag("subscriptions")
+                    Text("History").tag("history")
+                    Text("Playlists").tag("playlists")
+                }
+            }
             cardHeader("Title Bar")
             card {
                 toggleRow(
@@ -383,84 +458,6 @@ struct SettingsView: View {
     @ViewBuilder
     private var generalSection: some View {
         accountCard
-
-        VStack(alignment: .leading, spacing: 8) {
-            cardHeader("Appearance")
-            card {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Theme").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
-                        Text("Dark is a true-black AMOLED look").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 2) {
-                        ForEach(ThemeMode.allCases) { mode in
-                            let selected = app.settings.data.themeMode == mode
-                            Button {
-                                app.settings.data.themeMode = mode
-                            } label: {
-                                Text(mode.label)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(selected ? Color.white : theme.textSecondary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? theme.accent : Color.clear))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(3)
-                    .background(theme.chip, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .padding(.horizontal, 16).padding(.vertical, 11)
-                DividerLine()
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Accent color").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
-                        Text("Buttons, highlights, progress and the seek bar").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 9) {
-                        ForEach(AccentOption.all) { option in
-                            let selected = app.settings.data.accentHex == option.hex
-                            Button {
-                                app.settings.data.accentHex = option.hex
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: option.hex))
-                                    .frame(width: 22, height: 22)
-                                    .overlay {
-                                        if selected {
-                                            Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundStyle(.white)
-                                        }
-                                    }
-                                    .overlay(Circle().strokeBorder(selected ? theme.textPrimary : theme.hairline, lineWidth: selected ? 2 : 1).padding(-3))
-                            }
-                            .buttonStyle(.plain)
-                            .help(option.name)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16).padding(.vertical, 11)
-                DividerLine()
-                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the sidebar, About page, window title and Help menu.", selection: binding(\.brandingMode)) {
-                    Text("SwifTube").tag(BrandingMode.swiftube)
-                    Text("YouTube").tag(BrandingMode.youtube)
-                }
-                DividerLine()
-                pickerRow("Dock icon", subtitle: "The icon shown in the Dock and app switcher. The YouTube option mirrors YouTube's app icon and is drawn in-app; the installed app itself stays SwifTube.", selection: binding(\.appIcon)) {
-                    Text("SwifTube").tag(AppIconChoice.swiftube)
-                    Text("YouTube").tag(AppIconChoice.youtube)
-                }
-                DividerLine()
-                pickerRow("Start page", selection: binding(\.startPage)) {
-                    Text("Home").tag("home")
-                    Text("Subscriptions").tag("subscriptions")
-                    Text("History").tag("history")
-                    Text("Playlists").tag("playlists")
-                }
-            }
-        }
 
         VStack(alignment: .leading, spacing: 8) {
             cardHeader("Region & language")

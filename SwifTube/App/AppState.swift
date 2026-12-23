@@ -4,13 +4,13 @@ import Observation
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
-    case general, visual, player, sponsorblock, filters, downloads, about
+    case general, appearance, player, sponsorblock, filters, downloads, about
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .general: return "General"
-        case .visual: return "Visual Settings"
+        case .appearance: return "Appearance"
         case .player: return "Player"
         case .sponsorblock: return "SponsorBlock & DeArrow"
         case .filters: return "Content Filters"
@@ -21,7 +21,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     var symbol: String {
         switch self {
         case .general: return "gearshape"
-        case .visual: return "eye"
+        case .appearance: return "paintpalette"
         case .player: return "play.circle"
         case .sponsorblock: return "checkmark.shield"
         case .filters: return "line.3.horizontal.decrease.circle"
@@ -92,8 +92,8 @@ final class AppState {
     let player: PlayerController
     let downloads: DownloadManager
 
-    var path: [Route] = []
-    var forwardStack: [Route] = []
+    var tabs: [BrowserTab] = []
+    var activeTabID = UUID()
     var searchText = ""
     var sidebarVisible = true
     var isFullscreenPlayer = false
@@ -114,9 +114,17 @@ final class AppState {
 
     var account: AccountManager { AccountManager.shared }
 
-    var route: Route { path.last ?? .home }
-    var canGoBack: Bool { !path.isEmpty }
-    var canGoForward: Bool { !forwardStack.isEmpty }
+    private var activeTabIndex: Int {
+        tabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
+    }
+
+    private var activeTab: BrowserTab? {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs.first
+    }
+
+    var route: Route { activeTab?.route ?? .home }
+    var canGoBack: Bool { activeTab?.canGoBack ?? false }
+    var canGoForward: Bool { activeTab?.canGoForward ?? false }
 
     init() {
         let settings = AppSettings()
@@ -130,12 +138,16 @@ final class AppState {
         client.updateLocale(language: settings.data.language, region: settings.data.region)
         StreamResolver.shared.updateLocale(language: settings.data.language, region: settings.data.region)
 
+        let startRoute: Route
         switch settings.data.startPage {
-        case "subscriptions": path = [.subscriptions]
-        case "history": path = [.history]
-        case "playlists": path = [.playlists]
-        default: path = [.home]
+        case "subscriptions": startRoute = .subscriptions
+        case "history": startRoute = .history
+        case "playlists": startRoute = .playlists
+        default: startRoute = .home
         }
+        let firstTab = BrowserTab(path: [startRoute])
+        tabs = [firstTab]
+        activeTabID = firstTab.id
 
         player.onAutoplayEnd = { [weak self] in self?.advanceAfterEnd() }
         player.onRemoteNext = { [weak self] in self?.playNext() }
@@ -286,43 +298,151 @@ final class AppState {
         player.stop()
     }
 
-    func push(_ route: Route) {
-        playerWillLeave(route)
-        updateSidebarForRouteChange(to: route)
-        forwardStack.removeAll()
-        if path.count > 100 { path.removeFirst(path.count - 100) }
-        path.append(route)
+    private func mutateActiveTab(_ body: (inout BrowserTab) -> Void) {
+        if tabs.isEmpty {
+            let tab = BrowserTab()
+            tabs = [tab]
+            activeTabID = tab.id
+        }
+        guard let index = tabs.firstIndex(where: { $0.id == activeTabID }) else {
+            activeTabID = tabs[0].id
+            body(&tabs[0])
+            return
+        }
+        body(&tabs[index])
     }
 
-    func replaceTop(_ route: Route) {
+    func push(_ route: Route, title: String? = nil) {
         playerWillLeave(route)
         updateSidebarForRouteChange(to: route)
-        if path.isEmpty { path = [route] } else { path[path.count - 1] = route }
+        mutateActiveTab { $0.push(route, title: title) }
+    }
+
+    func replaceTop(_ route: Route, title: String? = nil) {
+        playerWillLeave(route)
+        updateSidebarForRouteChange(to: route)
+        mutateActiveTab { $0.replaceTop(route, title: title) }
     }
 
     func goRoot(_ route: Route) {
         playerWillLeave(route)
         updateSidebarForRouteChange(to: route)
-        forwardStack.removeAll()
-        path = [route]
+        mutateActiveTab { $0.goRoot(route) }
         isFullscreenPlayer = false
     }
 
     func back() {
-        guard let current = path.last else { return }
-        let target: Route = path.count >= 2 ? path[path.count - 2] : .home
+        guard let target = activeTab?.backTarget else { return }
         playerWillLeave(target)
         updateSidebarForRouteChange(to: target)
-        path.removeLast()
-        forwardStack.append(current)
+        mutateActiveTab { $0.goBack() }
         isFullscreenPlayer = false
     }
 
     func forward() {
-        guard let next = forwardStack.popLast() else { return }
+        guard let next = activeTab?.forwardTarget else { return }
         playerWillLeave(next)
         updateSidebarForRouteChange(to: next)
-        path.append(next)
+        mutateActiveTab { $0.goForward() }
+    }
+
+    // MARK: - Tabs
+
+    func newTab(route: Route = .home, title: String? = nil, select: Bool = true) {
+        let tab = BrowserTab(path: [route], cachedTitle: title)
+        let insertIndex = tabs.isEmpty ? 0 : min(activeTabIndex + 1, tabs.count)
+        if select {
+            playerWillLeave(route)
+            updateSidebarForRouteChange(to: route)
+        }
+        tabs.insert(tab, at: insertIndex)
+        if select {
+            activeTabID = tab.id
+            isFullscreenPlayer = false
+        }
+    }
+
+    func openVideoInNewTab(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
+        newTab(
+            route: .watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start),
+            title: DeArrowService.displayTitle(for: video, settings: settings.data)
+        )
+    }
+
+    func activateTab(_ id: UUID) {
+        guard id != activeTabID, let target = tabs.first(where: { $0.id == id }) else { return }
+        playerWillLeave(target.route)
+        updateSidebarForRouteChange(to: target.route)
+        activeTabID = id
+        isFullscreenPlayer = false
+    }
+
+    func closeTab(_ id: UUID) {
+        guard tabs.count > 1, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if id == activeTabID {
+            let oldCount = tabs.count
+            let nextOriginalIndex = index < oldCount - 1 ? index + 1 : index - 1
+            let next = tabs[nextOriginalIndex]
+            guard let nextSelection = TabClosePolicy.selectionAfterClosing(index: index, count: oldCount) else { return }
+            playerWillLeave(next.route)
+            updateSidebarForRouteChange(to: next.route)
+            tabs.remove(at: index)
+            activeTabID = tabs[nextSelection].id
+            isFullscreenPlayer = false
+        } else {
+            tabs.remove(at: index)
+        }
+    }
+
+    /// Sheets and panels keep their own close handling (for example
+    /// dismissing the sheet) instead of letting ⌘W close a tab behind them.
+    func isSheetOrPanelKeyWindow() -> Bool {
+        guard let window = NSApp.keyWindow else { return false }
+        return window.sheetParent != nil || window.attachedSheet != nil || window is NSPanel
+    }
+
+    func closeActiveTabOrWindow() {
+        guard !isSheetOrPanelKeyWindow() else { return }
+        if tabs.count > 1 {
+            closeTab(activeTabID)
+        } else {
+            let window = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) ?? NSApp.keyWindow
+            window?.performClose(nil)
+        }
+    }
+
+    func cycleTab(by offset: Int) {
+        guard tabs.count > 1 else { return }
+        let count = tabs.count
+        let current = tabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
+        let next = ((current + offset) % count + count) % count
+        activateTab(tabs[next].id)
+    }
+
+    func selectTab(number: Int) {
+        let index = number - 1
+        guard tabs.indices.contains(index) else { return }
+        activateTab(tabs[index].id)
+    }
+
+    func updateActiveWatchTitle(videoID: String, title: String) {
+        guard case .watch(let activeVideoID, _, _) = route, activeVideoID == videoID else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = tabs.firstIndex(where: { $0.id == activeTabID }),
+              tabs[index].cachedTitle != trimmed else { return }
+        tabs[index].cachedTitle = trimmed
+    }
+
+    func closeOtherTabs(keeping id: UUID) {
+        guard tabs.count > 1, let keep = tabs.first(where: { $0.id == id }) else { return }
+        if activeTabID != id {
+            playerWillLeave(keep.route)
+            updateSidebarForRouteChange(to: keep.route)
+            isFullscreenPlayer = false
+        }
+        tabs = [keep]
+        activeTabID = id
     }
 
     /// Hides the sidebar while watching a video, restoring it on leaving the
@@ -355,7 +475,10 @@ final class AppState {
     // MARK: - Opening things
 
     func openVideo(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
-        push(.watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start))
+        push(
+            .watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start),
+            title: DeArrowService.displayTitle(for: video, settings: settings.data)
+        )
     }
 
     func openChannel(_ channelID: String) {
@@ -437,7 +560,9 @@ final class AppState {
             return
         case "settings":
             let raw = queryItems.first(where: { $0.name == "section" })?.value ?? ""
-            goRoot(.settings(SettingsSection(rawValue: raw) ?? .general))
+            let section = SettingsSection(rawValue: raw)
+                ?? (raw == "visual" ? .appearance : .general)
+            goRoot(.settings(section))
             return
         case "search":
             let query = queryItems.first(where: { $0.name == "q" })?.value ?? ""

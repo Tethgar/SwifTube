@@ -148,6 +148,199 @@ struct SwifTubeCoreTests {
         data.sidebarIconsOnly = true
         #expect(SidebarLayout.width(for: data) == SidebarLayout.iconsOnlyWidth)
         #expect(SidebarLayout.iconsOnlyWidth == 80)
+        #expect(SidebarLayout.iconButtonSize == 40)
+
+        #expect(SettingsSection.appearance.title == "Appearance")
+        #expect(!SettingsSection.allCases.contains { $0.title == "Visual Settings" })
+    }
+
+    // MARK: Browser tabs
+
+    @Test func tabNavigationKeepsIndependentHistory() {
+        var tab = BrowserTab(path: [.home])
+        tab.push(.watch(videoID: "v1"), title: "Video One")
+        #expect(tab.route == .watch(videoID: "v1"))
+        #expect(tab.displayTitle == "Video One")
+        tab.push(.channel(channelID: "c1"))
+        #expect(tab.route == .channel(channelID: "c1"))
+        #expect(tab.displayTitle == "Channel")
+        #expect(tab.canGoBack)
+
+        tab.goBack()
+        #expect(tab.route == .watch(videoID: "v1"))
+        #expect(tab.displayTitle == "Watch")
+        #expect(tab.forwardTarget == .channel(channelID: "c1"))
+
+        tab.goForward()
+        #expect(tab.route == .channel(channelID: "c1"))
+        #expect(!tab.canGoForward)
+
+        tab.goBack()
+        tab.push(.search(query: "swift"))
+        #expect(tab.forwardTarget == nil)
+        #expect(tab.route == .search(query: "swift"))
+
+        var root = BrowserTab(path: [.home])
+        #expect(root.backTarget == .home)
+        root.goBack()
+        #expect(root.route == .home)
+        #expect(!root.canGoBack)
+        #expect(root.forwardTarget == .home)
+        root.goForward()
+        #expect(root.route == .home)
+        #expect(root.canGoBack)
+
+        var other = BrowserTab(path: [.home])
+        #expect(other.route == .home)
+        #expect(other.forwardTarget == nil)
+
+        var capped = BrowserTab(path: [])
+        for index in 0..<105 {
+            capped.push(.search(query: "q\(index)"))
+        }
+        #expect(capped.path.count == 101)
+        #expect(capped.route == .search(query: "q104"))
+        #expect(capped.path.first == .search(query: "q4"))
+    }
+
+    @Test func closingTabSelectsNeighbor() {
+        #expect(TabClosePolicy.selectionAfterClosing(index: 0, count: 1) == nil)
+        #expect(TabClosePolicy.selectionAfterClosing(index: 0, count: 2) == 0)
+        #expect(TabClosePolicy.selectionAfterClosing(index: 1, count: 2) == 0)
+        #expect(TabClosePolicy.selectionAfterClosing(index: 1, count: 3) == 1)
+        #expect(TabClosePolicy.selectionAfterClosing(index: 2, count: 3) == 1)
+        #expect(TabClosePolicy.selectionAfterClosing(index: 3, count: 3) == nil)
+        #expect(TabClosePolicy.selectionAfterClosing(index: -1, count: 3) == nil)
+    }
+
+    @Test func tabStripAppearsForSingleAndMultipleTabsOnTopHover() {
+        #expect(!TabStripVisibility.isAvailable(tabCount: 0, isFullScreen: false))
+        #expect(TabStripVisibility.isAvailable(tabCount: 1, isFullScreen: false))
+        #expect(TabStripVisibility.isAvailable(tabCount: 2, isFullScreen: false))
+        #expect(!TabStripVisibility.isAvailable(tabCount: 1, isFullScreen: true))
+        #expect(!TabStripVisibility.isAvailable(tabCount: 2, isFullScreen: true))
+        #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false))
+        #expect(TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: true))
+        #expect(!TabStripVisibility.isVisible(tabCount: 2, isFullScreen: false, isPointerInTopBand: false))
+        #expect(TabStripVisibility.isVisible(tabCount: 2, isFullScreen: false, isPointerInTopBand: true))
+        #expect(!TabStripVisibility.isVisible(tabCount: 3, isFullScreen: true, isPointerInTopBand: true))
+
+        // The Home page keeps the strip visible even without title-bar hover.
+        #expect(TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false, isHomePage: true))
+        #expect(TabStripVisibility.isVisible(tabCount: 2, isFullScreen: false, isPointerInTopBand: false, isHomePage: true))
+        #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false, isHomePage: false))
+        #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: true, isPointerInTopBand: true, isHomePage: true))
+        #expect(TabStripVisibility.reservesContentSpace(isHomePage: true, isFullScreen: false))
+        #expect(!TabStripVisibility.reservesContentSpace(isHomePage: false, isFullScreen: false))
+        #expect(!TabStripVisibility.reservesContentSpace(isHomePage: true, isFullScreen: true))
+        #expect(TabStripVisibility.height == 36)
+        #expect(TabStripVisibility.topPadding == TabStripVisibility.horizontalPadding)
+    }
+
+    @Test func tabStripHoverBandsFollowTitleBarHeight() {
+        var data = AppSettingsData()
+        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.height)
+        #expect(
+            TabStripVisibility.hoverRevealedBand(
+                restBand: TopBarView.hoverRestBand(for: data),
+                topBarHeight: TopBarView.resolvedHeight(for: data)
+            ) == TopBarView.height + TabStripVisibility.height
+        )
+
+        data.compactTitleBarHeight = true
+        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.compactHeight)
+        #expect(
+            TabStripVisibility.hoverRevealedBand(
+                restBand: TopBarView.hoverRestBand(for: data),
+                topBarHeight: TopBarView.resolvedHeight(for: data)
+            ) == TopBarView.compactHeight + TabStripVisibility.height
+        )
+
+        data.setMinimalTitleBar(true)
+        #expect(TopBarView.resolvedHeight(for: data) == 0)
+        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.compactHeight)
+        #expect(
+            TabStripVisibility.hoverRevealedBand(
+                restBand: TopBarView.hoverRestBand(for: data),
+                topBarHeight: TopBarView.resolvedHeight(for: data)
+            ) == TabStripVisibility.height
+        )
+
+        // Switching between page tabs and video tabs (which auto-collapse the
+        // sidebar) must not shift the strip horizontally.
+        #expect(TabStripVisibility.leadingInset(sidebarWidth: 80) == 80)
+        for width in [SidebarLayout.iconsOnlyWidth, SidebarLayout.minimalWidth, SidebarLayout.regularWidth] {
+            #expect(TabStripVisibility.leadingInset(sidebarWidth: width) == width)
+            #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: width) == width + TabStripVisibility.horizontalPadding)
+        }
+        #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: SidebarLayout.iconsOnlyWidth) == 88)
+    }
+
+    @Test func tabTitlesFallBackToRouteNamesAndUseCachedVideoTitle() {
+        #expect(TabTitleFormatter.title(for: .home, cached: nil) == "Home")
+        #expect(TabTitleFormatter.title(for: .explore(ExploreCategory.all[0]), cached: nil) == "Music")
+        #expect(TabTitleFormatter.title(for: .shorts, cached: nil) == "Shorts")
+        #expect(TabTitleFormatter.title(for: .subscriptions, cached: nil) == "Subscriptions")
+        #expect(TabTitleFormatter.title(for: .history, cached: nil) == "History")
+        #expect(TabTitleFormatter.title(for: .playlists, cached: nil) == "Playlists")
+        #expect(TabTitleFormatter.title(for: .localPlaylist(1), cached: nil) == "Playlist")
+        #expect(TabTitleFormatter.title(for: .downloads, cached: nil) == "Downloads")
+        #expect(TabTitleFormatter.title(for: .settings(.player), cached: nil) == "Player")
+        #expect(TabTitleFormatter.title(for: .watch(videoID: "v1"), cached: nil) == "Watch")
+        #expect(TabTitleFormatter.title(for: .watch(videoID: "v1"), cached: "  My Video  ") == "My Video")
+        #expect(TabTitleFormatter.title(for: .watch(videoID: "v1"), cached: "   ") == "Watch")
+        #expect(TabTitleFormatter.title(for: .channel(channelID: "c1"), cached: nil) == "Channel")
+        #expect(TabTitleFormatter.title(for: .remotePlaylist(playlistID: "p1"), cached: nil) == "Playlist")
+        #expect(TabTitleFormatter.title(for: .search(query: "swift"), cached: nil) == "Search: swift")
+        #expect(TabTitleFormatter.title(for: .search(query: "   "), cached: nil) == "Search")
+
+        var tab = BrowserTab(path: [.watch(videoID: "v1")], cachedTitle: "My Video")
+        #expect(tab.displayTitle == "My Video")
+        tab.replaceTop(.channel(channelID: "c1"))
+        #expect(tab.displayTitle == "Channel")
+        tab.goRoot(.settings(.appearance))
+        #expect(tab.displayTitle == "Appearance")
+    }
+
+    // MARK: Gesture navigation
+
+    @Test func swipeNavigationTrackerRequiresHorizontalGesture() {
+        var tracker = SwipeNavigationTracker()
+        #expect(tracker.end() == nil)
+        tracker.add(horizontal: 100, vertical: 0)
+        #expect(tracker.totalX == 0)
+
+        tracker.begin()
+        #expect(tracker.isTracking)
+        tracker.add(horizontal: 20, vertical: 2)
+        #expect(tracker.isHorizontalSwipe)
+        tracker.add(horizontal: 40, vertical: 5)
+        #expect(tracker.end() == .back)
+        #expect(!tracker.isTracking)
+        #expect(tracker.totalX == 0)
+
+        tracker.begin()
+        tracker.add(horizontal: -70, vertical: 10)
+        #expect(tracker.end() == .forward)
+
+        tracker.begin()
+        tracker.add(horizontal: 80, vertical: 70)
+        #expect(!tracker.isHorizontalSwipe)
+        #expect(tracker.end() == nil)
+
+        tracker.begin()
+        tracker.add(horizontal: 30, vertical: 2)
+        #expect(tracker.isHorizontalSwipe)
+        tracker.cancel()
+        #expect(tracker.end() == nil)
+
+        tracker.begin()
+        tracker.add(horizontal: 59, vertical: 0)
+        #expect(tracker.end() == nil)
+
+        tracker.begin()
+        tracker.add(horizontal: 60, vertical: 50)
+        #expect(tracker.end() == nil)
     }
 
     // MARK: Scrub bar chapter lookup

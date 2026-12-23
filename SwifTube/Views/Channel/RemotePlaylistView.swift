@@ -265,6 +265,7 @@ struct PlaylistVideoRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
+            .onMiddleClick { app.openVideoInNewTab(video, playlistID: playlistID) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -279,6 +280,7 @@ struct PlaylistVideoRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
+                .onMiddleClick { app.openVideoInNewTab(video, playlistID: playlistID) }
                 .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
                 if !video.channelName.isEmpty {
                     Button {

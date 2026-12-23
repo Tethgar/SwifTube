@@ -2,6 +2,7 @@ import SwiftUI
 
 enum SidebarLayout {
     static let iconsOnlyWidth: CGFloat = 80
+    static let iconButtonSize: CGFloat = 40
     static let minimalWidth: CGFloat = 204
     static let regularWidth: CGFloat = 226
 
@@ -32,9 +33,9 @@ struct SidebarView: View {
             // Sits beside the titlebar traffic lights (revealed on hover in
             // minimal mode), aligned with the top-bar buttons.
             if app.settings.data.isMinimalTitleBar {
-                // Reserve just enough room for the hover traffic lights while
-                // letting the sidebar content rise into the reclaimed title bar.
-                Color.clear.frame(height: 32)
+                // Keep the first sidebar row aligned with the Home category
+                // pills below the always-visible tab strip.
+                Color.clear.frame(height: 40)
             } else {
                 Group {
                     if app.settings.data.hideBranding || iconsOnly {
@@ -97,7 +98,9 @@ struct SidebarView: View {
                 .padding(.bottom, 12)
             }
 
-            DividerLine().padding(.horizontal, 14)
+            if !iconsOnly {
+                DividerLine().padding(.horizontal, 14)
+            }
             SidebarRow(symbol: "gearshape", title: "Settings", selected: app.route.isSettings, iconsOnly: iconsOnly) {
                 if case .settings(let section) = app.route {
                     app.goRoot(.settings(section))
@@ -112,7 +115,9 @@ struct SidebarView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(theme.sidebar)
         .overlay(alignment: .trailing) {
-            Rectangle().fill(theme.hairline).frame(width: 1)
+            if !iconsOnly {
+                Rectangle().fill(theme.hairline).frame(width: 1)
+            }
         }
         .ignoresSafeArea()
     }
@@ -155,8 +160,7 @@ struct SidebarRow: View {
                     Image(systemName: symbol)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(selected ? theme.accent : theme.textSecondary)
-                        .frame(width: 22)
-                        .frame(maxWidth: .infinity)
+                        .frame(width: SidebarLayout.iconButtonSize, height: SidebarLayout.iconButtonSize)
                 } else {
                     HStack(spacing: 12) {
                         Image(systemName: symbol)
@@ -170,13 +174,14 @@ struct SidebarRow: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
                 }
             }
-            .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(selected ? theme.selected : (hovering ? theme.hover : Color.clear))
             )
+            .frame(maxWidth: iconsOnly ? .infinity : nil)
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)

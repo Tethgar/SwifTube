@@ -591,7 +591,6 @@ struct PlayerChrome: View {
     var isFullscreen = false
     var onToggleFullscreen: (() -> Void)?
     var onMiniPlayer: (() -> Void)?
-    var showsTitleOverlay = true
 
     @State private var hovering = false
     @State private var interactionIdle = false
@@ -672,23 +671,8 @@ struct PlayerChrome: View {
                 }
             }
 
-            // Top gradient/title and bottom gradient/controls.
+            // Bottom gradient and controls.
             VStack(spacing: 0) {
-                if showsTitleOverlay, controlsVisible, player.phase == .ready {
-                    HStack(spacing: 10) {
-                        Text(player.displayTitle)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .shadow(color: .black.opacity(0.5), radius: 4)
-                        Spacer()
-                    }
-                    .padding(.horizontal, isFullscreen ? 24 : 16)
-                    .padding(.top, isFullscreen ? 38 : 12)
-                    .padding(.bottom, 26)
-                    .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
-                    .transition(.opacity)
-                }
                 Spacer(minLength: 0)
                 if controlsVisible {
                     VStack(spacing: 8) {

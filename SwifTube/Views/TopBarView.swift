@@ -9,6 +9,11 @@ struct TopBarView: View {
         return data.compactTitleBarHeight ? compactHeight : height
     }
 
+    /// Height of the top strip that reveals hidden title-bar chrome and tabs.
+    static func hoverRestBand(for data: AppSettingsData) -> CGFloat {
+        data.isMinimalTitleBar ? compactHeight : resolvedHeight(for: data)
+    }
+
     /// Height of the navigation axis that the floating traffic lights align to.
     /// In pure minimal mode the bar collapses to zero, but the hover chrome
     /// still centers on the compact-bar axis.
@@ -236,6 +241,9 @@ struct TopBarView: View {
             closeSearch()
         }
         .onChange(of: app.route) { _, _ in
+            closeSearch()
+        }
+        .onChange(of: app.activeTabID) { _, _ in
             closeSearch()
         }
     }

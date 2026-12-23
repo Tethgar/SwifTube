@@ -100,7 +100,7 @@ struct HomeView: View {
                 content
             }
             .padding(.horizontal, 26)
-            .padding(.top, 18)
+            .padding(.top, 8)
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
         }

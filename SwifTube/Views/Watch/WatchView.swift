@@ -178,15 +178,23 @@ struct WatchView: View {
                 }
                 .onChange(of: player.watchInfo?.id, initial: true) { _, _ in
                     resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
-                    if let info = player.watchInfo, app.library.isSubscribed(info.channel.id) {
-                        app.library.updateSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                    if let info = player.watchInfo {
+                        app.updateActiveWatchTitle(videoID: info.id, title: player.displayTitle)
+                        if app.library.isSubscribed(info.channel.id) {
+                            app.library.updateSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                        }
+                    }
+                }
+                .onChange(of: player.displayTitle) { _, title in
+                    if let id = player.watchInfo?.id {
+                        app.updateActiveWatchTitle(videoID: id, title: title)
                     }
                 }
                 .onChange(of: player.recommendationsRefreshID) { _, _ in
                     resetRelatedPagination(to: player.watchInfo?.relatedContinuation)
                 }
                 .onDisappear {
-                    app.isWatchTheater = false
+                    if !app.route.isWatchRoute { app.isWatchTheater = false }
                 }
             }
         }
@@ -221,6 +229,7 @@ struct WatchView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .tint(theme.accent)
                 .labelsHidden()
                 .accessibilityLabel("Show Up Next or Comments")
             }
@@ -880,8 +889,7 @@ struct FullscreenPlayerOverlay: View {
                 showFullscreenButton: true,
                 isFullscreen: true,
                 onToggleFullscreen: { app.isFullscreenPlayer = false },
-                onMiniPlayer: { app.enterMiniPlayer() },
-                showsTitleOverlay: true
+                onMiniPlayer: { app.enterMiniPlayer() }
             )
         }
         .background(

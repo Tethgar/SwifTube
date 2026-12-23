@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct VideoCard: View {
@@ -8,10 +9,23 @@ struct VideoCard: View {
     @Environment(\.theme) private var theme
     @State private var hovering = false
 
+    private func openVideo() {
+        let resolvedPlaylistID = playlistID ?? video.playlistID
+        if NSEvent.modifierFlags.contains(.command) {
+            app.openVideoInNewTab(video, playlistID: resolvedPlaylistID)
+        } else {
+            app.openVideo(video, playlistID: resolvedPlaylistID)
+        }
+    }
+
+    private func openInNewTab() {
+        app.openVideoInNewTab(video, playlistID: playlistID ?? video.playlistID)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                app.openVideo(video, playlistID: playlistID ?? video.playlistID)
+                openVideo()
             } label: {
                 ZStack {
                     ThumbnailView(
@@ -33,6 +47,7 @@ struct VideoCard: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
+            .onMiddleClick { openInNewTab() }
             .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
             HStack(alignment: .top, spacing: 10) {
@@ -48,7 +63,7 @@ struct VideoCard: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Button {
-                        app.openVideo(video, playlistID: playlistID ?? video.playlistID)
+                        openVideo()
                     } label: {
                         let title = DeArrowService.displayTitle(for: video, settings: app.settings.data)
                         Text(title.isEmpty ? "Untitled video" : title)
@@ -59,6 +74,7 @@ struct VideoCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.plain)
+                    .onMiddleClick { openInNewTab() }
                     .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
                     if !video.channelName.isEmpty {
@@ -83,7 +99,7 @@ struct VideoCard: View {
         }
         .contentShape(Rectangle())
         .contextMenu {
-            VideoContextMenu(video: video)
+            VideoContextMenu(video: video, playlistID: playlistID)
         }
     }
 }
@@ -105,9 +121,22 @@ struct VideoRow: View {
         video.channelName.isEmpty ? (resolvedAuthor ?? "") : video.channelName
     }
 
+    private func openVideo() {
+        let resolvedPlaylistID = playlistID ?? video.playlistID
+        if NSEvent.modifierFlags.contains(.command) {
+            app.openVideoInNewTab(video, playlistID: resolvedPlaylistID)
+        } else {
+            app.openVideo(video, playlistID: resolvedPlaylistID)
+        }
+    }
+
+    private func openInNewTab() {
+        app.openVideoInNewTab(video, playlistID: playlistID ?? video.playlistID)
+    }
+
     private var thumbnailButton: some View {
         Button {
-            app.openVideo(video, playlistID: playlistID ?? video.playlistID)
+            openVideo()
         } label: {
             ZStack {
                 ThumbnailView(
@@ -125,12 +154,13 @@ struct VideoRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .onMiddleClick { openInNewTab() }
     }
 
     private var textColumn: some View {
         VStack(alignment: .leading, spacing: style == .related ? 4 : 6) {
             Button {
-                app.openVideo(video, playlistID: playlistID ?? video.playlistID)
+                openVideo()
             } label: {
                 let title = DeArrowService.displayTitle(for: video, settings: app.settings.data)
                 Text(title.isEmpty ? "Untitled video" : title)
@@ -141,6 +171,7 @@ struct VideoRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .buttonStyle(.plain)
+            .onMiddleClick { openInNewTab() }
             .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
             if style == .search {
@@ -208,7 +239,7 @@ struct VideoRow: View {
                 .fill(hovering ? theme.hover : Color.clear)
         )
         .onHover { hovering = $0 }
-        .contextMenu { VideoContextMenu(video: video) }
+        .contextMenu { VideoContextMenu(video: video, playlistID: playlistID) }
         .task(id: video.id) {
             guard video.channelName.isEmpty else { return }
             resolvedAuthor = nil
@@ -252,6 +283,11 @@ struct VideoContextMenu: View {
             app.presentSaveSheet(video)
         } label: {
             Label("Save to Playlist…", systemImage: "text.badge.plus")
+        }
+        Button {
+            app.openVideoInNewTab(video, playlistID: playlistID ?? video.playlistID)
+        } label: {
+            Label("Open in New Tab", systemImage: "plus.rectangle.on.rectangle")
         }
         Menu {
             DownloadMenuItems(video: video)
