@@ -5,15 +5,42 @@ import SwiftUI
 /// bar, so it never occupies permanent layout space.
 struct TabStripView: View {
     @Environment(AppState.self) private var app
+    var searchFocusRequest: Int = 0
+    var onSearchActivityChange: ((Bool) -> Void)? = nil
 
     var body: some View {
-        tabStripContent
-            .padding(.horizontal, TabStripVisibility.horizontalPadding)
+        HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: TabStripVisibility.itemSpacing) {
+                if app.route != .home {
+                    TabHomeButton()
+                }
+
+                Group {
+                    if TabStripVisibility.hidesSingleTab(tabCount: app.tabs.count) {
+                        // The new-tab button sits in the first tab's slot until
+                        // another tab opens and the bubble appears beside Home.
+                        TabNewButton()
+                    } else {
+                        tabStripContent
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             .padding(.top, TabStripVisibility.topPadding)
-            .frame(height: TabStripVisibility.height, alignment: .top)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("Tabs")
+            .accessibilityLabel("Tabs and Home")
+
+            if app.settings.data.isMinimalTitleBar {
+                TopBarSearchControl(app: app, compact: true, expandedMaxWidth: 360,
+                                    focusRequest: searchFocusRequest,
+                                    onActivityChange: onSearchActivityChange)
+                    .padding(.top, TabStripVisibility.topPadding)
+            }
+        }
+        .padding(.horizontal, TabStripVisibility.horizontalPadding)
+        .frame(height: TabStripVisibility.height, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -28,27 +55,24 @@ struct TabStripView: View {
     }
 
     private var stripRow: some View {
-        HStack(alignment: .top, spacing: 6) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(app.tabs) { tab in
-                            TabItemView(tab: tab, isActive: tab.id == app.activeTabID)
-                                .id(tab.id)
-                        }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: TabStripVisibility.itemSpacing) {
+                    ForEach(app.tabs) { tab in
+                        TabItemView(tab: tab, isActive: tab.id == app.activeTabID)
+                            .id(tab.id)
                     }
-                }
-                .onChange(of: app.activeTabID) { _, id in
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                }
-                .onAppear {
-                    proxy.scrollTo(app.activeTabID, anchor: .center)
+                    TabNewButton()
                 }
             }
-
-            TabNewButton()
+            .onChange(of: app.activeTabID) { _, id in
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(id, anchor: .center)
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(app.activeTabID, anchor: .center)
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -113,6 +137,31 @@ private struct TabItemView: View {
             Button("Close Other Tabs") { app.closeOtherTabs(keeping: tab.id) }
                 .disabled(app.tabs.count <= 1)
         }
+    }
+}
+
+private struct TabHomeButton: View {
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var hovering = false
+
+    private var isHome: Bool { app.route == .home }
+
+    var body: some View {
+        Button {
+            app.goRoot(.home)
+        } label: {
+            Image(systemName: isHome ? "house.fill" : "house")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isHome ? theme.accent : (hovering ? theme.textPrimary : theme.textSecondary))
+                .frame(width: 26, height: 26)
+                .tabGlassPill(prominent: hovering || isHome, theme: theme)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Home")
+        .accessibilityLabel("Home")
     }
 }
 

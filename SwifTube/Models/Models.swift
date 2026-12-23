@@ -191,6 +191,14 @@ struct WatchPlaylist: Sendable {
     var items: [VideoItem] = []
 }
 
+/// One bucket of YouTube's "Most replayed" heatmap. Times are in seconds and
+/// `intensity` is normalized to 0...1.
+struct HeatMarker: Hashable, Sendable {
+    var start: Double
+    var duration: Double
+    var intensity: Double
+}
+
 struct WatchInfo: Sendable {
     var id: String
     var title: String = ""
@@ -200,6 +208,7 @@ struct WatchInfo: Sendable {
     var description: String = ""
     var channel = ChannelItem(id: "")
     var chapters: [Chapter] = []
+    var heatmap: [HeatMarker] = []
     var related: [VideoItem] = []
     var relatedContinuation: String?
     var commentsToken: String?
@@ -249,6 +258,9 @@ struct VideoVariant: Hashable, Identifiable, Sendable {
     var codecs: String
     var label: String
     var isHDR: Bool
+    /// Leading video codec identifier (for example `avc1`, `hvc1`, `av01`
+    /// or `vp09`). Empty for older cached/direct entries.
+    var videoCodec: String = ""
 }
 
 struct CaptionTrack: Hashable, Identifiable, Sendable {
@@ -279,6 +291,10 @@ struct StreamInfo: Sendable {
     var isLive: Bool = false
     var hlsURL: String
     var variants: [VideoVariant] = []
+    /// Normalized HLS master playlist text for HLS sources. Used to rebuild a
+    /// smaller master (for HDR/SDR selection and codec workarounds) while
+    /// keeping audio renditions intact.
+    var masterPlaylist: String? = nil
     var captions: [CaptionTrack] = []
     var originalLanguage: String?
     var source: String
@@ -310,6 +326,9 @@ struct HistoryEntry: Codable, Hashable, Identifiable, Sendable {
     var watchedAt: Int
     var progress: Double
     var duration: Double
+    /// Imported entries only have day-level watch dates from YouTube history
+    /// sections, so their row shows a day label instead of a fake relative hour.
+    var isImported: Bool = false
 
     var id: String { video.id }
     var fraction: Double {
@@ -341,6 +360,7 @@ struct DownloadRecord: Codable, Hashable, Identifiable, Sendable {
 
 enum DownloadQuality: String, CaseIterable, Identifiable, Sendable {
     case best = "Best"
+    case bestHDR = "Best (HDR)"
     case p1080 = "1080p"
     case p720 = "720p"
     case p480 = "480p"
@@ -352,6 +372,7 @@ enum DownloadQuality: String, CaseIterable, Identifiable, Sendable {
     var muxedSelector: String {
         switch self {
         case .best: return "b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/b"
+        case .bestHDR: return "b[ext=mp4][dynamic_range^=HDR]/b[ext=mp4][dynamic_range^=HLG]/b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/b"
         case .p1080: return "b[height<=1080][ext=mp4][vcodec^=avc1]/b[height<=1080][ext=mp4]/b[height<=1080]/b[ext=mp4]/b"
         case .p720: return "b[height<=720][ext=mp4][vcodec^=avc1]/b[height<=720][ext=mp4]/b[height<=720]/b[ext=mp4]/b"
         case .p480: return "b[height<=480][ext=mp4][vcodec^=avc1]/b[height<=480][ext=mp4]/b[height<=480]/b[ext=mp4]/b"
@@ -363,6 +384,7 @@ enum DownloadQuality: String, CaseIterable, Identifiable, Sendable {
     var ffmpegSelector: String {
         switch self {
         case .best: return "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
+        case .bestHDR: return "bv*[dynamic_range^=HDR][ext=mp4]+ba[ext=m4a]/bv*[dynamic_range^=HDR]+ba/bv*[dynamic_range^=HLG][ext=mp4]+ba[ext=m4a]/bv*[dynamic_range^=HLG]+ba/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
         case .p1080: return "bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080][ext=mp4]/b[height<=1080]/b"
         case .p720: return "bv*[height<=720][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720][ext=mp4]/b[height<=720]/b"
         case .p480: return "bv*[height<=480][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480][ext=mp4]/b[height<=480]/b"

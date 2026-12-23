@@ -122,6 +122,7 @@ struct Subscription: Codable, Hashable, Identifiable, Sendable {
 final class LibraryStore {
     var subscriptions: [Subscription] = []
     var history: [HistoryEntry] = []
+    var seenShortIDs: Set<String> = []
     var playlists: [LocalPlaylist] = []
     var searchHistory: [String] = []
     var downloads: [DownloadRecord] = []
@@ -138,7 +139,9 @@ final class LibraryStore {
     @ObservationIgnored private var historyIndex: [String: Int] = [:]
     @ObservationIgnored private var watchedIDs: Set<String> = []
 
-    init(path: String? = nil, maxHistoryEntries: Int = 5000) {
+    static let defaultMaxHistoryEntries = 5000
+
+    init(path: String? = nil, maxHistoryEntries: Int = LibraryStore.defaultMaxHistoryEntries) {
         let resolvedPath: String
         if let path {
             resolvedPath = path
@@ -165,9 +168,14 @@ final class LibraryStore {
         db.execute("""
             CREATE TABLE IF NOT EXISTS history (
                 video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL,
-                progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0
+                progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0,
+                is_imported INTEGER NOT NULL DEFAULT 0
             )
             """)
+        let historyColumns = Set(db.rows("PRAGMA table_info(history)").compactMap { $0["name"] as? String })
+        if !historyColumns.contains("is_imported") {
+            db.execute("ALTER TABLE history ADD COLUMN is_imported INTEGER NOT NULL DEFAULT 0")
+        }
         db.execute("CREATE INDEX IF NOT EXISTS idx_history_watched_at ON history(watched_at DESC)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS playlists (
@@ -183,6 +191,7 @@ final class LibraryStore {
         db.execute("CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS seen_shorts (video_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
     }
 
     private func seedSystemPlaylists() {
@@ -200,6 +209,7 @@ final class LibraryStore {
     func reloadAll() {
         reloadSubscriptions()
         reloadHistory()
+        reloadSeenShorts()
         reloadPlaylists()
         reloadSearchHistory()
         reloadDownloads()
@@ -207,6 +217,10 @@ final class LibraryStore {
         historyRevision &+= 1
         watchedRevision &+= 1
         playlistsRevision &+= 1
+    }
+
+    private func reloadSeenShorts() {
+        seenShortIDs = Set(db.rows("SELECT video_id FROM seen_shorts").compactMap { $0["video_id"] as? String })
     }
 
     private func reloadSubscriptions() {
@@ -218,7 +232,7 @@ final class LibraryStore {
     }
 
     private func reloadHistory() {
-        history = db.rows("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC, rowid DESC")
+        history = db.rows("SELECT json, watched_at, progress, duration, is_imported FROM history ORDER BY watched_at DESC, rowid DESC")
             .compactMap { row in
                 guard let json = row["json"] as? String, let data = json.data(using: .utf8),
                       let video = try? decoder.decode(VideoItem.self, from: data) else { return nil }
@@ -226,7 +240,8 @@ final class LibraryStore {
                     video: video,
                     watchedAt: row["watched_at"] as? Int ?? 0,
                     progress: row["progress"] as? Double ?? 0,
-                    duration: row["duration"] as? Double ?? 0
+                    duration: row["duration"] as? Double ?? 0,
+                    isImported: (row["is_imported"] as? Int ?? 0) != 0
                 )
             }
         rebuildHistoryIndex()
@@ -422,6 +437,17 @@ final class LibraryStore {
 
     // MARK: History
 
+    func hasSeenShort(_ videoID: String) -> Bool {
+        seenShortIDs.contains(videoID)
+    }
+
+    /// Remembers a Short that was shown or scrolled past so future feed loads
+    /// (including after relaunch) can avoid suggesting it again.
+    func markShortSeen(_ videoID: String) {
+        guard !videoID.isEmpty, seenShortIDs.insert(videoID).inserted else { return }
+        db.execute("INSERT OR IGNORE INTO seen_shorts(video_id, seen_at) VALUES(?, ?)", [videoID, Self.now()])
+    }
+
     func historyEntry(for videoID: String) -> HistoryEntry? {
         guard let index = historyIndex[videoID], history.indices.contains(index) else { return nil }
         return history[index]
@@ -433,6 +459,7 @@ final class LibraryStore {
     }
 
     func recordHistory(video: VideoItem, progress: Double, duration: Double) {
+        if video.isShort { markShortSeen(video.id) }
         guard let json = encode(video) else { return }
         let watchedAt = Self.now()
         let isNew = historyIndex[video.id] == nil
@@ -449,7 +476,7 @@ final class LibraryStore {
         }
         db.transaction {
             db.execute("""
-                INSERT OR REPLACE INTO history(video_id, json, watched_at, progress, duration) VALUES(?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO history(video_id, json, watched_at, progress, duration, is_imported) VALUES(?, ?, ?, ?, ?, 0)
                 """, [video.id, json, watchedAt, progress, duration])
             for id in prunedIDs {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])
@@ -471,25 +498,108 @@ final class LibraryStore {
         historyRevision &+= 1
     }
 
+    /// Legacy history imports assigned `watchedAt = importedAt - 3600 - index`,
+    /// producing descending-by-one-second runs. Requiring four consecutive
+    /// rows avoids matching pairs/triples of genuinely local watches recorded
+    /// in adjacent seconds.
+    private static func legacyImportedIDs(in history: [HistoryEntry]) -> Set<String> {
+        var legacyIDs = Set<String>()
+        var run: [String] = []
+        var previousTime: Int?
+        func flushRun() {
+            if run.count >= 4 { legacyIDs.formUnion(run) }
+            run.removeAll(keepingCapacity: true)
+        }
+        for entry in history {
+            if entry.isImported {
+                flushRun()
+                previousTime = nil
+                continue
+            }
+            if let previousTime, previousTime - entry.watchedAt == 1 {
+                run.append(entry.video.id)
+            } else {
+                flushRun()
+                run = [entry.video.id]
+            }
+            previousTime = entry.watchedAt
+        }
+        flushRun()
+        return legacyIDs
+    }
+
+    /// True while this library still contains pre-date-header imported rows
+    /// that need one sync to recover their YouTube day labels.
+    var hasLegacyImportedHistory: Bool {
+        !Self.legacyImportedIDs(in: history).isEmpty
+    }
+
     /// Merges entries from the account's YouTube watch history into the local
-    /// history. Entries already watched locally are left untouched; imported
-    /// ones sort just below anything watched here recently, in YouTube's order.
+    /// history. Locally watched entries keep their exact timestamp and progress;
+    /// imported entries use YouTube's day-level section dates (and repairs
+    /// legacy imported rows that previously got an artificial "one hour ago"
+    /// timestamp).
     @discardableResult
     func mergeRemoteHistory(_ entries: [RemoteHistoryEntry], importedAt: Int) -> Int {
+        let legacyIDs = Self.legacyImportedIDs(in: history)
         var seen = Set<String>()
         var pending: [(id: String, json: String, entry: HistoryEntry)] = []
+        var updates: [(id: String, watchedAt: Int)] = []
+        var dayCounts: [Int: Int] = [:]
+        let calendar = Calendar.current
+
         for (index, entry) in entries.enumerated() {
             let id = entry.video.id
-            guard historyIndex[id] == nil, seen.insert(id).inserted, let json = encode(entry.video) else { continue }
-            let watchedAt = importedAt - 3600 - index
+            let resolvedAt: Int?
+            if let day = entry.watchedDay {
+                let ordinal = dayCounts[day, default: 0]
+                dayCounts[day] = ordinal + 1
+                resolvedAt = min(importedAt, day + 86_399) - ordinal
+            } else {
+                resolvedAt = nil
+            }
+
+            if let existingIndex = historyIndex[id], history.indices.contains(existingIndex) {
+                guard let resolvedAt, let day = entry.watchedDay else { continue }
+                let existing = history[existingIndex]
+                let existingDay = Int(calendar.startOfDay(
+                    for: Date(timeIntervalSince1970: TimeInterval(existing.watchedAt))
+                ).timeIntervalSince1970)
+                let shouldRepairLegacy = !existing.isImported && legacyIDs.contains(id)
+                let shouldRefreshImported = existing.isImported && existingDay != day
+                if shouldRepairLegacy || shouldRefreshImported {
+                    var updated = existing
+                    updated.watchedAt = resolvedAt
+                    updated.isImported = true
+                    history[existingIndex] = updated
+                    updates.append((id, resolvedAt))
+                }
+                continue
+            }
+
+            guard seen.insert(id).inserted, let json = encode(entry.video) else { continue }
+            let watchedAt: Int
+            let isImported: Bool
+            if let resolvedAt {
+                watchedAt = resolvedAt
+                isImported = true
+            } else {
+                // Legacy responses without dated sections retain the old
+                // relative-import fallback; current WEB history is always dated.
+                watchedAt = importedAt - 3600 - index
+                isImported = false
+            }
             let duration = Double(entry.video.durationSeconds ?? 0)
             pending.append((
                 id,
                 json,
-                HistoryEntry(video: entry.video, watchedAt: watchedAt, progress: entry.progress ?? 0, duration: duration)
+                HistoryEntry(video: entry.video, watchedAt: watchedAt,
+                             progress: entry.progress ?? 0, duration: duration,
+                             isImported: isImported)
             ))
         }
-        guard !pending.isEmpty else { return 0 }
+        guard !pending.isEmpty || !updates.isEmpty else { return 0 }
+
         var combined = history + pending.map { $0.entry }
         let order = combined.enumerated().sorted { lhs, rhs in
             if lhs.element.watchedAt != rhs.element.watchedAt { return lhs.element.watchedAt > rhs.element.watchedAt }
@@ -503,9 +613,16 @@ final class LibraryStore {
             combined.removeLast(overflow)
         }
         db.transaction {
+            for update in updates {
+                db.execute("UPDATE history SET watched_at = ?, is_imported = 1 WHERE video_id = ?",
+                           [update.watchedAt, update.id])
+            }
             for item in pending {
-                db.execute("INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration) VALUES(?, ?, ?, ?, ?)",
-                           [item.id, item.json, item.entry.watchedAt, item.entry.progress, item.entry.duration])
+                db.execute("""
+                    INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    """, [item.id, item.json, item.entry.watchedAt, item.entry.progress,
+                          item.entry.duration, item.entry.isImported ? 1 : 0])
             }
             for id in prunedIDs {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])
@@ -519,7 +636,7 @@ final class LibraryStore {
             watchedRevision &+= 1
         }
         historyRevision &+= 1
-        return pending.count
+        return pending.count + updates.count
     }
 
     func removeHistory(videoID: String) {

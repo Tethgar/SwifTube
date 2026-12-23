@@ -25,6 +25,56 @@ struct SponsorSkipToast: Identifiable, Equatable {
     var message: String
 }
 
+/// Serves a trimmed/re-written HLS master playlist from memory so AVPlayer
+/// can be steered to a specific dynamic range (HDR/SDR) or quality pool while
+/// keeping the original audio/subtitle renditions. The variant and rendition
+/// URLs inside the playlist remain absolute HTTPS URLs.
+private final class HLSPlaylistLoader: NSObject, AVAssetResourceLoaderDelegate {
+    private let data: Data
+    private let scheme: String
+
+    init(data: Data, scheme: String) {
+        self.data = data
+        self.scheme = scheme
+    }
+
+    func makeAssetURL() -> URL {
+        URL(string: "\(scheme)://playlist/\(UUID().uuidString).m3u8")!
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+        guard loadingRequest.request.url?.scheme == scheme else { return false }
+        if let content = loadingRequest.contentInformationRequest {
+            content.contentType = "application/vnd.apple.mpegurl"
+            content.contentLength = Int64(data.count)
+            content.isByteRangeAccessSupported = true
+        }
+        if let request = loadingRequest.dataRequest {
+            let total = Int64(data.count)
+            let rawOffset = request.requestedOffset
+            let clampedOffset: Int64 = rawOffset > 0 ? (rawOffset < total ? rawOffset : total) : 0
+            let offset = Int(clampedOffset)
+            if offset < data.count {
+                let remaining = total - clampedOffset
+                let length: Int
+                if request.requestsAllDataToEndOfResource {
+                    length = Int(remaining)
+                } else {
+                    let requested: Int64 = request.requestedLength > 0 ? Int64(request.requestedLength) : 0
+                    let clamped: Int64 = requested < remaining ? requested : remaining
+                    length = Int(clamped)
+                }
+                if length > 0 {
+                    request.respond(with: data.subdata(in: offset..<(offset + length)))
+                }
+            }
+        }
+        loadingRequest.finishLoading()
+        return true
+    }
+}
+
 /// Owns the single AVPlayer used by the watch page and Shorts. Handles HLS
 /// playback, quality/speed/volume, captions, SponsorBlock skipping, resume
 /// positions, history persistence, Picture in Picture and Now Playing.
@@ -38,6 +88,8 @@ final class PlayerController {
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var playlistLoader: HLSPlaylistLoader?
+    @ObservationIgnored private var hdrEligibilityObserver: NSObjectProtocol?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var infoTask: Task<Void, Never>?
     @ObservationIgnored private var recommendationsTask: Task<Void, Never>?
@@ -69,8 +121,17 @@ final class PlayerController {
     @ObservationIgnored private var spacePiPTask: Task<Void, Never>?
     @ObservationIgnored private var dockPiPTask: Task<Void, Never>?
     @ObservationIgnored private weak var trackedWindow: NSWindow?
+    @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored private static weak var activePlayer: PlayerController?
+    @ObservationIgnored private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
+    @ObservationIgnored private var autoPiPObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var workspacePiPObserver: NSObjectProtocol?
     @ObservationIgnored private var loadToken = 0
     @ObservationIgnored private var pendingSeek: Double?
+    @ObservationIgnored private var pendingAutoplayAfterSeek = false
+    @ObservationIgnored private var isApplyingPendingSeek = false
+    @ObservationIgnored private var readySeekGeneration = 0
+    @ObservationIgnored private var isUsingDefaultQuality = false
     @ObservationIgnored private var lastPersistAt = Date.distantPast
     @ObservationIgnored private var lastNowPlayingUpdate = Date.distantPast
     @ObservationIgnored private var skipHandledIDs: Set<String> = []
@@ -105,6 +166,9 @@ final class PlayerController {
     var endCounter = 0
     var isPiPActive = false
     var selectedVariantID: String?
+    /// True while the active item is using an HDR variant (HDR10/HLG/Dolby
+    /// Vision), including Auto mode on an HDR-capable display.
+    var isHDRPlaybackActive = false
     var sponsorSegments: [SponsorSegment] = []
     var activeSkipToast: SponsorSkipToast?
     var rydVotes: RYDVotes?
@@ -130,6 +194,14 @@ final class PlayerController {
         setupObservers()
         setupRemoteCommands()
         setupAutoPiP()
+        if Self.activePlayer == nil { Self.activePlayer = self }
+    }
+
+    /// Marks this window's player as the target for media keys, Now Playing
+    /// and automatic Picture in Picture when the window becomes key.
+    func activate() {
+        Self.activePlayer = self
+        updateNowPlaying()
     }
 
     // MARK: - Derived state
@@ -155,9 +227,23 @@ final class PlayerController {
         return name.isEmpty ? (streamInfo?.author ?? "") : name
     }
 
-    var variants: [VideoVariant] { streamInfo?.variants ?? [] }
+    var variants: [VideoVariant] {
+        (streamInfo?.variants ?? []).filter { StreamResolver.isVariantPlayable($0) }
+    }
     var selectedVariant: VideoVariant? { variants.first { $0.url == selectedVariantID } }
+    /// What Auto would choose right now (independent of a manual quality pick),
+    /// used to label the Auto row correctly while another quality is selected.
+    var autoSelectionIsHDR: Bool {
+        guard let info = streamInfo else { return false }
+        return StreamResolver.selectPlaybackVariants(
+            info.variants, manual: nil,
+            preferHDR: settings.data.preferHDR,
+            hdrDisplayEligible: AVPlayer.eligibleForHDRPlayback,
+            respectDefaultQuality: false
+        )?.isHDR ?? false
+    }
     var chapters: [Chapter] { watchInfo?.chapters ?? [] }
+    var heatmap: [HeatMarker] { watchInfo?.heatmap ?? [] }
     var isLive: Bool { watchInfo?.isLive ?? streamInfo?.isLive ?? false }
     var isReady: Bool { phase == .ready }
 
@@ -208,6 +294,15 @@ final class PlayerController {
             }
         }
 
+        hdrEligibilityObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayer.eligibleForHDRPlaybackDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshHDRPlaybackMode()
+            }
+        }
+
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
             let item = notification.object as? AVPlayerItem
             Task { @MainActor [weak self] in
@@ -219,30 +314,53 @@ final class PlayerController {
 
     private func setupRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.play() }
+
+        func add(_ command: MPRemoteCommand, _ handler: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+            remoteCommandTargets.append((command, command.addTarget(handler: handler)))
+        }
+
+        add(center.playCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.play()
+            }
             return .success
         }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+        add(center.pauseCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.pause()
+            }
             return .success
         }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+        add(center.togglePlayPauseCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.togglePlayPause()
+            }
             return .success
         }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemoteNext?() }
+        add(center.nextTrackCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.onRemoteNext?()
+            }
             return .success
         }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemotePrevious?() }
+        add(center.previousTrackCommand) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.onRemotePrevious?()
+            }
             return .success
         }
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        add(center.changePlaybackPositionCommand) { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position = event.positionTime
-            Task { @MainActor in self?.seek(to: position) }
+            Task { @MainActor in
+                guard let self, Self.activePlayer === self else { return }
+                self.seek(to: position)
+            }
             return .success
         }
     }
@@ -304,6 +422,9 @@ final class PlayerController {
         isMuted = false
         isLooping = mode == .short
         selectedVariantID = nil
+        isHDRPlaybackActive = false
+        isUsingDefaultQuality = false
+        playlistLoader = nil
         sponsorSegments = []
         activeSkipToast = nil
         rydVotes = nil
@@ -328,6 +449,9 @@ final class PlayerController {
             resumeTarget = entry.progress
         }
         pendingSeek = resumeTarget
+        pendingAutoplayAfterSeek = false
+        isApplyingPendingSeek = false
+        readySeekGeneration &+= 1
 
         infoTask = Task { [weak self] in
             guard let self else { return }
@@ -353,7 +477,10 @@ final class PlayerController {
             do {
                 let auth = await AccountManager.shared.playbackAuth()
                 let ytDlp = YtDlpLocator.locate(custom: settings.data.ytDlpPath)
-                let info = try await StreamResolver.shared.resolve(videoID: videoID, auth: auth, ytDlpPath: ytDlp)
+                let info = try await StreamResolver.shared.resolve(
+                    videoID: videoID, auth: auth, ytDlpPath: ytDlp,
+                    preferHDR: settings.data.preferHDR
+                )
                 guard !Task.isCancelled, self.loadToken == token else { return }
                 self.installStream(info, token: token)
             } catch {
@@ -394,27 +521,85 @@ final class PlayerController {
         }
     }
 
-    private func installStream(_ info: StreamInfo, token: Int) {
-        guard loadToken == token, let url = URL(string: info.hlsURL) else {
-            if loadToken == token { fail("The stream address was not valid.") }
-            return
+    private struct PreparedItem {
+        let item: AVPlayerItem
+        let loader: HLSPlaylistLoader?
+        let selectedVariantID: String?
+        let isHDR: Bool
+    }
+
+    /// Builds an AVPlayerItem for the current display/settings. HLS sources
+    /// are served through an in-memory master playlist containing only the
+    /// desired dynamic-range pool (and preferred quality ceiling), while direct
+    /// progressive sources keep their single URL.
+    private func prepareItem(for info: StreamInfo, manual: VideoVariant?,
+                             respectDefaultQuality: Bool) -> PreparedItem? {
+        guard let selection = StreamResolver.selectPlaybackVariants(
+            info.variants,
+            manual: manual,
+            preferHDR: settings.data.preferHDR,
+            hdrDisplayEligible: AVPlayer.eligibleForHDRPlayback,
+            defaultQualityHeight: settings.data.defaultQualityHeight,
+            respectDefaultQuality: respectDefaultQuality
+        ) else { return nil }
+        let pool = selection.variants
+        // A source with variants but an empty playable pool must not fall
+        // back to the raw URL containing only unsupported codecs; the resolver
+        // rejects such manifests so another source can be tried.
+        if !info.variants.isEmpty, pool.isEmpty {
+            return nil
         }
-        streamInfo = info
-        captionTracks = info.captions
-        let item = AVPlayerItem(url: url)
+        let usesDefaultCap = manual == nil && respectDefaultQuality
+            && settings.data.defaultQualityHeight > 0 && selection.selectedVariantID != nil
+        let limitVariant: VideoVariant? = (manual != nil || usesDefaultCap) ? pool.first : nil
+        let item: AVPlayerItem
+        var loader: HLSPlaylistLoader?
+        if !pool.isEmpty, let master = info.masterPlaylist,
+           let filtered = StreamResolver.filteredMasterPlaylist(master, variants: pool),
+           let data = filtered.data(using: .utf8) {
+            let scheme = "swiftube-hls"
+            let playlistLoader = HLSPlaylistLoader(data: data, scheme: scheme)
+            let asset = AVURLAsset(url: playlistLoader.makeAssetURL())
+            asset.resourceLoader.setDelegate(playlistLoader, queue: .main)
+            loader = playlistLoader
+            item = AVPlayerItem(asset: asset)
+        } else if let url = URL(string: info.hlsURL) {
+            item = AVPlayerItem(url: url)
+        } else {
+            return nil
+        }
         item.preferredForwardBufferDuration = 12
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        Self.applyQualityLimits(to: item, variant: limitVariant)
+        return PreparedItem(item: item, loader: loader,
+                            selectedVariantID: selection.selectedVariantID,
+                            isHDR: selection.isHDR)
+    }
+
+    private static func applyQualityLimits(to item: AVPlayerItem, variant: VideoVariant?) {
+        if let variant {
+            item.preferredMaximumResolution = CGSize(width: variant.width, height: variant.height)
+            item.preferredPeakBitRate = Double(variant.bandwidth) * 1.2
+        } else {
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
+        }
+    }
+
+    private func observeStatus(of item: AVPlayerItem, token: Int) -> NSKeyValueObservation {
+        item.observe(\.status, options: [.new]) { [weak self] item, _ in
             let status = item.status
             let error = item.error
             Task { @MainActor [weak self] in
-                guard let self, self.loadToken == token else { return }
+                guard let self, self.loadToken == token, item === self.player.currentItem else { return }
                 switch status {
                 case .readyToPlay:
                     self.phase = .ready
                     self.updateDurationFromItem()
-                    if self.captionsEnabled, let track = self.preferredCaptionTrack() {
+                    if self.captionsEnabled, self.selectedCaptionID == nil,
+                       let track = self.preferredCaptionTrack() {
                         self.selectCaptionTrack(track)
                     }
+                    self.resumePlaybackIfNeeded(for: item)
                 case .failed:
                     self.fail(error?.localizedDescription ?? "Playback failed.")
                 default:
@@ -422,25 +607,84 @@ final class PlayerController {
                 }
             }
         }
-        player.replaceCurrentItem(with: item)
-        if settings.data.defaultQualityHeight > 0,
-           let variant = info.variants.first(where: { $0.height <= settings.data.defaultQualityHeight }) {
-            applyQualityToItem(variant)
-            selectedVariantID = variant.url
-        } else {
-            applyQualityToItem(nil)
-            selectedVariantID = nil
-        }
+    }
 
+    /// Applies a quality/display-change rebuild only once the replacement
+    /// item is `readyToPlay`, so the resume seek and autoplay are not dropped
+    /// while the item status is still unknown.
+    private func resumePlaybackIfNeeded(for item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
         if let target = pendingSeek {
             pendingSeek = nil
-            player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            let upper = duration > 0 ? duration : target
+            let clamped = min(max(0, target), upper)
+            currentTime = clamped
+            readySeekGeneration &+= 1
+            let generation = readySeekGeneration
+            let token = loadToken
+            isApplyingPendingSeek = true
+            player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadToken == token,
+                          self.readySeekGeneration == generation,
+                          item === self.player.currentItem else { return }
+                    self.isApplyingPendingSeek = false
+                    let shouldPlay = self.pendingAutoplayAfterSeek
+                    self.pendingAutoplayAfterSeek = false
+                    if shouldPlay {
+                        self.playImmediately()
+                    } else {
+                        self.isPlaying = false
+                    }
+                }
+            }
+        } else {
+            isApplyingPendingSeek = false
+            let shouldPlay = pendingAutoplayAfterSeek
+            pendingAutoplayAfterSeek = false
+            if shouldPlay {
+                playImmediately()
+            } else {
+                isPlaying = false
+            }
+        }
+    }
+
+    private func replaceItem(with prepared: PreparedItem, token: Int) {
+        readySeekGeneration &+= 1
+        isApplyingPendingSeek = false
+        playlistLoader = prepared.loader
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = observeStatus(of: prepared.item, token: token)
+        selectedVariantID = prepared.selectedVariantID
+        isHDRPlaybackActive = prepared.isHDR
+        player.replaceCurrentItem(with: prepared.item)
+    }
+
+    private func installStream(_ info: StreamInfo, token: Int) {
+        guard loadToken == token, URL(string: info.hlsURL) != nil else {
+            if loadToken == token { fail("The stream address was not valid.") }
+            return
+        }
+        streamInfo = info
+        captionTracks = info.captions
+        guard let prepared = prepareItem(for: info, manual: nil, respectDefaultQuality: true) else {
+            fail("No playable video stream for this Mac.")
+            return
+        }
+        let item = prepared.item
+        isUsingDefaultQuality = settings.data.defaultQualityHeight > 0 && prepared.selectedVariantID != nil
+        if let target = pendingSeek {
             currentTime = max(0, target)
         }
+        pendingAutoplayAfterSeek = true
+        player.pause()
+        replaceItem(with: prepared, token: token)
+
         phase = .ready
         let itemLength = item.duration.seconds
         duration = (itemLength.isFinite && itemLength > 0) ? itemLength : Double(info.lengthSeconds)
-        playImmediately()
         if settings.data.historyEnabled {
             watchReporter.start(videoID: info.videoID, at: currentTime)
         }
@@ -495,6 +739,10 @@ final class PlayerController {
         errorMessage = message
         isBuffering = false
         isPlaying = false
+        pendingSeek = nil
+        pendingAutoplayAfterSeek = false
+        isApplyingPendingSeek = false
+        readySeekGeneration &+= 1
     }
 
     func retry() {
@@ -507,6 +755,12 @@ final class PlayerController {
 
     func play() {
         guard player.currentItem != nil else { return }
+        if player.currentItem?.status != .readyToPlay || pendingSeek != nil || isApplyingPendingSeek {
+            pendingAutoplayAfterSeek = true
+            isPlaying = true
+            updateNowPlaying()
+            return
+        }
         if duration > 1, currentTime >= duration - 0.25 {
             seek(to: 0, playAfter: true)
             return
@@ -521,6 +775,7 @@ final class PlayerController {
     }
 
     func pause() {
+        pendingAutoplayAfterSeek = false
         player.pause()
         isPlaying = false
         persistProgress(force: true)
@@ -528,7 +783,8 @@ final class PlayerController {
     }
 
     func togglePlayPause() {
-        if isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+        if isPlaying || pendingAutoplayAfterSeek
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
             pause()
         } else {
             play()
@@ -536,17 +792,42 @@ final class PlayerController {
     }
 
     func seek(to target: Double, playAfter: Bool? = nil) {
-        guard player.currentItem != nil else { return }
+        guard let item = player.currentItem else { return }
         let upper = duration > 0 ? duration : target
         let clamped = min(max(0, target), upper)
-        currentTime = clamped
         activeSkipToast = nil
-        let shouldPlay = playAfter ?? (isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        let shouldPlay = playAfter
+            ?? (isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate || pendingAutoplayAfterSeek)
+
+        // Before the replacement item is ready, remember the target instead of
+        // issuing a seek AVPlayer may drop (or that would run before ready).
+        if item.status != .readyToPlay || pendingSeek != nil {
+            pendingSeek = clamped
+            pendingAutoplayAfterSeek = shouldPlay
+            currentTime = clamped
+            updateNowPlaying()
+            return
+        }
+
+        // A ready item can still have the resume seek in flight; invalidate it
+        // and apply this explicit user seek instead.
+        readySeekGeneration &+= 1
+        let generation = readySeekGeneration
+        let token = loadToken
+        isApplyingPendingSeek = true
+        pendingSeek = nil
+        pendingAutoplayAfterSeek = shouldPlay
+        currentTime = clamped
         let time = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if shouldPlay, self.player.currentItem != nil {
+                guard let self, self.loadToken == token,
+                      self.readySeekGeneration == generation,
+                      self.player.currentItem != nil else { return }
+                self.isApplyingPendingSeek = false
+                let playAfter = self.pendingAutoplayAfterSeek
+                self.pendingAutoplayAfterSeek = false
+                if playAfter {
                     self.playImmediately()
                 }
             }
@@ -591,26 +872,73 @@ final class PlayerController {
     }
 
     func setQuality(_ variant: VideoVariant?) {
-        guard let variant else {
-            selectedVariantID = nil
-            applyQualityToItem(nil)
-            onToast?("Quality: Auto")
+        guard let info = streamInfo else {
+            onToast?("Quality unavailable")
             return
         }
-        selectedVariantID = variant.url
-        applyQualityToItem(variant)
-        onToast?("Quality: \(variant.label)")
+        if let variant, !StreamResolver.isVariantPlayable(variant) {
+            onToast?("Quality unavailable on this Mac")
+            return
+        }
+        // Direct progressive sources have a single URL; adjust their item
+        // limits in place instead of reloading the file.
+        if info.masterPlaylist == nil, let item = player.currentItem {
+            let playable = info.variants.filter { StreamResolver.isVariantPlayable($0) }
+            if playable.count <= 1 {
+                if let variant, let only = playable.first, variant.url != only.url {
+                    onToast?("Quality unavailable")
+                    return
+                }
+                selectedVariantID = variant?.url
+                isUsingDefaultQuality = false
+                Self.applyQualityLimits(to: item, variant: variant)
+                onToast?(variant.map { "Quality: \($0.label)" } ?? "Quality: Auto")
+                return
+            }
+        }
+        guard let prepared = prepareItem(for: info, manual: variant, respectDefaultQuality: false) else {
+            onToast?("Quality unavailable")
+            return
+        }
+        if selectedVariantID == prepared.selectedVariantID,
+           isHDRPlaybackActive == prepared.isHDR,
+           !isUsingDefaultQuality {
+            onToast?(variant.map { "Quality: \($0.label)" } ?? "Quality: Auto")
+            return
+        }
+        let resume = pendingSeek ?? currentTime
+        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || pendingAutoplayAfterSeek
+        let token = loadToken
+        isUsingDefaultQuality = false
+        pendingSeek = resume
+        pendingAutoplayAfterSeek = shouldPlay
+        player.pause()
+        if !shouldPlay { isPlaying = false }
+        replaceItem(with: prepared, token: token)
+        phase = .ready
+        onToast?(variant.map { "Quality: \($0.label)" } ?? "Quality: Auto")
     }
 
-    private func applyQualityToItem(_ variant: VideoVariant?) {
-        guard let item = player.currentItem else { return }
-        if let variant {
-            item.preferredMaximumResolution = CGSize(width: variant.width, height: variant.height)
-            item.preferredPeakBitRate = Double(variant.bandwidth) * 1.2
-        } else {
-            item.preferredMaximumResolution = .zero
-            item.preferredPeakBitRate = 0
-        }
+    /// Re-evaluates Auto HDR/SDR selection after an HDR display changes or
+    /// the user toggles HDR playback in Settings. Explicit quality picks stay
+    /// put until the user changes them.
+    func refreshHDRPlaybackMode() {
+        guard phase == .ready, let info = streamInfo else { return }
+        if selectedVariantID != nil, !isUsingDefaultQuality { return }
+        guard let prepared = prepareItem(for: info, manual: nil,
+                                         respectDefaultQuality: isUsingDefaultQuality) else { return }
+        if prepared.selectedVariantID == selectedVariantID, prepared.isHDR == isHDRPlaybackActive { return }
+        let resume = pendingSeek ?? currentTime
+        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || pendingAutoplayAfterSeek
+        let token = loadToken
+        pendingSeek = resume
+        pendingAutoplayAfterSeek = shouldPlay
+        player.pause()
+        if !shouldPlay { isPlaying = false }
+        replaceItem(with: prepared, token: token)
+        phase = .ready
     }
 
     // MARK: - Captions
@@ -739,6 +1067,13 @@ final class PlayerController {
 
     private func handleTick(_ seconds: Double) {
         guard seconds.isFinite else { return }
+        // During a quality/HDR rebuild the replacement item's clock sits at 0
+        // until its pending seek lands; never overwrite the saved playhead or
+        // persist/history zeros from those transient ticks.
+        if pendingSeek != nil || pendingAutoplayAfterSeek || isApplyingPendingSeek
+            || player.currentItem?.status != .readyToPlay {
+            return
+        }
         if isPiPActive || isPiPStartPending || activePiPController != nil || pipController?.isPictureInPictureActive == true {
             refreshPiPState()
         }
@@ -851,6 +1186,7 @@ final class PlayerController {
     }
 
     private func updateNowPlaying() {
+        guard Self.activePlayer === self || Self.activePlayer == nil else { return }
         lastNowPlayingUpdate = Date()
         var inactive = videoID == nil
         if case .idle = phase { inactive = true }
@@ -984,27 +1320,28 @@ final class PlayerController {
     /// strand it, and dock back when the player window is on screen again.
     private func setupAutoPiP() {
         let center = NotificationCenter.default
-        center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        autoPiPObservers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleAppDidResignActive() }
-        }
-        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        })
+        autoPiPObservers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleAppDidBecomeActive() }
-        }
+        })
         // Keep a direct reference to the player window: NSApp.mainWindow/keyWindow
         // are nil while the app is inactive, which hides the real Space state.
-        center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+        autoPiPObservers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
             guard let window = note.object as? NSWindow, !(window is NSPanel), window.level == .normal else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if let host = self.hostWindow, window !== host { return }
                 self.trackedWindow = window
                 if self.isPiPRunning { self.scheduleDockCheck(after: .milliseconds(150)) }
             }
-        }
+        })
         // Space switches are reported here. This is the only reliable signal
         // when SwifTube was not the active app at the moment of the switch:
         // the app never activates or resigns, yet its window leaves or returns
         // to the active Space.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        workspacePiPObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleActiveSpaceDidChange() }
         }
     }
@@ -1012,6 +1349,7 @@ final class PlayerController {
     /// The window that hosts the player. When the app is inactive, AppKit's
     /// `mainWindow`/`keyWindow` are nil, so prefer the window we saw become key.
     private var playerWindow: NSWindow? {
+        if let hostWindow { return hostWindow }
         if let trackedWindow { return trackedWindow }
         return NSApp.windows.first { !($0 is NSPanel) && $0.level == .normal && $0.canBecomeMain }
     }
@@ -1069,6 +1407,7 @@ final class PlayerController {
     /// few seconds so a lagging `isOnActiveSpace` still triggers the
     /// space-switch case.
     private func handleAppDidResignActive() {
+        guard Self.activePlayer === self else { return }
         autoPiPTask?.cancel()
         autoPiPTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
@@ -1125,7 +1464,8 @@ final class PlayerController {
         }
         let eligible = isPlaybackEligibleForPiP()
         guard eligible else { return true }
-        guard AutoPiPDecision.shouldEnterPiP(mode: settings.data.autoPiP, appIsActive: NSApp.isActive,
+        guard Self.activePlayer === self,
+              AutoPiPDecision.shouldEnterPiP(mode: settings.data.autoPiP, appIsActive: NSApp.isActive,
                                              windowOnActiveSpace: window.isOnActiveSpace,
                                              playbackEligible: eligible, isPiPActive: false),
               let pipController else { return false }
@@ -1171,6 +1511,7 @@ final class PlayerController {
     }
 
     private func evaluateAutoPiPOnFocusLoss() -> Bool {
+        guard Self.activePlayer === self else { return true }
         refreshPiPState()
         let pipRunning = isPiPRunning
         if pipRunning { return true }
@@ -1263,6 +1604,49 @@ final class PlayerController {
 
     // MARK: - Lifecycle
 
+    /// Stops playback and releases every global observer owned by this player
+    /// when a secondary window closes. The primary player lives for the app.
+    func tearDown() {
+        autoPiPTask?.cancel()
+        autoPiPTask = nil
+        spacePiPTask?.cancel()
+        spacePiPTask = nil
+        dockPiPTask?.cancel()
+        dockPiPTask = nil
+        stop()
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        if let hdrEligibilityObserver {
+            NotificationCenter.default.removeObserver(hdrEligibilityObserver)
+            self.hdrEligibilityObserver = nil
+        }
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        for (command, target) in remoteCommandTargets {
+            command.removeTarget(target)
+        }
+        remoteCommandTargets.removeAll()
+        for observer in autoPiPObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        autoPiPObservers.removeAll()
+        if let workspacePiPObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspacePiPObserver)
+            self.workspacePiPObserver = nil
+        }
+        hostWindow = nil
+        trackedWindow = nil
+        if Self.activePlayer === self { Self.activePlayer = nil }
+    }
+
     /// Stops playback when leaving the player page. If `keepPictureInPicture`
     /// is true, playback continues in the floating PiP window.
     func stop(keepPictureInPicture: Bool = false) {
@@ -1293,6 +1677,11 @@ final class PlayerController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemStatusObservation = nil
+        playlistLoader = nil
+        pendingAutoplayAfterSeek = false
+        pendingSeek = nil
+        isApplyingPendingSeek = false
+        readySeekGeneration &+= 1
         videoID = nil
         playlistID = nil
         watchInfo = nil
@@ -1317,6 +1706,8 @@ final class PlayerController {
         captionsEnabled = false
         captionLoading = false
         selectedVariantID = nil
+        isHDRPlaybackActive = false
+        isUsingDefaultQuality = false
         isPiPActive = false
         skipHandledIDs.removeAll()
         skipIgnoredIDs.removeAll()
@@ -1326,7 +1717,9 @@ final class PlayerController {
         isPlayerUIDetached = false
         pipStartedAutomatically = false
         piPStopsRequested.removeAll()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if Self.activePlayer === self {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
 }

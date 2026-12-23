@@ -1,4 +1,6 @@
+import AVFoundation
 import Foundation
+import VideoToolbox
 import os
 
 /// Pure helpers for the signed-in yt-dlp playback fallback.
@@ -27,21 +29,28 @@ enum YtDlpStreamOutput {
             "--cookies", cookiePath,
             "--no-warnings", "--no-playlist", "--no-color",
             "-f", "b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/b",
-            "--print", "%(width)s", "--print", "%(height)s", "--print", "%(fps)s", "--print", "%(url)s",
+            "--print", "%(width)s", "--print", "%(height)s", "--print", "%(fps)s",
+            "--print", "%(dynamic_range)s", "--print", "%(vcodec)s", "--print", "%(url)s",
             "https://www.youtube.com/watch?v=\(videoID)",
         ]
     }
 
-    static func parse(_ output: String) -> (url: String, width: Int, height: Int, fps: Int)? {
+    static func parse(_ output: String) -> (url: String, width: Int, height: Int, fps: Int,
+                                            dynamicRange: String, codec: String)? {
         let lines = output
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespaces) }
-        guard let url = lines.first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
-              !url.isEmpty else { return nil }
-        let width = !lines.isEmpty ? Int(lines[0]) ?? 0 : 0
-        let height = lines.count > 1 ? Int(lines[1]) ?? 0 : 0
-        let fps = lines.count > 2 ? Int(Double(lines[2]).map { $0.rounded() } ?? 0) : 0
-        return (url, width, height, fps)
+        guard let urlIndex = lines.firstIndex(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }),
+              !lines[urlIndex].isEmpty else { return nil }
+        let meta = Array(lines[..<urlIndex])
+        let width = meta.count > 0 ? Int(meta[0]) ?? 0 : 0
+        let height = meta.count > 1 ? Int(meta[1]) ?? 0 : 0
+        let fps = meta.count > 2 ? Int(Double(meta[2]).map { $0.rounded() } ?? 0) : 0
+        // Newer output includes dynamic range and codec before the URL. Older
+        // four-line output (width, height, fps, URL) remains accepted.
+        let dynamicRange = meta.count > 3 ? meta[3] : ""
+        let codec = meta.count > 4 ? meta[4] : ""
+        return (lines[urlIndex], width, height, fps, dynamicRange, codec)
     }
 }
 
@@ -114,7 +123,8 @@ final class StreamResolver: @unchecked Sendable {
 
     // MARK: - Public API
 
-    func resolve(videoID: String, auth: PlaybackAuth? = nil, ytDlpPath: String? = nil) async throws -> StreamInfo {
+    func resolve(videoID: String, auth: PlaybackAuth? = nil, ytDlpPath: String? = nil,
+                 preferHDR: Bool = true) async throws -> StreamInfo {
         if let cached = await cache.get(videoID) { return cached }
 
         var errors: [String] = []
@@ -134,11 +144,12 @@ final class StreamResolver: @unchecked Sendable {
                 }
             case .tv(let token):
                 attempts.append(("TV", {
-                    try await self.signedInTVClient(videoID: videoID, token: token)
+                    try await self.signedInTVClient(videoID: videoID, token: token,
+                                                     preferHDR: preferHDR)
                 }))
             }
         }
-        attempts.append(("Android", { try await self.androidClient(videoID: videoID) }))
+        attempts.append(("Android", { try await self.androidClient(videoID: videoID, preferHDR: preferHDR) }))
         for (label, attempt) in attempts {
             do {
                 let info = try await attempt()
@@ -234,9 +245,15 @@ final class StreamResolver: @unchecked Sendable {
         let details = Self.playerDetails(from: response, fallbackID: videoID)
         let master = try await fetchMaster(hlsURL, userAgent: userAgent)
         let variants = Self.parseVariants(master, masterURL: hlsURL)
+        if !variants.isEmpty, !variants.contains(where: { Self.isVariantPlayable($0) }) {
+            throw APIError.message("\(label): no HDR/SDR variants playable on this Mac")
+        }
         guard !variants.isEmpty || isLiveManifest(master) else {
             throw APIError.message("\(label): empty HLS manifest")
         }
+        let normalizedMaster = variants.isEmpty
+            ? nil
+            : Self.normalizedMasterPlaylist(master, baseURL: hlsURL)
         return StreamInfo(
             videoID: videoID,
             title: details.title,
@@ -247,6 +264,7 @@ final class StreamResolver: @unchecked Sendable {
             isLive: details.isLive,
             hlsURL: hlsURL,
             variants: variants,
+            masterPlaylist: normalizedMaster,
             captions: details.captions,
             originalLanguage: details.originalLanguage,
             source: source
@@ -274,9 +292,13 @@ final class StreamResolver: @unchecked Sendable {
             throw APIError.message("\(label): no playable stream returned")
         }
         let quality = Self.qualityClass(width: parsed.width, height: parsed.height)
+        let codec = Self.videoCodec(fromCodecString: parsed.codec)
+        let isHDR = Self.isHDRMetadata(dynamicRange: parsed.dynamicRange, codecs: parsed.codec)
         let variant = VideoVariant(
             url: parsed.url, width: parsed.width, height: parsed.height, fps: parsed.fps,
-            bandwidth: 0, codecs: "avc1", label: "\(quality)p", isHDR: false
+            bandwidth: 0, codecs: codec.isEmpty ? "avc1" : codec,
+            label: "\(quality)p\(isHDR ? " HDR" : "")", isHDR: isHDR,
+            videoCodec: codec
         )
         return StreamInfo(
             videoID: videoID, title: "", author: "", channelID: "",
@@ -369,7 +391,7 @@ final class StreamResolver: @unchecked Sendable {
     /// TV device sign-ins authenticate the TVHTML5 player with a bearer token.
     /// It is the client that accepts the TV grant; its response may carry an
     /// HLS manifest or a muxed format that AVPlayer can open directly.
-    private func signedInTVClient(videoID: String, token: String) async throws -> StreamInfo {
+    private func signedInTVClient(videoID: String, token: String, preferHDR: Bool) async throws -> StreamInfo {
         let label = "TV"
         let version = AccountParsing.tvPlaybackVersion
         let userAgent = AccountParsing.tvPlaybackUserAgent
@@ -400,16 +422,30 @@ final class StreamResolver: @unchecked Sendable {
             )
         }
         let details = Self.playerDetails(from: response, fallbackID: videoID)
-        var best: (url: String, width: Int, height: Int, fps: Int, bitrate: Int)?
+        var best: (url: String, width: Int, height: Int, fps: Int, bitrate: Int,
+                   codec: String, isHDR: Bool, hdrRank: Int)?
         for format in response.pointer("/streamingData/formats")?.arrayValue ?? [] {
             guard let url = format["url"]?.stringValue, !url.isEmpty else { continue }
-            guard (format["mimeType"]?.stringValue ?? "").contains("mp4") else { continue }
+            let mime = format["mimeType"]?.stringValue ?? ""
+            guard mime.contains("mp4") else { continue }
+            let width = format["width"]?.intValue ?? 0
             let height = format["height"]?.intValue ?? 0
+            let fps = format["fps"]?.intValue ?? 0
             let bitrate = format["bitrate"]?.intValue ?? 0
-            let candidate = (url, format["width"]?.intValue ?? 0, height,
-                             format["fps"]?.intValue ?? 0, bitrate)
+            let codec = Self.videoCodec(fromMimeType: mime)
+            let hdr = Self.isHDRFormat(format)
+            let probe = VideoVariant(url: url, width: width, height: height, fps: fps,
+                                     bandwidth: bitrate, codecs: codec, label: "", isHDR: hdr,
+                                     videoCodec: codec)
+            // Never pick an HDR format this Mac cannot decode or that targets
+            // an SDR display when an SDR muxed alternative exists.
+            guard Self.isVariantPlayable(probe) else { continue }
+            let hdrRank = hdr ? (preferHDR && AVPlayer.eligibleForHDRPlayback ? 1 : -1) : 0
+            let candidate = (url, width, height, fps, bitrate, codec, hdr, hdrRank)
             if let current = best {
-                if (candidate.2, candidate.4) > (current.height, current.bitrate) { best = candidate }
+                let rank = (candidate.2, candidate.7, candidate.4)
+                let oldRank = (current.height, current.hdrRank, current.bitrate)
+                if rank > oldRank { best = candidate }
             } else {
                 best = candidate
             }
@@ -418,7 +454,9 @@ final class StreamResolver: @unchecked Sendable {
         let quality = Self.qualityClass(width: best.width, height: best.height)
         let variant = VideoVariant(
             url: best.url, width: best.width, height: best.height, fps: best.fps,
-            bandwidth: best.bitrate, codecs: "avc1", label: "\(quality)p", isHDR: false
+            bandwidth: best.bitrate, codecs: best.codec.isEmpty ? "avc1" : best.codec,
+            label: "\(quality)p\(best.isHDR ? " HDR" : "")", isHDR: best.isHDR,
+            videoCodec: best.codec
         )
         return StreamInfo(
             videoID: videoID, title: details.title, author: details.author,
@@ -446,7 +484,7 @@ final class StreamResolver: @unchecked Sendable {
 
     // MARK: - Android fallback (progressive muxed file)
 
-    private func androidClient(videoID: String) async throws -> StreamInfo {
+    private func androidClient(videoID: String, preferHDR: Bool) async throws -> StreamInfo {
         let visitor = await fetchVisitorID() ?? ""
         let payload: [String: Any] = [
             "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
@@ -463,26 +501,38 @@ final class StreamResolver: @unchecked Sendable {
         if let error = Self.playabilityError(response, label: "Android") { throw error }
         let details = Self.playerDetails(from: response, fallbackID: videoID)
         let formats = response.pointer("/streamingData/formats")?.arrayValue ?? []
-        var best: (url: String, width: Int, height: Int, fps: Int, bitrate: Int, mime: String)?
+        var best: (url: String, width: Int, height: Int, fps: Int, bitrate: Int, mime: String,
+                   codec: String, isHDR: Bool, hdrRank: Int)?
         for format in formats {
             guard let url = format["url"]?.stringValue, !url.isEmpty else { continue }
             let mime = format["mimeType"]?.stringValue ?? ""
             guard mime.contains("mp4") else { continue }
+            let width = format["width"]?.intValue ?? 0
             let height = format["height"]?.intValue ?? 0
+            let fps = format["fps"]?.intValue ?? 0
             let bitrate = format["bitrate"]?.intValue ?? 0
+            let codec = Self.videoCodec(fromMimeType: mime)
+            let hdr = Self.isHDRFormat(format)
+            let probe = VideoVariant(url: url, width: width, height: height, fps: fps,
+                                     bandwidth: bitrate, codecs: codec, label: "", isHDR: hdr,
+                                     videoCodec: codec)
+            guard Self.isVariantPlayable(probe) else { continue }
+            let hdrRank = hdr ? (preferHDR && AVPlayer.eligibleForHDRPlayback ? 1 : -1) : 0
+            let candidate = (url, width, height, fps, bitrate, mime, codec, hdr, hdrRank)
             if let current = best {
-                if (height, bitrate) > (current.height, current.bitrate) {
-                    best = (url, format["width"]?.intValue ?? 0, height, format["fps"]?.intValue ?? 0, bitrate, mime)
-                }
+                let rank = (candidate.2, candidate.8, candidate.4)
+                let oldRank = (current.height, current.hdrRank, current.bitrate)
+                if rank > oldRank { best = candidate }
             } else {
-                best = (url, format["width"]?.intValue ?? 0, height, format["fps"]?.intValue ?? 0, bitrate, mime)
+                best = candidate
             }
         }
         guard let best else { throw APIError.message("Android: no playable muxed format") }
-        let label = "\(Self.qualityClass(width: best.width, height: best.height))p"
+        let label = "\(Self.qualityClass(width: best.width, height: best.height))p\(best.isHDR ? " HDR" : "")"
         let variant = VideoVariant(
             url: best.url, width: best.width, height: best.height, fps: best.fps, bandwidth: best.bitrate,
-            codecs: "avc1", label: label, isHDR: false
+            codecs: best.codec.isEmpty ? "avc1" : best.codec, label: label, isHDR: best.isHDR,
+            videoCodec: best.codec
         )
         return StreamInfo(
             videoID: videoID, title: details.title, author: details.author, channelID: details.channelID,
@@ -555,12 +605,151 @@ final class StreamResolver: @unchecked Sendable {
         codecs.lowercased().split(separator: ",").contains { raw in
             let c = raw.trimmingCharacters(in: .whitespaces)
             if c.hasPrefix("vp9.2") || c.hasPrefix("vp09.02") { return true }
+            if c.hasPrefix("dvh1") || c.hasPrefix("dvhe") || c.hasPrefix("dav1")
+                || c.hasPrefix("dva1") || c.hasPrefix("dvav") { return true }
             if c.hasPrefix("av01") {
                 let parts = c.split(separator: ".", omittingEmptySubsequences: false)
                 return parts.count > 3 && parts[3] == "10"
             }
             return false
         }
+    }
+
+    static func isHDRMetadata(dynamicRange: String, qualityLabel: String = "", codecs: String = "") -> Bool {
+        let range = dynamicRange.uppercased()
+        if range.contains("HDR") || range.contains("HLG") || range.contains("DOLBY") || range.hasPrefix("DV") { return true }
+        if qualityLabel.uppercased().contains("HDR") { return true }
+        return isHDRCodecs(codecs)
+    }
+
+    /// Detects HDR from a YouTube format object using both its explicit
+    /// dynamic-range metadata and codec/transfer hints.
+    static func isHDRFormat(_ format: JSONValue) -> Bool {
+        let dynamicRange = format["dynamicRange"]?.stringValue ?? ""
+        let quality = format["qualityLabel"]?.stringValue ?? ""
+        let mimeCodec = videoCodec(fromMimeType: format["mimeType"]?.stringValue ?? "")
+        let codec = mimeCodec.isEmpty ? (format["vcodec"]?.stringValue ?? "") : mimeCodec
+        if isHDRMetadata(dynamicRange: dynamicRange, qualityLabel: quality, codecs: codec) {
+            return true
+        }
+        let transfer = format.pointer("/colorInfo/transferCharacteristics")?.stringValue?.uppercased() ?? ""
+        return transfer.contains("2084") || transfer.contains("B67")
+    }
+
+    /// Returns the leading non-audio codec identifier from an HLS `CODECS`
+    /// list (for example `vp09.02.51.10`), or an empty string when only audio
+    /// codecs are present.
+    static func videoCodec(fromCodecString codecs: String) -> String {
+        for raw in codecs.split(separator: ",") {
+            let c = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !c.isEmpty else { continue }
+            if c.hasPrefix("mp4a") || c.hasPrefix("ac-3") || c.hasPrefix("ec-3")
+                || c.hasPrefix("ac3") || c.hasPrefix("eac3") || c.hasPrefix("opus")
+                || c.hasPrefix("vorbis") || c.hasPrefix("flac") || c.hasPrefix("alac")
+                || c.hasPrefix("mp3") {
+                continue
+            }
+            return c
+        }
+        return ""
+    }
+
+    static func videoCodec(fromMimeType mime: String) -> String {
+        guard let range = mime.range(of: "codecs=") else { return "" }
+        var rest = String(mime[range.upperBound...])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \t\""))
+        if let end = rest.firstIndex(of: "\"") { rest = String(rest[..<end]) }
+        return videoCodec(fromCodecString: rest)
+    }
+
+    /// First macOS release whose AVFoundation pipeline decodes VP9/VP9.2
+    /// streams. Older systems only receive AVC/HEVC/AV1 variants.
+    static let vp9PlaybackMinimumMajorVersion = 27
+
+    static func isCodecPlayable(_ codec: String,
+                                osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                                av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> Bool {
+        let c = codec.lowercased()
+        if c.isEmpty { return true }
+        if c.hasPrefix("vp09") || c.hasPrefix("vp9") {
+            return osVersion.majorVersion >= vp9PlaybackMinimumMajorVersion
+        }
+        if c.hasPrefix("av01") {
+            return av1Supported
+        }
+        return true
+    }
+
+    /// Whether this Mac can actually decode a variant's video codec. HLS
+    /// masters can advertise codecs AVFoundation cannot open (notably VP9 on
+    /// older macOS releases and AV1 on pre-M3 hardware).
+    static func isVariantPlayable(_ variant: VideoVariant,
+                                  osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                                  av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> Bool {
+        let codec = variant.videoCodec.isEmpty
+            ? videoCodec(fromCodecString: variant.codecs)
+            : variant.videoCodec
+        return isCodecPlayable(codec, osVersion: osVersion, av1Supported: av1Supported)
+    }
+
+    struct PlaybackVariantSelection: Equatable {
+        var variants: [VideoVariant]
+        var selectedVariantID: String?
+        var isHDR: Bool
+    }
+
+    /// Chooses the playable variant pool for Auto/manual playback. Auto uses
+    /// HDR-only variants when HDR is enabled, the display is HDR-capable and
+    /// at least one decodable HDR rendition exists; otherwise it uses SDR (or
+    /// falls back to HDR when a stream only offers HDR). An explicit manual
+    /// pick returns that single variant, and an optional default-quality cap
+    /// narrows the adaptive pool to at most the requested height.
+    static func selectPlaybackVariants(_ allVariants: [VideoVariant],
+                                       manual: VideoVariant?,
+                                       preferHDR: Bool,
+                                       hdrDisplayEligible: Bool,
+                                       defaultQualityHeight: Int = 0,
+                                       respectDefaultQuality: Bool = false,
+                                       osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                                       av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> PlaybackVariantSelection? {
+        let playable = allVariants.filter { isVariantPlayable($0, osVersion: osVersion, av1Supported: av1Supported) }
+        var pool: [VideoVariant] = []
+        var selectedID: String?
+
+        if let manual {
+            guard isVariantPlayable(manual, osVersion: osVersion, av1Supported: av1Supported) else { return nil }
+            pool = [manual]
+            selectedID = manual.url
+        } else {
+            let hdr = playable.filter { $0.isHDR }
+            let sdr = playable.filter { !$0.isHDR }
+            let useHDR = preferHDR && hdrDisplayEligible && !hdr.isEmpty
+            pool = useHDR ? hdr : (!sdr.isEmpty ? sdr : hdr)
+            if respectDefaultQuality, defaultQualityHeight > 0 {
+                let capped = pool.filter { $0.height <= defaultQualityHeight }
+                if let best = capped.first {
+                    pool = capped
+                    selectedID = best.url
+                } else if let lowest = pool.min(by: { $0.height < $1.height }) {
+                    // Nothing fits under the ceiling: use the closest (lowest)
+                    // rendition instead of letting the uncapped pool play above it.
+                    pool = [lowest]
+                    selectedID = lowest.url
+                }
+            }
+        }
+        return PlaybackVariantSelection(variants: pool,
+                                        selectedVariantID: selectedID,
+                                        isHDR: pool.contains { $0.isHDR })
+    }
+
+    private static func codecPriority(_ codec: String) -> Int {
+        let c = codec.lowercased()
+        if c.hasPrefix("hvc1") || c.hasPrefix("hev1") { return 4 }
+        if c.hasPrefix("avc1") || c.hasPrefix("avc3") { return 3 }
+        if c.hasPrefix("av01") { return 2 }
+        if c.hasPrefix("vp09") || c.hasPrefix("vp9") { return 1 }
+        return 0
     }
 
     private static func attribute(_ line: String, _ key: String) -> String? {
@@ -574,8 +763,12 @@ final class StreamResolver: @unchecked Sendable {
     }
 
     /// Parses the variants of an HLS master playlist, keeping one entry per
-    /// quality (preferring SDR, then the higher bitrate).
-    static func parseVariants(_ master: String, masterURL: String) -> [VideoVariant] {
+    /// quality, frame rate and dynamic range (SDR and HDR are both kept). HDR
+    /// labels include an `HDR` suffix so the quality menu can distinguish
+    /// them from the SDR rendition at the same resolution.
+    static func parseVariants(_ master: String, masterURL: String,
+                              osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                              av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> [VideoVariant] {
         var lines = master.components(separatedBy: .newlines)[...]
         var out: [VideoVariant] = []
         while let line = lines.popFirst() {
@@ -596,19 +789,44 @@ final class StreamResolver: @unchecked Sendable {
             let fps = Int(Double(attribute(line, "FRAME-RATE") ?? "") ?? 0)
             let bandwidth = Int(attribute(line, "BANDWIDTH") ?? "") ?? 0
             let codecs = attribute(line, "CODECS") ?? ""
+            let videoRange = (attribute(line, "VIDEO-RANGE") ?? "").uppercased()
+            let supplemental = attribute(line, "SUPPLEMENTAL-CODECS") ?? ""
+            let isHDR: Bool
+            if videoRange == "PQ" || videoRange == "HLG" {
+                isHDR = true
+            } else if videoRange == "SDR" {
+                isHDR = false
+            } else {
+                isHDR = isHDRCodecs(codecs) || isHDRCodecs(supplemental)
+            }
+            let codec = videoCodec(fromCodecString: codecs)
             let quality = qualityClass(width: width, height: height)
+            let baseLabel = "\(quality)p\(fps > 30 ? "\(fps)" : "")"
             let variant = VideoVariant(
                 url: resolved, width: width, height: height, fps: fps, bandwidth: bandwidth,
-                codecs: codecs, label: "\(quality)p\(fps > 30 ? "\(fps)" : "")",
-                isHDR: isHDRCodecs(codecs)
+                codecs: codecs, label: isHDR ? "\(baseLabel) HDR" : baseLabel,
+                isHDR: isHDR, videoCodec: codec
             )
-            if let index = out.firstIndex(where: { qualityClass(width: $0.width, height: $0.height) == quality && $0.fps == fps }) {
+            if let index = out.firstIndex(where: {
+                qualityClass(width: $0.width, height: $0.height) == quality
+                    && $0.fps == fps && $0.isHDR == isHDR
+            }) {
                 let old = out[index]
+                let newPlayable = isVariantPlayable(variant, osVersion: osVersion, av1Supported: av1Supported)
+                let oldPlayable = isVariantPlayable(old, osVersion: osVersion, av1Supported: av1Supported)
                 let newIsBetter: Bool
-                if variant.isHDR != old.isHDR {
-                    newIsBetter = !variant.isHDR
+                if newPlayable != oldPlayable {
+                    // Never let an undecodable codec displace a decodable one
+                    // at the same quality/frame rate/dynamic range.
+                    newIsBetter = newPlayable
                 } else {
-                    newIsBetter = variant.bandwidth > old.bandwidth
+                    let newPriority = codecPriority(codec)
+                    let oldPriority = codecPriority(old.videoCodec)
+                    if newPriority != oldPriority {
+                        newIsBetter = newPriority > oldPriority
+                    } else {
+                        newIsBetter = variant.bandwidth > old.bandwidth
+                    }
                 }
                 if newIsBetter { out[index] = variant }
             } else {
@@ -618,8 +836,134 @@ final class StreamResolver: @unchecked Sendable {
         return out.sorted {
             if $0.height != $1.height { return $0.height > $1.height }
             if $0.fps != $1.fps { return $0.fps > $1.fps }
+            if $0.isHDR != $1.isHDR { return $0.isHDR && !$1.isHDR }
             return $0.bandwidth > $1.bandwidth
         }
+    }
+
+    // MARK: - Master playlist rewriting
+
+    private static func resolveURL(_ value: String, baseURL: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        if let absolute = URL(string: trimmed), absolute.scheme != nil { return absolute.absoluteString }
+        guard let base = URL(string: baseURL),
+              let resolved = URL(string: trimmed, relativeTo: base) else { return trimmed }
+        return resolved.absoluteString
+    }
+
+    private static func resolvingURIs(in line: String, baseURL: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"URI="([^"]*)""#) else { return line }
+        let nsLine = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: nsLine.length))
+        guard !matches.isEmpty else { return line }
+        var result = line
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 2 else { continue }
+            let value = nsLine.substring(with: match.range(at: 1))
+            let resolved = resolveURL(value, baseURL: baseURL)
+            if let range = Range(match.range(at: 1), in: result) {
+                result.replaceSubrange(range, with: resolved)
+            }
+        }
+        return result
+    }
+
+    /// Resolves relative variant and rendition URIs against the master URL so
+    /// the playlist can later be served from an in-memory custom-scheme URL.
+    static func normalizedMasterPlaylist(_ master: String, baseURL: String) -> String {
+        var output: [String] = []
+        for rawLine in master.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("#") {
+                output.append(resolvingURIs(in: line, baseURL: baseURL))
+            } else {
+                output.append(resolveURL(line, baseURL: baseURL))
+            }
+        }
+        return output.joined(separator: "\n") + "\n"
+    }
+
+    private static func splitAttributes(_ text: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var inQuotes = false
+        for character in text {
+            if character == "\"" {
+                inQuotes.toggle()
+                current.append(character)
+            } else if character == "," && !inQuotes {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+        return parts
+    }
+
+    /// Removes a single attribute from an HLS tag while preserving quoted
+    /// commas in the other attributes.
+    static func removingAttribute(_ key: String, from line: String) -> String {
+        guard let colon = line.firstIndex(of: ":") else { return line }
+        let prefix = line[...colon]
+        let attributes = String(line[line.index(after: colon)...])
+        let kept = splitAttributes(attributes).filter { part in
+            let name = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                .first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            return name.lowercased() != key.lowercased()
+        }
+        return prefix + kept.joined(separator: ",")
+    }
+
+    /// Rebuilds a compact HLS master containing only the supplied variants and
+    /// the audio/subtitle renditions they reference. VP9 variants lose their
+    /// `CODECS` attribute because AVFoundation's master-playlist parser rejects
+    /// `vp09` there even on systems whose media pipeline can decode it; the
+    /// media playlist itself carries the VP9 sample descriptions.
+    static func filteredMasterPlaylist(_ master: String, variants: [VideoVariant]) -> String? {
+        guard !variants.isEmpty else { return nil }
+        let selectedURLs = Set(variants.map(\.url))
+        let variantByURL = Dictionary(variants.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let lines = master.components(separatedBy: .newlines)
+        var mediaLines: [String] = []
+        var streamLines: [(tag: String, url: String)] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index].trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXT-X-MEDIA:") {
+                mediaLines.append(line)
+            } else if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                var next = index + 1
+                while next < lines.count, lines[next].trimmingCharacters(in: .whitespaces).isEmpty {
+                    next += 1
+                }
+                if next < lines.count {
+                    let urlLine = lines[next].trimmingCharacters(in: .whitespaces)
+                    if selectedURLs.contains(urlLine), let variant = variantByURL[urlLine] {
+                        let codec = variant.videoCodec.lowercased()
+                        let tag: String
+                        if codec.hasPrefix("vp09") || codec.hasPrefix("vp9") {
+                            tag = removingAttribute("CODECS", from: line)
+                        } else {
+                            tag = line
+                        }
+                        streamLines.append((tag, urlLine))
+                    }
+                    index = next
+                }
+            }
+            index += 1
+        }
+        guard !streamLines.isEmpty else { return nil }
+        var output = ["#EXTM3U", "#EXT-X-INDEPENDENT-SEGMENTS"]
+        output.append(contentsOf: mediaLines)
+        for stream in streamLines {
+            output.append(stream.tag)
+            output.append(stream.url)
+        }
+        return output.joined(separator: "\n") + "\n"
     }
 }
 

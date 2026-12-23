@@ -1,5 +1,89 @@
 import SwiftUI
 
+/// Scroll metrics for infinite feeds. A pagination request fires when the
+/// content's bottom edge is within `threshold` of the viewport bottom.
+struct EndlessScrollMetrics: Equatable {
+    var distance: CGFloat
+    var overflow: CGFloat
+}
+
+/// Pure scroll-position math shared by paginated feeds. A failed continuation
+/// stays parked until the user scrolls far enough back up that the feed can be
+/// retried naturally; feeds whose entire scroll range is tiny use the footer's
+/// explicit Retry button instead.
+enum EndlessScroll {
+    static let threshold: CGFloat = 280
+    static let resetThreshold: CGFloat = 560
+    static let hysteresis: CGFloat = 20
+
+    static func bottomDistance(contentOffsetY: CGFloat, contentHeight: CGFloat,
+                               containerHeight: CGFloat) -> CGFloat {
+        max(0, contentHeight - (contentOffsetY + containerHeight))
+    }
+
+    static func metrics(_ geometry: ScrollGeometry) -> EndlessScrollMetrics {
+        EndlessScrollMetrics(
+            distance: bottomDistance(contentOffsetY: geometry.contentOffset.y,
+                                     contentHeight: geometry.contentSize.height,
+                                     containerHeight: geometry.containerSize.height),
+            overflow: max(0, geometry.contentSize.height - geometry.containerSize.height)
+        )
+    }
+
+    static func shouldTrigger(distance: CGFloat, threshold: CGFloat = threshold) -> Bool {
+        distance <= threshold
+    }
+
+    /// The distance from the bottom that re-arms a failed token, or nil when
+    /// the feed cannot scroll far enough away and must offer an explicit retry.
+    static func failureResetDistance(overflow: CGFloat, threshold: CGFloat = threshold,
+                                     resetThreshold: CGFloat = resetThreshold) -> CGFloat? {
+        let overflow = max(0, overflow)
+        guard overflow > threshold + hysteresis else { return nil }
+        let half = overflow * 0.5
+        let preferred = max(threshold + hysteresis, half)
+        return min(resetThreshold, min(preferred, overflow - hysteresis))
+    }
+
+    static func shouldResetFailure(distance: CGFloat, overflow: CGFloat,
+                                   threshold: CGFloat = threshold,
+                                   resetThreshold: CGFloat = resetThreshold) -> Bool {
+        guard let reset = failureResetDistance(overflow: overflow, threshold: threshold,
+                                               resetThreshold: resetThreshold) else { return false }
+        return distance > reset
+    }
+}
+
+/// Footer shown beneath a paginated list while a continuation is pending.
+/// Once a load fails it swaps the spinner for a visible Retry affordance so
+/// the feed never looks busy forever.
+struct PaginationFooter: View {
+    let failed: Bool
+    var height: CGFloat = 44
+    let retry: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if failed {
+                Text("Couldn't load more videos.")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                Button("Retry", action: retry)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+            } else {
+                Spacer()
+                ProgressView().controlSize(.small).tint(theme.accent)
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+    }
+}
+
 struct VideoGrid: View {
     let videos: [VideoItem]
     var playlistID: String? = nil
@@ -37,6 +121,10 @@ enum SubscriptionFeedService {
 }
 
 struct HomeView: View {
+    /// Keeps the filter pills below the floating/invisible title bar while
+    /// letting scrolled feed content pass underneath the transparent chrome.
+    static let topPadding: CGFloat = TopBarView.minimalContentTopInset
+
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var selectedChip = 0
@@ -45,9 +133,12 @@ struct HomeView: View {
     @State private var continuation: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var refreshingRecommendations = false
     @State private var paginationGeneration = 0
     @State private var errorMessage: String?
+    @State private var isAtTop = true
+    @State private var pullProgress: CGFloat = 0
 
     private struct LoadKey: Hashable {
         var chip: Int
@@ -100,10 +191,54 @@ struct HomeView: View {
                 content
             }
             .padding(.horizontal, 26)
-            .padding(.top, 8)
+            .padding(.top, Self.topPadding)
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top <= 1
+        } action: { _, atTop in
+            if atTop != isAtTop { isAtTop = atTop }
+        }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
+        .overlay(alignment: .top) {
+            if pullProgress > 0 || refreshingRecommendations {
+                HStack(spacing: 8) {
+                    if refreshingRecommendations {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(theme.accent)
+                    } else {
+                        Image(systemName: pullProgress >= 1 ? "arrow.up.circle.fill" : "arrow.down.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                    Text(refreshingRecommendations ? "Refreshing…" : (pullProgress >= 1 ? "Release to refresh" : "Pull to refresh"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(theme.elevated, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                .padding(.top, 8)
+                .opacity(refreshingRecommendations ? 1 : min(1, max(0.25, pullProgress)))
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .background(
+            HomePullToRefreshMonitor(
+                isEnabled: !loading && !refreshingRecommendations,
+                isAtTop: isAtTop,
+                onPull: { pullProgress = $0 },
+                onRefresh: { Task { await refreshRecommendations() } }
+            )
+        )
         .task(id: loadKey) {
             await load(reset: true)
         }
@@ -127,8 +262,10 @@ struct HomeView: View {
                     }
                 }
             }
+            .padding(.horizontal, 4)
             .padding(.vertical, 2)
         }
+        .softHorizontalScrollEdges()
     }
 
     @ViewBuilder
@@ -175,16 +312,11 @@ struct HomeView: View {
                         }
                     }
                     if let continuation {
-                        HStack {
-                            Spacer()
-                            ProgressView().controlSize(.small).tint(theme.accent)
-                            Spacer()
-                        }
-                        .frame(height: 44)
-                        .id(continuation)
-                        .onAppear {
+                        PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                            failedLoadMoreToken = nil
                             Task { await loadMore(token: continuation) }
                         }
+                        .id(continuation)
                     }
                 }
             }
@@ -259,7 +391,7 @@ struct HomeView: View {
 
     private func fetchContinuation(_ token: String, useAccount: Bool) async throws -> FeedPage {
         if useAccount {
-            return try await app.account.browseContinue(token)
+            return try await app.account.feedContinue(token)
         }
         return try await InnerTubeClient.shared.browseContinue(token)
     }
@@ -272,6 +404,7 @@ struct HomeView: View {
             paginationGeneration += 1
             loading = true
             loadingMore = false
+            failedLoadMoreToken = nil
             errorMessage = nil
             continuation = nil
         }
@@ -372,6 +505,16 @@ struct HomeView: View {
         loadingMore = false
     }
 
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, !loading, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
+    }
+
     private func loadMore(token: String) async {
         guard !loadingMore, continuation == token else { return }
         loadingMore = true
@@ -393,9 +536,12 @@ struct HomeView: View {
                 return !existing.contains(video.id)
             }
             items.append(contentsOf: fresh)
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
-            guard !Task.isCancelled, paginationGeneration == generation else { return }
+            guard !Task.isCancelled, paginationGeneration == generation,
+                  continuation == token, selectedChip == chipIndex else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more videos", style: .error)
         }
     }
@@ -410,6 +556,7 @@ struct ExploreFeedView: View {
     @State private var continuation: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
 
     var body: some View {
@@ -438,14 +585,11 @@ struct ExploreFeedView: View {
                     } else {
                         VideoGrid(videos: videos)
                         if let continuation {
-                            HStack {
-                                Spacer()
-                                ProgressView().controlSize(.small).tint(theme.accent)
-                                Spacer()
+                            PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                                failedLoadMoreToken = nil
+                                Task { await loadMore(token: continuation) }
                             }
-                            .frame(height: 44)
                             .id(continuation)
-                            .onAppear { Task { await loadMore(token: continuation) } }
                         }
                     }
                 }
@@ -455,14 +599,30 @@ struct ExploreFeedView: View {
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
         .task(id: "\(category.id)-\(app.refreshID)") {
             await load(reset: true)
         }
     }
 
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, !loading, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
+    }
+
     private func load(reset: Bool) async {
         if reset {
             loading = true
+            failedLoadMoreToken = nil
             errorMessage = nil
             continuation = nil
         }
@@ -490,8 +650,11 @@ struct ExploreFeedView: View {
                 guard let video = item.video else { return true }
                 return !existing.contains(video.id)
             })
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more videos", style: .error)
         }
     }

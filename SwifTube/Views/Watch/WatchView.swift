@@ -26,6 +26,25 @@ enum WatchSidebarLayout {
     static func usesEdgeToEdgeVideo(contentWidth: CGFloat, isTheater: Bool) -> Bool {
         isTheater || isNarrow(contentWidth: contentWidth)
     }
+
+    /// Extra top padding for the right-hand watch sidebar so the Up Next
+    /// header and Autoplay toggle sit below the floating minimal title bar
+    /// (and any search control in the tab strip) instead of intersecting it.
+    static func sidebarTopPadding(
+        isMinimalTitleBar: Bool,
+        isTheater: Bool,
+        isFullScreenTheater: Bool,
+        isNarrow: Bool
+    ) -> CGFloat {
+        guard isMinimalTitleBar, !isNarrow else { return 0 }
+        let existingTop: CGFloat
+        if isTheater {
+            existingTop = isFullScreenTheater ? 22 : 0
+        } else {
+            existingTop = 14
+        }
+        return max(0, TopBarView.minimalContentTopInset - existingTop)
+    }
 }
 
 private enum WatchNarrowSection: String, CaseIterable, Identifiable {
@@ -45,6 +64,7 @@ struct WatchView: View {
     let videoID: String
     let playlistID: String?
     let startAt: Double?
+    var isFullScreenTheater = false
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
@@ -55,10 +75,12 @@ struct WatchView: View {
     @State private var showingAllChapters = false
     @State private var extraRelated: [VideoItem] = []
     @State private var relatedContinuation: String?
+    @State private var failedRelatedToken: String?
     @State private var loadingRelatedToken: String?
     @State private var relatedLoadGeneration = 0
     @State private var likeState: LikeKind?
     @State private var likeBusy = false
+    @State private var isAtTop = true
 
     private var deArrowEnabled: Bool {
         let settings = app.settings.data
@@ -103,11 +125,27 @@ struct WatchView: View {
     private var theaterPlayerClip: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
             topLeadingRadius: 0,
-            bottomLeadingRadius: 17,
-            bottomTrailingRadius: 17,
+            bottomLeadingRadius: AppWindowMetrics.viewportCornerRadius,
+            bottomTrailingRadius: AppWindowMetrics.viewportCornerRadius,
             topTrailingRadius: 0,
             style: .continuous
         )
+    }
+
+    /// In full-screen minimal-titlebar theater the root viewport is clipped over
+    /// a black backing. Keep white (or the dark theme background) behind the
+    /// player's rounded bottom corners without bringing white up to the top
+    /// corners, where it would bleed through the root clip's antialiased edge.
+    private var theaterPlayer: some View {
+        playerSurface
+            .clipShape(theaterPlayerClip)
+            .background(alignment: .bottom) {
+                if isFullScreenTheater {
+                    theme.background
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                }
+            }
     }
 
     var body: some View {
@@ -116,18 +154,21 @@ struct WatchView: View {
             let narrowWatch = WatchSidebarLayout.isNarrow(contentWidth: geo.size.width)
             let edgeToEdgeVideo = WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: geo.size.width, isTheater: isTheater)
             let sidebarWidth = WatchSidebarLayout.sidebarWidth(contentWidth: geo.size.width, isTheater: isTheater)
+            let sidebarTopPadding = WatchSidebarLayout.sidebarTopPadding(
+                isMinimalTitleBar: app.settings.data.isMinimalTitleBar,
+                isTheater: isTheater,
+                isFullScreenTheater: isFullScreenTheater,
+                isNarrow: narrowWatch
+            )
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: 0).id("watch-top")
-                        VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: isFullScreenTheater ? 0 : 22) {
                             if narrowWatch {
                                 narrowWatchContent(compactSidebar: compactSidebar)
                             } else if isTheater {
-                                playerSurface
-                                    // Top corners come from the window/viewport clip;
-                                    // rounding them here too leaves a white hairline.
-                                    .clipShape(theaterPlayerClip)
+                                theaterPlayer
 
                                 HStack(alignment: .top, spacing: 26) {
                                     VStack(alignment: .leading, spacing: 18) {
@@ -136,8 +177,13 @@ struct WatchView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     sidebarColumn(stacked: compactSidebar)
                                         .frame(width: sidebarWidth)
+                                        .padding(.top, sidebarTopPadding)
                                 }
                                 .padding(.horizontal, 14)
+                                .padding(.top, isFullScreenTheater ? 22 : 0)
+                                .padding(.bottom, isFullScreenTheater ? 40 : 0)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(isFullScreenTheater ? theme.background : Color.clear)
                             } else {
                                 HStack(alignment: .top, spacing: 24) {
                                     VStack(alignment: .leading, spacing: 18) {
@@ -149,15 +195,28 @@ struct WatchView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     sidebarColumn(stacked: compactSidebar)
                                         .frame(width: sidebarWidth)
+                                        .padding(.top, sidebarTopPadding)
                                 }
                             }
                         }
                         .padding(.horizontal, edgeToEdgeVideo ? 0 : 14)
                         .padding(.top, edgeToEdgeVideo ? 0 : 14)
-                        .padding(.bottom, 40)
+                        .padding(.bottom, isFullScreenTheater ? 0 : 40)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top <= 1
+                } action: { _, atTop in
+                    if atTop != isAtTop { isAtTop = atTop }
+                }
+                .background(
+                    WatchMiniPlayerPullMonitor(
+                        isEnabled: !app.isFullscreenPlayer && !app.isMiniPlayerActive && player.videoID != nil,
+                        isAtTop: isAtTop,
+                        onMinimize: { app.enterMiniPlayer() }
+                    )
+                )
                 .task(id: "\(videoID)|\(playlistID ?? "none")|\(startAt ?? 0)") {
                     descriptionExpanded = false
                     chaptersExpanded = false
@@ -198,7 +257,7 @@ struct WatchView: View {
                 }
             }
         }
-        .background(theme.background)
+        .background(isFullScreenTheater ? Color.black : theme.background)
         .background(
             KeyMonitorView { event in
                 guard !app.isFullscreenPlayer, app.route.isWatchRoute else { return false }
@@ -216,8 +275,7 @@ struct WatchView: View {
 
     @ViewBuilder
     private func narrowWatchContent(compactSidebar: Bool) -> some View {
-        playerSurface
-            .clipShape(theaterPlayerClip)
+        theaterPlayer
 
         VStack(alignment: .leading, spacing: 18) {
             detailsColumn(includeComments: false)
@@ -245,7 +303,10 @@ struct WatchView: View {
             }
         }
         .padding(.horizontal, 14)
+        .padding(.top, isFullScreenTheater ? 22 : 0)
+        .padding(.bottom, isFullScreenTheater ? 40 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isFullScreenTheater ? theme.background : Color.clear)
     }
 
     @ViewBuilder
@@ -392,11 +453,13 @@ struct WatchView: View {
                         .foregroundStyle(subscribed ? theme.textPrimary : Color.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(subscribed ? theme.elevated : theme.accent)
+                        .glassSurface(
+                            in: Capsule(style: .continuous),
+                            tint: subscribed ? theme.neutralGlassTint : theme.accent,
+                            interactive: true,
+                            fallbackFill: subscribed ? theme.elevated : theme.accent,
+                            fallbackStroke: subscribed ? theme.border : nil
                         )
-                        .overlay(Capsule().strokeBorder(subscribed ? theme.border : Color.clear, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .help(subscribed ? "Unsubscribe" : "Subscribe to \(info.channel.name)")
@@ -639,14 +702,15 @@ struct WatchView: View {
                         }
                     }
                     if let token = relatedContinuation {
-                        HStack {
-                            Spacer()
-                            ProgressView().controlSize(.small).tint(theme.accent)
-                            Spacer()
+                        PaginationFooter(failed: failedRelatedToken == token, height: 36) {
+                            failedRelatedToken = nil
+                            Task { await loadMoreRelated(token: token) }
                         }
-                        .frame(height: 36)
                         .id("\(relatedLoadGeneration)|\(token)")
-                        .onAppear { Task { await loadMoreRelated(token: token) } }
+                        .onScrollVisibilityChange(threshold: 0.1) { visible in
+                            guard visible, failedRelatedToken != token else { return }
+                            Task { await loadMoreRelated(token: token) }
+                        }
                     }
                 }
             } else if player.phase == .loading {
@@ -689,6 +753,7 @@ struct WatchView: View {
     private func resetRelatedPagination(to continuation: String?) {
         relatedLoadGeneration += 1
         loadingRelatedToken = nil
+        failedRelatedToken = nil
         extraRelated = []
         relatedContinuation = continuation
     }
@@ -707,9 +772,12 @@ struct WatchView: View {
             guard !Task.isCancelled, relatedLoadGeneration == generation, relatedContinuation == token else { return }
             let existing = Set((player.watchInfo?.related ?? []) + extraRelated).map(\.id)
             extraRelated.append(contentsOf: page.items.compactMap(\.video).filter { !existing.contains($0.id) })
+            failedRelatedToken = nil
             relatedContinuation = page.continuation == token ? nil : page.continuation
         } catch {
-            guard !Task.isCancelled, relatedLoadGeneration == generation else { return }
+            guard !Task.isCancelled, relatedLoadGeneration == generation,
+                  relatedContinuation == token else { return }
+            failedRelatedToken = token
             app.showToast("Could not load more recommendations", style: .error)
         }
     }
@@ -801,61 +869,58 @@ private struct WatchActionRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 9) {
-            if let video = currentVideoItem {
-                if app.account.isSignedIn {
+        glassContainer(spacing: 9) {
+            HStack(spacing: 9) {
+                if let video = currentVideoItem {
+                    if app.account.isSignedIn {
+                        Button {
+                            onToggleLike(.like, video.id)
+                        } label: {
+                            actionLabel(symbol: likeState == .like ? "hand.thumbsup.fill" : "hand.thumbsup",
+                                        text: likeState == .like ? "Liked" : "Like", prominent: likeState == .like)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(likeBusy)
+                        .help(likeState == .like ? "Remove like" : "Like on YouTube")
+
+                        Button {
+                            onToggleLike(.dislike, video.id)
+                        } label: {
+                            actionLabel(symbol: likeState == .dislike ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                                        text: likeState == .dislike ? "Disliked" : "Dislike", prominent: likeState == .dislike)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(likeBusy)
+                        .help(likeState == .dislike ? "Remove dislike" : "Dislike on YouTube")
+                    }
+
                     Button {
-                        onToggleLike(.like, video.id)
+                        app.presentSaveSheet(video)
                     } label: {
-                        actionLabel(symbol: likeState == .like ? "hand.thumbsup.fill" : "hand.thumbsup",
-                                    text: likeState == .like ? "Liked" : "Like", prominent: likeState == .like)
+                        actionLabel(symbol: "text.badge.plus", text: isCurrentVideoSaved ? "Saved" : "Save", prominent: isCurrentVideoSaved)
                     }
                     .buttonStyle(.plain)
-                    .disabled(likeBusy)
-                    .help(likeState == .like ? "Remove like" : "Like on YouTube")
 
                     Button {
-                        onToggleLike(.dislike, video.id)
+                        app.copyLink(video, at: player.currentTime)
                     } label: {
-                        actionLabel(symbol: likeState == .dislike ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                                    text: likeState == .dislike ? "Disliked" : "Dislike", prominent: likeState == .dislike)
+                        actionLabel(symbol: "link", text: "Share", prominent: false)
                     }
                     .buttonStyle(.plain)
-                    .disabled(likeBusy)
-                    .help(likeState == .dislike ? "Remove dislike" : "Dislike on YouTube")
-                }
 
-                Button {
-                    app.presentSaveSheet(video)
-                } label: {
-                    actionLabel(symbol: "text.badge.plus", text: isCurrentVideoSaved ? "Saved" : "Save", prominent: isCurrentVideoSaved)
+                    DownloadMenuButton(video: video) {
+                        actionLabel(symbol: "arrow.down.circle", text: "Download", prominent: false)
+                    }
                 }
-                .buttonStyle(.plain)
-
-                Button {
-                    app.copyLink(video, at: player.currentTime)
-                } label: {
-                    actionLabel(symbol: "link", text: "Share", prominent: false)
+                Spacer(minLength: 0)
+                if player.isLive {
+                    Button {
+                        app.reload()
+                    } label: {
+                        actionLabel(symbol: "arrow.clockwise", text: "Reload", prominent: false)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-
-                Menu {
-                    DownloadMenuItems(video: video)
-                } label: {
-                    actionLabel(symbol: "arrow.down.circle", text: "Download", prominent: false)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-            Spacer(minLength: 0)
-            if player.isLive {
-                Button {
-                    app.reload()
-                } label: {
-                    actionLabel(symbol: "arrow.clockwise", text: "Reload", prominent: false)
-                }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -868,8 +933,13 @@ private struct WatchActionRow: View {
         .foregroundStyle(prominent ? Color.white : theme.textPrimary)
         .padding(.horizontal, 13)
         .padding(.vertical, 8)
-        .background(Capsule(style: .continuous).fill(prominent ? theme.accent : theme.chip))
-        .overlay(Capsule().strokeBorder(prominent ? Color.clear : theme.hairline, lineWidth: 1))
+        .glassSurface(
+            in: Capsule(style: .continuous),
+            tint: prominent ? theme.accent : nil,
+            interactive: true,
+            fallbackFill: prominent ? theme.accent : theme.chip,
+            fallbackStroke: prominent ? nil : theme.hairline
+        )
     }
 }
 
@@ -911,8 +981,9 @@ struct KeyMonitorView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(handler: handler) }
 
     func makeNSView(context: Context) -> NSView {
-        context.coordinator.install()
-        return NSView()
+        let view = NSView()
+        context.coordinator.install(in: view)
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
@@ -925,16 +996,18 @@ struct KeyMonitorView: NSViewRepresentable {
 
     final class Coordinator {
         var handler: @MainActor (NSEvent) -> Bool
+        private weak var view: NSView?
         private var monitor: Any?
 
         init(handler: @escaping @MainActor (NSEvent) -> Bool) {
             self.handler = handler
         }
 
-        func install() {
+        func install(in view: NSView) {
+            self.view = view
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
+                guard let self, let window = self.view?.window, event.window === window else { return event }
                 let handled = MainActor.assumeIsolated { self.handler(event) }
                 return handled ? nil : event
             }

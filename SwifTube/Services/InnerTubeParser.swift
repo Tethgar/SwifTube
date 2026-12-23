@@ -262,18 +262,36 @@ enum InnerTubeParser {
         }
         let channelName = parts.first { $0 != views && $0 != published } ?? ""
         let durationText = badge.flatMap { TimeFormat.parseDuration($0) != nil ? $0 : nil }
+        // Show tiles (podcasts/series) use their badge for episode count and
+        // their two metadata lines for the latest episode and channel. Surface
+        // that episode like the upstream player, pointing at the show playlist.
+        let showPlaylist: String? = t.pointer("/onSelectCommand/browseEndpoint/browseId")?.stringValue
+            .flatMap { $0.hasPrefix("VL") ? String($0.dropFirst(2)) : nil }
+            ?? t.pointer("/onSelectCommand/watchEndpoint/playlistId")?.stringValue
+                .flatMap { $0.hasPrefix("OL") ? $0 : nil }
+        let isShow = showPlaylist != nil
+        var finalTitle = title
+        var finalChannelName = JSONHelpers.oneLine(channelName)
+        var finalViews = views
+        if isShow, parts.count == 2, views == nil, published == nil {
+            let size = durationText == nil ? badge : nil
+            finalViews = [title, size].compactMap { $0 }.joined(separator: " • ")
+            finalTitle = parts[0]
+            finalChannelName = JSONHelpers.oneLine(parts[1])
+        }
         return VideoItem(
             id: id,
-            title: title,
-            channelName: JSONHelpers.oneLine(channelName),
+            title: finalTitle,
+            channelName: finalChannelName,
             channelID: channelID,
             thumbnail: thumbnail,
             durationText: durationText,
             durationSeconds: durationText.flatMap(TimeFormat.parseDuration),
-            viewsText: views,
+            viewsText: finalViews,
             publishedText: published,
             publishedTimestamp: published.flatMap { TimeFormat.parseRelativeTime($0) },
             isLive: isLive,
+            playlistID: showPlaylist,
             isMembersOnly: JSONHelpers.isMembersOnly(t)
         )
     }
@@ -737,6 +755,21 @@ enum InnerTubeParser {
         }
         if chapters.isEmpty { chapters = chaptersFromDescription(info.description) }
         info.chapters = chapters
+
+        var heatmap: [HeatMarker] = []
+        for list in r.findAll("macroMarkersListEntity") {
+            guard let markersList = list["markersList"],
+                  markersList["markerType"]?.stringValue == "MARKER_TYPE_HEATMAP" else { continue }
+            for marker in markersList["markers"]?.arrayValue ?? [] {
+                heatmap.append(HeatMarker(
+                    start: (marker["startMillis"]?.doubleValue ?? 0) / 1000,
+                    duration: (marker["durationMillis"]?.doubleValue ?? 0) / 1000,
+                    intensity: marker["intensityScoreNormalized"]?.doubleValue ?? 0
+                ))
+            }
+            break
+        }
+        info.heatmap = heatmap
 
         if let playlist = results.pointer("/playlist/playlist") {
             let page = collectItems(playlist["contents"] ?? .null)

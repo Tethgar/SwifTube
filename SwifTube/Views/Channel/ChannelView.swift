@@ -16,6 +16,7 @@ struct ChannelView: View {
     @State private var loading = true
     @State private var switchingTab = false
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var descriptionExpanded = false
 
@@ -50,9 +51,24 @@ struct ChannelView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
         .task(id: "\(channelID)|\(app.refreshID)") {
             await loadInitial()
         }
+    }
+
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, !loading, !switchingTab, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
     }
 
     // MARK: - Header
@@ -122,8 +138,13 @@ struct ChannelView: View {
                         .foregroundStyle(subscribed ? theme.textPrimary : Color.white)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 9)
-                        .background(Capsule(style: .continuous).fill(subscribed ? theme.elevated : theme.accent))
-                        .overlay(Capsule().strokeBorder(subscribed ? theme.border : Color.clear, lineWidth: 1))
+                        .glassSurface(
+                            in: Capsule(style: .continuous),
+                            tint: subscribed ? theme.neutralGlassTint : theme.accent,
+                            interactive: true,
+                            fallbackFill: subscribed ? theme.elevated : theme.accent,
+                            fallbackStroke: subscribed ? theme.border : nil
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -226,14 +247,11 @@ struct ChannelView: View {
                     }
                 }
                 if let continuation {
-                    HStack {
-                        Spacer()
-                        ProgressView().controlSize(.small).tint(theme.accent)
-                        Spacer()
+                    PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                        failedLoadMoreToken = nil
+                        Task { await loadMore(token: continuation) }
                     }
-                    .frame(height: 44)
                     .id(continuation)
-                    .onAppear { Task { await loadMore(token: continuation) } }
                 }
             }
         }
@@ -261,6 +279,7 @@ struct ChannelView: View {
         errorMessage = nil
         items = []
         continuation = nil
+        failedLoadMoreToken = nil
         tabs = []
         sortChips = []
         activeTabKind = ""
@@ -310,6 +329,7 @@ struct ChannelView: View {
         sortChips = page.sortChips
         items = page.page.items
         continuation = page.page.continuation
+        failedLoadMoreToken = nil
         if let id = items.compactMap(\.video).first?.channelID, info.id.isEmpty { info.id = id }
     }
 
@@ -322,6 +342,7 @@ struct ChannelView: View {
             let page = try await InnerTubeClient.shared.browseContinue(chip.token)
             items = page.items
             continuation = page.continuation
+            failedLoadMoreToken = nil
             sortChips = sortChips.map { var copy = $0; copy.selected = copy.title == chip.title; return copy }
         } catch {
             selectedSortTitle = previousTitle
@@ -342,8 +363,11 @@ struct ChannelView: View {
                 guard let video = item.video else { return true }
                 return !existing.contains(video.id)
             })
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more videos", style: .error)
         }
     }

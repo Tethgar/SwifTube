@@ -11,6 +11,7 @@ struct SearchResultsView: View {
     @State private var continuation: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var showFilters = false
 
@@ -39,9 +40,24 @@ struct SearchResultsView: View {
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
         .task(id: loadKey) {
             await load(reset: true)
         }
+    }
+
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, !loading, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
     }
 
     private var header: some View {
@@ -64,8 +80,10 @@ struct SearchResultsView: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 4)
                     .padding(.vertical, 2)
                 }
+                .softHorizontalScrollEdges()
                 Spacer(minLength: 8)
                 Button {
                     showFilters.toggle()
@@ -80,13 +98,18 @@ struct SearchResultsView: View {
                     .foregroundStyle(theme.textPrimary)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 8)
-                    .background(theme.chip, in: Capsule(style: .continuous))
-                    .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                    .glassSurface(
+                        in: Capsule(style: .continuous),
+                        interactive: true,
+                        fallbackFill: theme.chip,
+                        fallbackStroke: theme.hairline
+                    )
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showFilters, arrowEdge: .bottom) {
                     filtersPopover
                         .environment(\.theme, theme)
+                        .tint(theme.accent)
                         .preferredColorScheme(app.settings.resolvedColorScheme)
                 }
             }
@@ -126,16 +149,11 @@ struct SearchResultsView: View {
                     }
                 }
                 if let continuation {
-                    HStack {
-                        Spacer()
-                        ProgressView().controlSize(.small).tint(theme.accent)
-                        Spacer()
-                    }
-                    .frame(height: 44)
-                    .id(continuation)
-                    .onAppear {
+                    PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                        failedLoadMoreToken = nil
                         Task { await loadMore(token: continuation) }
                     }
+                    .id(continuation)
                 }
             }
         }
@@ -168,6 +186,7 @@ struct SearchResultsView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
+                .tint(theme.accent)
             }
 
             HStack(spacing: 12) {
@@ -182,6 +201,7 @@ struct SearchResultsView: View {
                         Text("This year").tag(5)
                     }
                     .labelsHidden()
+                    .tint(theme.accent)
                     .frame(width: 165)
                 }
                 VStack(alignment: .leading, spacing: 6) {
@@ -193,6 +213,7 @@ struct SearchResultsView: View {
                         Text("Over 20 minutes").tag(2)
                     }
                     .labelsHidden()
+                    .tint(theme.accent)
                     .frame(width: 165)
                 }
             }
@@ -222,10 +243,16 @@ struct SearchResultsView: View {
                 if isOn.wrappedValue { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)) }
                 Text(label).font(.system(size: 12.5, weight: .semibold))
             }
-            .foregroundStyle(isOn.wrappedValue ? theme.chipSelectedText : theme.textPrimary)
+            .foregroundStyle(isOn.wrappedValue ? theme.accent : theme.textPrimary)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
-            .background(Capsule().fill(isOn.wrappedValue ? theme.chipSelected : theme.chip))
+            .glassSurface(
+                in: Capsule(style: .continuous),
+                tint: isOn.wrappedValue ? theme.accent.opacity(0.2) : nil,
+                interactive: true,
+                fallbackFill: isOn.wrappedValue ? theme.accent.opacity(0.16) : theme.chip,
+                fallbackStroke: isOn.wrappedValue ? theme.accent.opacity(0.45) : nil
+            )
         }
         .buttonStyle(.plain)
     }
@@ -236,6 +263,7 @@ struct SearchResultsView: View {
             errorMessage = nil
             continuation = nil
             loadingMore = false
+            failedLoadMoreToken = nil
         }
         do {
             let page = try await InnerTubeClient.shared.search(query, filter: filter)
@@ -263,8 +291,11 @@ struct SearchResultsView: View {
                 return !existing.contains(video.id)
             }
             items.append(contentsOf: newItems)
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more results", style: .error)
         }
     }

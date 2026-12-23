@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         searchMenuController = SearchMenuController(app: appState)
         observeMainMenuChanges()
         DispatchQueue.main.async { [weak self] in
-            self?.installSearchMenu(attemptsRemaining: 20)
+            self?.installMenuBarItems(attemptsRemaining: 20)
         }
     }
 
@@ -40,40 +40,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleMainMenuChange(_ note: Notification) {
-        guard let menu = note.object as? NSMenu, menu === NSApp.mainMenu,
-              let controller = searchMenuController else { return }
-        if menu.items.contains(where: { $0 === controller.menuItem }) { return }
-        scheduleSearchMenuReinstall()
+        guard let menu = note.object as? NSMenu, menu === NSApp.mainMenu else { return }
+        scheduleMenuBarRefresh()
     }
 
-    private func scheduleSearchMenuReinstall() {
+    private func scheduleMenuBarRefresh() {
         reinstallWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.reinstallWorkItem = nil
-            self?.installSearchMenu(attemptsRemaining: 20)
+            self?.installMenuBarItems(attemptsRemaining: 20)
         }
         reinstallWorkItem = work
         DispatchQueue.main.async(execute: work)
     }
 
-    private func installSearchMenu(attemptsRemaining: Int) {
+    private func installMenuBarItems(attemptsRemaining: Int) {
         guard let controller = searchMenuController else { return }
         guard let mainMenu = NSApp.mainMenu else {
-            retryMenuInstall(attemptsRemaining: attemptsRemaining)
+            retryMenuBarInstall(attemptsRemaining: attemptsRemaining)
             return
+        }
+        // The Help menu is intentionally hidden from the menu bar.
+        if let helpIndex = mainMenu.items.firstIndex(where: { $0.title == "Help" }) {
+            mainMenu.removeItem(at: helpIndex)
         }
         if mainMenu.items.contains(where: { $0 === controller.menuItem }) { return }
         let titles = mainMenu.items.map(\.title)
-        let hasAppMenus = titles.contains { ["Edit", "View", "Navigate", "Window", "Help"].contains($0) }
-        let hasHelpMenu = titles.contains("Help")
-        guard (hasAppMenus && hasHelpMenu) || attemptsRemaining <= 0 else {
-            retryMenuInstall(attemptsRemaining: attemptsRemaining)
+        let hasAppMenus = titles.contains { ["Edit", "View", "Navigate", "Window"].contains($0) }
+        guard hasAppMenus || attemptsRemaining <= 0 else {
+            retryMenuBarInstall(attemptsRemaining: attemptsRemaining)
             return
         }
         let insertIndex: Int
-        if let helpIndex = titles.firstIndex(of: "Help") {
-            insertIndex = helpIndex
-        } else if let windowIndex = titles.firstIndex(of: "Window") {
+        if let windowIndex = titles.firstIndex(of: "Window") {
             insertIndex = windowIndex + 1
         } else {
             insertIndex = titles.count
@@ -81,10 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.insertItem(controller.menuItem, at: insertIndex)
     }
 
-    private func retryMenuInstall(attemptsRemaining: Int) {
+    private func retryMenuBarInstall(attemptsRemaining: Int) {
         guard attemptsRemaining > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.installSearchMenu(attemptsRemaining: attemptsRemaining - 1)
+            self?.installMenuBarItems(attemptsRemaining: attemptsRemaining - 1)
         }
     }
 }
@@ -127,6 +126,74 @@ struct MenuBarWindowRegistrar: View {
 enum AppWindowMetrics {
     static let minWidth: CGFloat = 540
     static let minHeight: CGFloat = 360
+    static let viewportCornerRadius: CGFloat = 17
+
+    /// Windowed light mode clips the viewport to match the native window mask;
+    /// windowed theater leaves corner rounding to the window itself. Native
+    /// full screen has no window mask at the top edge below the menu bar, so
+    /// theater mode needs rounded-black viewport corners there.
+    static func resolvedViewportCornerRadius(isDark: Bool, isTheater: Bool, isWindowFullScreen: Bool) -> CGFloat {
+        if isWindowFullScreen && isTheater { return viewportCornerRadius }
+        return (isDark || isTheater) ? 0 : viewportCornerRadius
+    }
+
+    /// Windowed mode keeps the traffic lights visible on the left side on
+    /// every tab while the sidebar is on screen. When the sidebar collapses
+    /// for video playback they hide, then reveal again while the pointer is
+    /// in the top title-bar band. In native full screen they stay visible on
+    /// Home with the sidebar and reveal on top-band hover elsewhere.
+    static func showsTitleBarControls(
+        isMinimalTitleBar: Bool,
+        isWindowFullScreen: Bool,
+        isTopAreaHovering: Bool,
+        isHomePage: Bool,
+        isSidebarVisible: Bool = true
+    ) -> Bool {
+        if isTopAreaHovering { return true }
+        if isWindowFullScreen { return isHomePage && isSidebarVisible }
+        return isSidebarVisible
+    }
+
+    /// In dark mode the gray traffic-light capsule is shown only while the
+    /// top tab-bar dropdown is hovered; on sidebar pages it stays clear.
+    /// Light mode keeps its white capsule in every state.
+    static func showsTrafficLightBackdrop(isDark: Bool, isTopAreaHovering: Bool) -> Bool {
+        !isDark || isTopAreaHovering
+    }
+
+    /// The root viewport behind a full-screen theater video must be black so
+    /// its antialiased corner clip cannot reveal a light rim around the video.
+    static func usesBlackViewportBackground(isDark: Bool, isTheater: Bool, isWindowFullScreen: Bool) -> Bool {
+        isDark || (isWindowFullScreen && isTheater)
+    }
+
+    // MARK: Traffic-light alignment
+
+    /// Width of the native titlebar controls container. The yellow
+    /// (miniaturize) button sits centered in a standard 32pt container at
+    /// x = 39 before the container is inset to match the traffic-light pill.
+    static let nativeTitlebarControlHeight: CGFloat = 32
+    static let nativeMiniaturizeButtonCenterX: CGFloat = 39
+    /// Yellow button x in the custom in-content full-screen traffic lights.
+    static let fullScreenMiniaturizeButtonCenterX: CGFloat = 44
+
+    /// Horizontal (and vertical) inset that moves the native titlebar
+    /// container from the default window edge so the traffic-light pill has
+    /// equal top and side padding.
+    static func titlebarControlInset(topBarHeight: CGFloat,
+                                     containerHeight: CGFloat = nativeTitlebarControlHeight) -> CGFloat {
+        max(0, topBarHeight / 2 - containerHeight / 2)
+    }
+
+    /// X center of the native/custom yellow traffic light in window
+    /// coordinates. The icons-only sidebar centers its icon column on this
+    /// axis so it sits vertically beneath the yellow traffic light.
+    static func trafficLightCenterX(for data: AppSettingsData,
+                                    isWindowFullScreen: Bool) -> CGFloat {
+        if isWindowFullScreen { return fullScreenMiniaturizeButtonCenterX }
+        return nativeMiniaturizeButtonCenterX
+            + titlebarControlInset(topBarHeight: TopBarView.chromeAnchorHeight(for: data))
+    }
 }
 
 @main
@@ -143,7 +210,7 @@ struct SwifTubeApp: App {
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1440, height: 900)
-        .commands { AppCommands(app: appDelegate.appState) }
+        .commands { AppCommands(app: appDelegate.appState, tracker: .shared) }
     }
 }
 
@@ -152,6 +219,8 @@ struct RootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isWindowFullScreen = false
     @State private var isTopAreaHovering = false
+    @State private var isMinimalSearchActive = false
+    @State private var minimalSearchFocusRequest = 0
 
     private var theme: Theme {
         Theme(colorScheme: colorScheme, accent: Color(hex: app.settings.data.accentHex), accentHex: app.settings.data.accentHex)
@@ -164,47 +233,68 @@ struct RootView: View {
         let resolvedTopBarHeight = TopBarView.resolvedHeight(for: app.settings.data)
         let isMinimalTitleBar = app.settings.data.isMinimalTitleBar
         let restBand = TopBarView.hoverRestBand(for: app.settings.data)
+        let searchKeepsTabStripVisible = isMinimalTitleBar && isMinimalSearchActive
+            && !app.isFullscreenPlayer && !app.tabs.isEmpty
         let revealedBand = TabStripVisibility.hoverRevealedBand(
             restBand: restBand,
             topBarHeight: resolvedTopBarHeight
-        )
+        ) + (searchKeepsTabStripVisible ? TopBarSearchControl.compactDropdownRevealHeight : 0)
         let isHomePage = app.route == .home
-        let isFullScreen = isWindowFullScreen || app.isFullscreenPlayer
-        let showsTitleBarControls = !isMinimalTitleBar
-            || (!isWindowFullScreen && (isTopAreaHovering || isHomePage))
+        let isDarkChrome = (app.settings.resolvedColorScheme ?? colorScheme) == .dark
+        let showsTrafficLightBackdrop = AppWindowMetrics.showsTrafficLightBackdrop(
+            isDark: isDarkChrome,
+            isTopAreaHovering: isTopAreaHovering
+        )
+        let showsTitleBarControls = !app.isFullscreenPlayer && AppWindowMetrics.showsTitleBarControls(
+            isMinimalTitleBar: isMinimalTitleBar,
+            isWindowFullScreen: isWindowFullScreen,
+            isTopAreaHovering: isTopAreaHovering,
+            isHomePage: isHomePage,
+            isSidebarVisible: app.sidebarVisible
+        )
         let showsTabStrip = TabStripVisibility.isVisible(
             tabCount: app.tabs.count,
-            isFullScreen: isFullScreen,
+            isFullScreen: app.isFullscreenPlayer,
             isPointerInTopBand: isTopAreaHovering,
             isHomePage: isHomePage
-        )
-        let reservesTabStripSpace = TabStripVisibility.reservesContentSpace(
-            isHomePage: isHomePage,
-            isFullScreen: isFullScreen
-        )
+        ) || searchKeepsTabStripVisible
         let tabStripLeadingInset = TabStripVisibility.leadingInset(
             sidebarWidth: SidebarLayout.width(for: app.settings.data)
         )
         // In light mode the white viewport rounds its corners over black in
         // full screen so it blends into a black menu bar; when windowed, the
         // corner backing matches the white window so no black wedges show.
-        // Theater mode lets the native window mask round the full-bleed video
-        // directly, avoiding a light antialias hairline at the top corners.
-        let cornerRadius: CGFloat = (theme.isDark || app.isWatchTheater) ? 0 : 17
+        // Windowed theater lets the native window mask round the full-bleed
+        // video directly, avoiding a light antialias hairline at the top
+        // corners. In full-screen theater the root viewport stays rounded, but
+        // its backing must be black: a white background inside the clip bleeds
+        // through the antialiased corners as a visible light rim around the
+        // black video.
+        let isFullScreenTheater = isWindowFullScreen && app.isWatchTheater
+        let viewportBackground: Color = AppWindowMetrics.usesBlackViewportBackground(
+            isDark: theme.isDark,
+            isTheater: app.isWatchTheater,
+            isWindowFullScreen: isWindowFullScreen
+        ) ? .black : theme.background
+        let cornerRadius = AppWindowMetrics.resolvedViewportCornerRadius(
+            isDark: theme.isDark,
+            isTheater: app.isWatchTheater,
+            isWindowFullScreen: isWindowFullScreen
+        )
         let cornerBacking: Color = theme.isDark || isWindowFullScreen ? .black : .white
         ZStack(alignment: .bottom) {
             HStack(spacing: 0) {
                 if app.sidebarVisible {
-                    SidebarView()
+                    SidebarView(isWindowFullScreen: isWindowFullScreen)
                         .transition(.move(edge: .leading).combined(with: .opacity))
+                        .zIndex(2)
                 }
                 VStack(spacing: 0) {
-                    TopBarView(app: app)
-                    routeContent
+                    TopBarView()
+                    routeContent(isFullScreenTheater: isFullScreenTheater)
                         .id(app.activeTabID)
-                        .padding(.top, reservesTabStripSpace ? TabStripVisibility.height : 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(theme.background)
+                        .background(viewportBackground)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -220,14 +310,29 @@ struct RootView: View {
         // auto-collapse animation on video tabs cannot slide the tabs around.
         .overlay(alignment: .topLeading) {
             if showsTabStrip {
-                TabStripView()
+                TabStripView(searchFocusRequest: minimalSearchFocusRequest, onSearchActivityChange: { active in
+                    if isMinimalSearchActive != active { isMinimalSearchActive = active }
+                    if !active, minimalSearchFocusRequest != 0 { minimalSearchFocusRequest = 0 }
+                })
                     .padding(.leading, tabStripLeadingInset)
                     .padding(.top, resolvedTopBarHeight)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(20)
             }
         }
-        .background(theme.background)
+        // In native full screen the system title-bar helper is kept out of the
+        // way and traffic lights are drawn in the content layer instead, so
+        // they never intercept the tab strip and follow the same Home/hover
+        // visibility as the tabs.
+        .overlay(alignment: .topLeading) {
+            if isWindowFullScreen, !app.isFullscreenPlayer, showsTitleBarControls {
+                FullScreenTrafficLights(showsBackdrop: showsTrafficLightBackdrop)
+                    .environment(app)
+                    .transition(.opacity)
+                    .zIndex(25)
+            }
+        }
+        .background(viewportBackground)
         .clipShape(
             UnevenRoundedRectangle(
                 topLeadingRadius: cornerRadius,
@@ -243,12 +348,13 @@ struct RootView: View {
         // outermost layout modifier, otherwise the top bar gets clipped.
         .ignoresSafeArea(edges: .top)
         .environment(\.theme, theme)
+        .tint(theme.accent)
         .preferredColorScheme(app.settings.resolvedColorScheme)
         .background(
             TopAreaHoverMonitor(
                 restBand: restBand,
                 revealedBand: revealedBand,
-                isEnabled: !isWindowFullScreen && !app.tabs.isEmpty,
+                isEnabled: !app.isFullscreenPlayer && !app.tabs.isEmpty,
                 hovering: $isTopAreaHovering
             )
         )
@@ -261,47 +367,96 @@ struct RootView: View {
                 }
             }
         )
+        .background(
+            MiniPlayerExpandScrollMonitor(
+                isEnabled: app.isMiniPlayerActive && !app.route.isWatchRoute
+                    && !app.route.isShortsRoute && !app.isFullscreenPlayer,
+                onExpand: { app.expandMiniPlayer() }
+            )
+        )
         .background(WindowConfigurator(windowTitle: Branding.displayName(for: app.settings.data),
-                                       isDark: (app.settings.resolvedColorScheme ?? colorScheme) == .dark,
+                                       isDark: isDarkChrome,
                                        topBarHeight: topBarHeight,
-                                       showsTitleBarControls: showsTitleBarControls))
+                                       showsTitleBarControls: showsTitleBarControls,
+                                       showsTrafficLightBackdrop: showsTrafficLightBackdrop))
+        .background(WindowAccessor { window in
+            app.attachWindow(window)
+            if let window {
+                let fullScreen = window.styleMask.contains(.fullScreen)
+                if fullScreen != isWindowFullScreen {
+                    DispatchQueue.main.async {
+                        isWindowFullScreen = fullScreen
+                    }
+                }
+            }
+        })
         .animation(.easeInOut(duration: 0.2), value: app.sidebarVisible)
         .animation(.easeInOut(duration: 0.2), value: app.isMiniPlayerActive)
         .onAppear {
             Branding.apply(app.settings.data)
-            let window = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && $0.styleMask.contains(.titled) }
-            isWindowFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+            isWindowFullScreen = app.hostWindow?.styleMask.contains(.fullScreen) ?? false
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
             isWindowFullScreen = true
             isTopAreaHovering = false
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
             isWindowFullScreen = false
             isTopAreaHovering = false
         }
+        .onChange(of: app.settings.data.isMinimalTitleBar) { _, _ in
+            isMinimalSearchActive = false
+            minimalSearchFocusRequest = 0
+        }
+        .onChange(of: app.isFullscreenPlayer) { _, _ in
+            isMinimalSearchActive = false
+            minimalSearchFocusRequest = 0
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { note in
+            guard isMinimalTitleBar,
+                  let window = note.object as? NSWindow,
+                  window === app.hostWindow else { return }
+            // Keyboard focus search must work even while the minimal tab strip
+            // is hidden; mount it first and forward a one-shot open request.
+            isMinimalSearchActive = true
+            minimalSearchFocusRequest &+= 1
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             isTopAreaHovering = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
+            let fullScreen = window.styleMask.contains(.fullScreen)
+            if fullScreen != isWindowFullScreen { isWindowFullScreen = fullScreen }
+            app.player.activate()
         }
         .onChange(of: app.settings.data.isMinimalTitleBar) { _, _ in
             isTopAreaHovering = false
         }
         .onChange(of: app.settings.data.brandingMode) { _, _ in Branding.apply(app.settings.data) }
         .onChange(of: app.settings.data.appIcon) { _, _ in Branding.apply(app.settings.data) }
+        .onChange(of: app.settings.data.preferHDR) { _, _ in app.player.refreshHDRPlaybackMode() }
         .sheet(item: $bindableApp.saveSheetVideo) { video in
             SaveToPlaylistSheet(video: video)
                 .environment(app)
                 .environment(\.theme, theme)
+                .tint(theme.accent)
                 .preferredColorScheme(app.settings.resolvedColorScheme)
         }
         .sheet(isPresented: Binding(
-            get: { app.account.isSignInPresented },
-            set: { presented in if !presented { app.account.dismissSignIn() } }
+            get: { app.isSignInPresented },
+            set: { presented in if !presented { app.dismissSignIn() } }
         )) {
             SignInSheet()
                 .environment(app)
                 .environment(\.theme, theme)
+                .tint(theme.accent)
                 .preferredColorScheme(app.settings.resolvedColorScheme)
+        }
+        .onChange(of: app.account.isSignInPresented) { _, presented in
+            if !presented, app.isSignInPresented { app.isSignInPresented = false }
         }
         .overlay {
             if app.isFullscreenPlayer {
@@ -339,7 +494,7 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private var routeContent: some View {
+    private func routeContent(isFullScreenTheater: Bool) -> some View {
         switch app.route {
         case .home:
             HomeView()
@@ -360,7 +515,12 @@ struct RootView: View {
         case .settings(let section):
             SettingsView(initialSection: section)
         case .watch(let videoID, let playlistID, let start):
-            WatchView(videoID: videoID, playlistID: playlistID, startAt: start)
+            WatchView(
+                videoID: videoID,
+                playlistID: playlistID,
+                startAt: start,
+                isFullScreenTheater: isFullScreenTheater
+            )
         case .channel(let channelID):
             ChannelView(channelID: channelID)
         case .remotePlaylist(let playlistID):
@@ -387,9 +547,15 @@ struct ToastView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
-        .background(theme.card, in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(theme.border, lineWidth: 1))
-        .shadow(color: theme.shadow, radius: 18, y: 6)
+        .glassSurface(
+            in: Capsule(style: .continuous),
+            interactive: false,
+            fallbackFill: theme.card,
+            fallbackStroke: theme.border,
+            fallbackShadow: theme.shadow,
+            fallbackShadowRadius: 18,
+            fallbackShadowY: 6
+        )
         .allowsHitTesting(false)
     }
 
@@ -418,13 +584,15 @@ struct WindowConfigurator: NSViewRepresentable {
     var isDark = true
     var topBarHeight: CGFloat = TopBarView.height
     var showsTitleBarControls = true
+    var showsTrafficLightBackdrop = true
 
     func makeNSView(context: Context) -> NSView {
         let view = WindowConfiguratorView(
             title: windowTitle,
             isDark: isDark,
             topBarHeight: topBarHeight,
-            showsTitleBarControls: showsTitleBarControls
+            showsTitleBarControls: showsTitleBarControls,
+            showsTrafficLightBackdrop: showsTrafficLightBackdrop
         )
         DispatchQueue.main.async { view.configureWindow(animated: false) }
         return view
@@ -436,7 +604,8 @@ struct WindowConfigurator: NSViewRepresentable {
             title: windowTitle,
             isDark: isDark,
             topBarHeight: topBarHeight,
-            showsTitleBarControls: showsTitleBarControls
+            showsTitleBarControls: showsTitleBarControls,
+            showsTrafficLightBackdrop: showsTrafficLightBackdrop
         )
     }
 
@@ -445,17 +614,20 @@ struct WindowConfigurator: NSViewRepresentable {
         private var isDark: Bool
         private var topBarHeight: CGFloat
         private var showsTitleBarControls: Bool
+        private var showsTrafficLightBackdrop: Bool
         private var appliedChromeVisibility: Bool?
         private var hideWorkItem: DispatchWorkItem?
         private var chromeAnimationGeneration = 0
         private weak var capsuleView: TitlebarCapsuleView?
         private var layoutObservers: [NSObjectProtocol] = []
 
-        init(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool) {
+        init(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
+             showsTrafficLightBackdrop: Bool) {
             self.title = title
             self.isDark = isDark
             self.topBarHeight = topBarHeight
             self.showsTitleBarControls = showsTitleBarControls
+            self.showsTrafficLightBackdrop = showsTrafficLightBackdrop
             super.init(frame: .zero)
         }
 
@@ -471,11 +643,13 @@ struct WindowConfigurator: NSViewRepresentable {
             layoutObservers.forEach(NotificationCenter.default.removeObserver)
         }
 
-        func update(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool) {
+        func update(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
+                    showsTrafficLightBackdrop: Bool) {
             self.title = title
             self.isDark = isDark
             self.topBarHeight = topBarHeight
             self.showsTitleBarControls = showsTitleBarControls
+            self.showsTrafficLightBackdrop = showsTrafficLightBackdrop
             configureWindow(animated: true)
         }
 
@@ -493,16 +667,36 @@ struct WindowConfigurator: NSViewRepresentable {
             window.backgroundColor = isDark ? .black : .white
             window.tabbingMode = .disallowed
 
+            let nativeChromeVisible = showsTitleBarControls && !window.styleMask.contains(.fullScreen)
+            applyTitlebarHelperVisibility(nativeChromeVisible)
+
             guard let titlebarView = titlebarView(in: window) else { return }
-            installCapsule(in: titlebarView, window: window)
+            installCapsule(in: titlebarView, window: window, showsBackdrop: showsTrafficLightBackdrop)
             positionTitlebarControls()
 
-            if appliedChromeVisibility != showsTitleBarControls {
+            if appliedChromeVisibility != nativeChromeVisible {
                 let hadState = appliedChromeVisibility != nil
-                appliedChromeVisibility = showsTitleBarControls
-                setChromeVisible(showsTitleBarControls, animated: animated && hadState)
+                appliedChromeVisibility = nativeChromeVisible
+                setChromeVisible(nativeChromeVisible, animated: animated && hadState)
             } else {
                 reassertChromeVisibility()
+            }
+        }
+
+        /// In native full screen AppKit hosts the native traffic lights in a
+        /// separate toolbar window. Keep that title-bar helper fully invisible
+        /// and click-through there: the content layer draws its own traffic
+        /// lights so they cannot cover or intercept the tab strip.
+        private func applyTitlebarHelperVisibility(_ visible: Bool) {
+            guard let window,
+                  let buttonWindow = window.standardWindowButton(.closeButton)?.window,
+                  buttonWindow !== window else { return }
+            let alpha: CGFloat = visible ? 1 : 0
+            if abs(buttonWindow.alphaValue - alpha) > 0.001 {
+                buttonWindow.alphaValue = alpha
+            }
+            if buttonWindow.ignoresMouseEvents != !visible {
+                buttonWindow.ignoresMouseEvents = !visible
             }
         }
 
@@ -510,8 +704,15 @@ struct WindowConfigurator: NSViewRepresentable {
             guard let window,
                   let titlebarView = titlebarView(in: window),
                   let container = titlebarView.superview else { return }
-            if showsTitleBarControls {
-                if container.isHidden { setChromeVisible(true, animated: false) }
+            let nativeChromeVisible = showsTitleBarControls && !window.styleMask.contains(.fullScreen)
+            // AppKit moves the controls into a helper window while full screen.
+            // Exiting full screen must restore that helper *and* reset the
+            // titlebar container's layer state even when SwiftUI sees unchanged
+            // window-configuration props and does not call updateNSView.
+            applyTitlebarHelperVisibility(nativeChromeVisible)
+            appliedChromeVisibility = nativeChromeVisible
+            if nativeChromeVisible {
+                setChromeVisible(true, animated: false)
             } else if hideWorkItem == nil, !container.isHidden {
                 setChromeVisible(false, animated: false)
             }
@@ -537,6 +738,15 @@ struct WindowConfigurator: NSViewRepresentable {
                         self?.positionTitlebarControls()
                         self?.reassertChromeVisibility()
                     }
+                    if name == NSWindow.didExitFullScreenNotification || name == NSWindow.didEnterFullScreenNotification {
+                        // AppKit finishes moving the titlebar controls between
+                        // windows slightly after the transition notification;
+                        // re-check once the animation has settled.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                            self?.positionTitlebarControls()
+                            self?.reassertChromeVisibility()
+                        }
+                    }
                 }
                 layoutObservers.append(token)
             }
@@ -547,17 +757,35 @@ struct WindowConfigurator: NSViewRepresentable {
                   let titlebarView = titlebarView(in: window),
                   let container = titlebarView.superview else { return }
             let containerHeight = container.frame.height > 0 ? container.frame.height : 32
-            // Center the native traffic lights on the same axis as the top-bar
-            // buttons instead of leaving them in the shallow native titlebar.
-            let topInset = max(0, topBarHeight / 2 - containerHeight / 2)
-            let targetY = window.frame.height - topInset - containerHeight
+            let helperWindow = container.window
+            let isFullScreenHelper = helperWindow != nil && helperWindow !== window
+            let targetX: CGFloat
+            let targetY: CGFloat
+            if isFullScreenHelper, let helperWindow {
+                // In native full screen AppKit moves the titlebar controls to
+                // a separate 32pt helper window. Its coordinate space starts
+                // at zero, so positioning against the main window's height
+                // would push the traffic lights far above the visible helper.
+                targetX = 0
+                targetY = max(0, helperWindow.frame.height - containerHeight)
+            } else {
+                // Center the native traffic lights on the same axis as the
+                // top-bar buttons instead of leaving them in the shallow
+                // native titlebar.
+                let topInset = AppWindowMetrics.titlebarControlInset(
+                    topBarHeight: topBarHeight,
+                    containerHeight: containerHeight
+                )
+                targetX = topInset
+                targetY = window.frame.height - topInset - containerHeight
+            }
             if abs(container.frame.origin.y - targetY) > 0.5 {
                 container.frame.origin.y = targetY
             }
             // Match the left margin to the vertical inset so the traffic-light
             // pill has equal top and side padding.
-            if abs(container.frame.origin.x - topInset) > 0.5 {
-                container.frame.origin.x = topInset
+            if abs(container.frame.origin.x - targetX) > 0.5 {
+                container.frame.origin.x = targetX
             }
         }
 
@@ -594,9 +822,11 @@ struct WindowConfigurator: NSViewRepresentable {
                     startOpacity = presentation?.opacity ?? 1
                 }
                 container.isHidden = false
+                container.alphaValue = 1
                 for button in buttons {
                     button.isHidden = false
                     button.isEnabled = true
+                    button.alphaValue = 1
                 }
                 layer.transform = CATransform3DIdentity
                 layer.opacity = 1
@@ -658,7 +888,7 @@ struct WindowConfigurator: NSViewRepresentable {
             window.standardWindowButton(.closeButton)?.superview
         }
 
-        private func installCapsule(in titlebarView: NSView, window: NSWindow) {
+        private func installCapsule(in titlebarView: NSView, window: NSWindow, showsBackdrop: Bool) {
             let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
                 .compactMap { window.standardWindowButton($0) }
             let union = buttons.reduce(NSRect.null) { $0.union($1.frame) }
@@ -666,12 +896,12 @@ struct WindowConfigurator: NSViewRepresentable {
 
             if let capsule = capsuleView, capsule.superview === titlebarView {
                 capsule.frame = frame
-                capsule.apply(isDark: isDark)
+                capsule.apply(isDark: isDark, showsBackdrop: showsBackdrop)
                 return
             }
 
             let capsule = TitlebarCapsuleView(frame: frame)
-            capsule.apply(isDark: isDark)
+            capsule.apply(isDark: isDark, showsBackdrop: showsBackdrop)
             if let closeButton = buttons.first {
                 titlebarView.addSubview(capsule, positioned: .below, relativeTo: closeButton)
             } else {
@@ -687,6 +917,10 @@ struct WindowConfigurator: NSViewRepresentable {
 /// reveal the tab strip. Once revealed, a taller band keeps it visible while
 /// the pointer travels down onto the strip itself.
 struct TopAreaHoverMonitor: NSViewRepresentable {
+    /// Grace period for the pointer to move from the top strip down onto a
+    /// search suggestion or other revealed chrome before it hides again.
+    static let hideDelay: TimeInterval = 0.35
+
     let restBand: CGFloat
     let revealedBand: CGFloat
     let isEnabled: Bool
@@ -697,7 +931,7 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
         view.onExit = { [weak coordinator = context.coordinator] in
-            coordinator?.report(false)
+            coordinator?.pointerExited()
         }
         context.coordinator.attach(to: view)
         return view
@@ -707,7 +941,7 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         let wasEnabled = context.coordinator.parent.isEnabled
         context.coordinator.parent = self
         if !isEnabled {
-            context.coordinator.report(false)
+            context.coordinator.hideImmediately()
         } else if !wasEnabled {
             context.coordinator.recheckPointer()
         }
@@ -751,6 +985,7 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         private var isRevealed = false
         private weak var view: MonitorView?
         private var monitor: Any?
+        private var hideWorkItem: DispatchWorkItem?
 
         init(parent: TopAreaHoverMonitor) {
             self.parent = parent
@@ -767,17 +1002,49 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         }
 
         func detach() {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
         }
 
         private func handle(_ event: NSEvent) {
-            guard let view, let window = view.window, event.window === window else { return }
+            guard let view, let window = view.window else { return }
             guard parent.isEnabled else {
+                hideImmediately()
+                return
+            }
+            if event.window === window {
+                report(insideTopBand(event.locationInWindow, in: window))
+                return
+            }
+            // In native full screen the system can route pointer events near
+            // the top through its separate title-bar helper window instead of
+            // the content window. Evaluate from the actual screen pointer.
+            guard window.styleMask.contains(.fullScreen) else { return }
+            evaluateFullScreenPointer(in: window)
+        }
+
+        /// A tracking-area exit can also fire when the pointer moves onto the
+        /// full-screen title-bar window over the content. Check the real screen
+        /// position before hiding the revealed chrome.
+        func pointerExited() {
+            guard let view, let window = view.window,
+                  window.styleMask.contains(.fullScreen) else {
                 report(false)
                 return
             }
-            report(insideTopBand(event.locationInWindow, in: window))
+            evaluateFullScreenPointer(in: window)
+        }
+
+        private func evaluateFullScreenPointer(in window: NSWindow) {
+            let location = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            guard location.x >= 0, location.y >= 0,
+                  location.x <= window.frame.width, location.y <= window.frame.height else {
+                report(false)
+                return
+            }
+            report(insideTopBand(location, in: window))
         }
 
         /// Re-evaluates the pointer when hover tracking turns on (for example
@@ -805,11 +1072,41 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         }
 
         func report(_ reveal: Bool) {
-            let value = parent.isEnabled && reveal
-            isRevealed = value
-            guard value != parent.hovering else { return }
+            guard parent.isEnabled else {
+                hideImmediately()
+                return
+            }
+            if reveal {
+                hideWorkItem?.cancel()
+                hideWorkItem = nil
+                isRevealed = true
+                guard !parent.hovering else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    parent.hovering = true
+                }
+                return
+            }
+            guard isRevealed || parent.hovering else { return }
+            guard hideWorkItem == nil else { return }
+            let work = DispatchWorkItem { [weak self] in
+                self?.hideAfterDelay()
+            }
+            hideWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + TopAreaHoverMonitor.hideDelay, execute: work)
+        }
+
+        func hideImmediately() {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            hideAfterDelay()
+        }
+
+        private func hideAfterDelay() {
+            hideWorkItem = nil
+            isRevealed = false
+            guard parent.hovering else { return }
             withAnimation(.easeOut(duration: 0.18)) {
-                parent.hovering = value
+                parent.hovering = false
             }
         }
 
@@ -838,85 +1135,169 @@ private final class TitlebarCapsuleView: NSView {
         layer?.cornerRadius = bounds.height / 2
     }
 
-    func apply(isDark: Bool) {
+    func apply(isDark: Bool, showsBackdrop: Bool) {
         layer?.cornerRadius = bounds.height / 2
-        if isDark {
-            // Keep the traffic lights directly on the dark chrome without a
-            // visible gray capsule/outline around them.
+        guard showsBackdrop else {
             layer?.backgroundColor = NSColor.clear.cgColor
             layer?.shadowColor = NSColor.clear.cgColor
             layer?.shadowOpacity = 0
             layer?.shadowRadius = 0
-        } else {
-            let fill = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
-            layer?.backgroundColor = fill.cgColor
-            layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = 0.18
-            layer?.shadowRadius = 7
-            layer?.shadowOffset = .zero
+            return
         }
+        let fill = isDark
+            ? NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 0.92)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.92)
+        layer?.backgroundColor = fill.cgColor
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = isDark ? 0.55 : 0.18
+        layer?.shadowRadius = 7
+        layer?.shadowOffset = .zero
+    }
+}
+
+/// Content-layer traffic lights used in native full screen. AppKit's
+/// full-screen title-bar helper would sit over the tab strip, so these render
+/// in the same layer as the rest of the chrome and act on the hosting window.
+private struct FullScreenTrafficLights: View {
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    let showsBackdrop: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            FullScreenTrafficLightButton(
+                color: Color(hex: 0xFF5F57),
+                symbol: "xmark",
+                help: "Close",
+                showSymbol: hovering
+            ) {
+                app.hostWindow?.performClose(nil)
+            }
+            FullScreenTrafficLightButton(
+                color: Color(hex: 0xFEBC2E),
+                symbol: "minus",
+                help: "Minimize",
+                showSymbol: hovering
+            ) {
+                app.hostWindow?.miniaturize(nil)
+            }
+            FullScreenTrafficLightButton(
+                color: Color(hex: 0x28C840),
+                symbol: "plus",
+                help: "Exit Full Screen",
+                showSymbol: hovering
+            ) {
+                app.hostWindow?.toggleFullScreen(nil)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .background(
+            Capsule(style: .continuous)
+                .fill(showsBackdrop
+                    ? (theme.isDark
+                        ? Color(.sRGB, red: 0.13, green: 0.13, blue: 0.15, opacity: 0.92)
+                        : Color.white.opacity(0.92))
+                    : Color.clear)
+                .shadow(color: showsBackdrop ? .black.opacity(theme.isDark ? 0.55 : 0.18) : .clear, radius: 7)
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Window controls")
+    }
+}
+
+private struct FullScreenTrafficLightButton: View {
+    let color: Color
+    let symbol: String
+    let help: String
+    let showSymbol: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(color)
+                .frame(width: 13, height: 13)
+                .overlay(
+                    Circle().strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5)
+                )
+                .overlay {
+                    if showSymbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 7, weight: .black))
+                            .foregroundStyle(Color.black.opacity(0.55))
+                    }
+                }
+                .frame(width: 14, height: 14)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 
 struct AppCommands: Commands {
     let app: AppState
+    let tracker: ActiveWindowTracker
 
     var body: some Commands {
+        let target = tracker.target ?? app
         CommandGroup(replacing: .newItem) {
-            Button("New Tab") { app.newTab() }
+            Button("New Tab") { commandApp.newTab() }
                 .keyboardShortcut("t", modifiers: .command)
-        }
-        CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { app.goRoot(.settings(.general)) }
-                .keyboardShortcut(",", modifiers: .command)
-        }
-        CommandMenu("Navigate") {
-            Button("Search YouTube") { NotificationCenter.default.post(name: .focusSearch, object: nil) }
-                .keyboardShortcut("f", modifiers: .command)
             Divider()
-            Button("Back") { app.back() }
-                .keyboardShortcut("[", modifiers: .command)
-                .disabled(!app.canGoBack)
-            Button("Forward") { app.forward() }
-                .keyboardShortcut("]", modifiers: .command)
-                .disabled(!app.canGoForward)
-            Divider()
-            Button("Home") { app.goRoot(.home) }
-                .keyboardShortcut("h", modifiers: [.command, .shift])
-            Button("Subscriptions") { app.goRoot(.subscriptions) }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-            Button("History") { app.goRoot(.history) }
-            Button("Playlists") { app.goRoot(.playlists) }
-            Button("Downloads") { app.goRoot(.downloads) }
-            Divider()
-            Button("Reload") { app.reload() }
-                .keyboardShortcut("r", modifiers: .command)
-        }
-        CommandMenu("Tabs") {
-            Button(app.tabs.count > 1 ? "Close Tab" : "Close Window") { app.closeActiveTabOrWindow() }
+            Button(target.tabs.count > 1 ? "Close Tab" : "Close Window") { commandApp.closeActiveTabOrWindow() }
                 .keyboardShortcut("w", modifiers: .command)
             Divider()
-            Button("Next Tab") { app.cycleTab(by: 1) }
+            Button("Next Tab") { commandApp.cycleTab(by: 1) }
                 .keyboardShortcut(.tab, modifiers: .control)
-                .disabled(app.tabs.count < 2)
-            Button("Previous Tab") { app.cycleTab(by: -1) }
+                .disabled(target.tabs.count < 2)
+            Button("Previous Tab") { commandApp.cycleTab(by: -1) }
                 .keyboardShortcut(.tab, modifiers: [.control, .shift])
-                .disabled(app.tabs.count < 2)
+                .disabled(target.tabs.count < 2)
             Divider()
-            ForEach(Array(app.tabs.prefix(9).enumerated()), id: \.element.id) { index, tab in
-                Button("Show Tab \(index + 1)") { app.selectTab(number: index + 1) }
+            ForEach(Array(target.tabs.prefix(9).enumerated()), id: \.element.id) { index, tab in
+                Button("Show Tab \(index + 1)") { commandApp.selectTab(number: index + 1) }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
             }
         }
-        CommandGroup(replacing: .help) {
-            Button("\(Branding.displayName(for: app.settings.data)) Help") {
-                if let url = URL(string: "https://github.com/Tethgar/Stream-Tube-Desktop") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") { commandApp.goRoot(.settings(.general)) }
+                .keyboardShortcut(",", modifiers: .command)
         }
+        CommandMenu("Navigate") {
+            Button("Search YouTube") {
+                NotificationCenter.default.post(name: .focusSearch, object: commandApp.hostWindow)
+            }
+                .keyboardShortcut("f", modifiers: .command)
+            Divider()
+            Button("Back") { commandApp.back() }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!target.canGoBack)
+            Button("Forward") { commandApp.forward() }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!target.canGoForward)
+            Divider()
+            Button("Home") { commandApp.goRoot(.home) }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+            Button("Subscriptions") { commandApp.goRoot(.subscriptions) }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+            Button("History") { commandApp.goRoot(.history) }
+            Button("Playlists") { commandApp.goRoot(.playlists) }
+            Button("Downloads") { commandApp.goRoot(.downloads) }
+            Divider()
+            Button("Reload") { commandApp.reload() }
+                .keyboardShortcut("r", modifiers: .command)
+        }
+        CommandGroup(replacing: .help) {}
         CommandGroup(after: .toolbar) {
-            Button("Toggle Sidebar") { app.toggleSidebar() }
+            Button("Toggle Sidebar") { commandApp.toggleSidebar() }
                 .keyboardShortcut("s", modifiers: [.command, .option])
             Divider()
             Toggle("Minimal Title Bar", isOn: minimalTitleBarBinding)
@@ -928,6 +1309,10 @@ struct AppCommands: Commands {
             Divider()
             Toggle("Sidebar Icons Only", isOn: settingBinding(\.sidebarIconsOnly))
         }
+    }
+
+    private var commandApp: AppState {
+        AppState.commandTarget(fallback: app)
     }
 
     private var minimalTitleBarBinding: Binding<Bool> {

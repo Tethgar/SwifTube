@@ -18,8 +18,8 @@ struct VideoCard: View {
         }
     }
 
-    private func openInNewTab() {
-        app.openVideoInNewTab(video, playlistID: playlistID ?? video.playlistID)
+    private func openFromMiddleClick() {
+        app.openVideoFromMiddleClick(video, playlistID: playlistID ?? video.playlistID)
     }
 
     var body: some View {
@@ -47,7 +47,7 @@ struct VideoCard: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .onMiddleClick { openInNewTab() }
+            .onMiddleClick { openFromMiddleClick() }
             .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
             HStack(alignment: .top, spacing: 10) {
@@ -74,7 +74,7 @@ struct VideoCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.plain)
-                    .onMiddleClick { openInNewTab() }
+                    .onMiddleClick { openFromMiddleClick() }
                     .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
                     if !video.channelName.isEmpty {
@@ -130,8 +130,8 @@ struct VideoRow: View {
         }
     }
 
-    private func openInNewTab() {
-        app.openVideoInNewTab(video, playlistID: playlistID ?? video.playlistID)
+    private func openFromMiddleClick() {
+        app.openVideoFromMiddleClick(video, playlistID: playlistID ?? video.playlistID)
     }
 
     private var thumbnailButton: some View {
@@ -154,7 +154,7 @@ struct VideoRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .onMiddleClick { openInNewTab() }
+        .onMiddleClick { openFromMiddleClick() }
     }
 
     private var textColumn: some View {
@@ -171,7 +171,7 @@ struct VideoRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .buttonStyle(.plain)
-            .onMiddleClick { openInNewTab() }
+            .onMiddleClick { openFromMiddleClick() }
             .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
 
             if style == .search {
@@ -342,6 +342,69 @@ struct DownloadMenuItems: View {
                 Text(quality == defaultQuality ? "\(quality.rawValue) (default)" : quality.rawValue)
             }
         }
+    }
+}
+
+/// Glass-friendly download options button. SwiftUI `Menu` labels drop
+/// background/glass styling on macOS, so the action pill stays a normal
+/// Button and presents the quality choices in a popover.
+struct DownloadMenuButton<Label: View>: View {
+    let video: VideoItem
+    @ViewBuilder var label: () -> Label
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var showingOptions = false
+
+    var body: some View {
+        Button {
+            showingOptions.toggle()
+        } label: {
+            label()
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                let defaultQuality = DownloadQuality(rawValue: app.settings.data.downloadQuality) ?? .best
+                option("Download · \(defaultQuality.rawValue)", symbol: "arrow.down.circle.fill", accented: true) {
+                    app.startDownload(video: video, quality: defaultQuality)
+                }
+                Divider()
+                ForEach(DownloadQuality.allCases) { quality in
+                    option(quality == defaultQuality ? "\(quality.rawValue) (default)" : quality.rawValue, symbol: nil) {
+                        app.startDownload(video: video, quality: quality)
+                    }
+                }
+            }
+            .padding(6)
+            .frame(minWidth: 220)
+            .environment(app)
+            .environment(\.theme, theme)
+            .tint(theme.accent)
+            .preferredColorScheme(app.settings.resolvedColorScheme)
+        }
+    }
+
+    private func option(_ title: String, symbol: String?, accented: Bool = false,
+                        action: @escaping () -> Void) -> some View {
+        Button {
+            showingOptions = false
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                if let symbol {
+                    Image(systemName: symbol).frame(width: 16)
+                }
+                Text(title)
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 13, weight: accented ? .semibold : .medium))
+            .foregroundStyle(accented ? theme.accent : theme.textPrimary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(theme: theme, radius: 6, horizontalPadding: 0, verticalPadding: 0,
+                                      hoverFill: theme.accent.opacity(0.18)))
     }
 }
 

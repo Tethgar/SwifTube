@@ -24,6 +24,9 @@ targets:
     platform: macOS
     sources:
       - path: SwifTube
+    dependencies:
+      - target: SwifTubeSafariExtension
+        embed: true
     info:
       path: SwifTube/Info.plist
       properties:
@@ -40,6 +43,7 @@ targets:
           - CFBundleURLName: com.tethgar.swiftube
             CFBundleURLSchemes:
               - swiftube
+        SFSafariWebExtensionConverterVersion: "27.3"
     entitlements:
       path: SwifTube/SwifTube.entitlements
       properties:
@@ -50,11 +54,38 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.tethgar.swiftube
         PRODUCT_NAME: SwifTube
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: 2.0.0
         CURRENT_PROJECT_VERSION: 2
         ENABLE_PREVIEWS: YES
         INFOPLIST_KEY_NSHumanReadableCopyright: "SwifTube contributors. Based on Stream Tube (MIT)."
+
+  SwifTubeSafariExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: SwifTubeSafariExtension
+    info:
+      path: SwifTubeSafariExtension/Info.plist
+      properties:
+        CFBundleDisplayName: SwifTube
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "2"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.Safari.web-extension
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler"
+    entitlements:
+      path: SwifTubeSafariExtension/SwifTubeSafariExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tethgar.swiftube.extension
+        PRODUCT_NAME: SwifTubeSafariExtension
+        MARKETING_VERSION: 2.0.0
+        CURRENT_PROJECT_VERSION: 2
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
 
   SwifTubeTests:
     type: bundle.unit-test

@@ -11,6 +11,7 @@ struct RemotePlaylistView: View {
     @State private var continuation: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var descriptionExpanded = false
 
@@ -34,9 +35,24 @@ struct RemotePlaylistView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
         .task(id: "\(playlistID)|\(app.account.isSignedIn ? (app.account.accountKey ?? "account") : "guest")|\(app.refreshID)") {
             await load()
         }
+    }
+
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, !loading, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
     }
 
     private func header(displayVideos: [VideoItem]) -> some View {
@@ -116,8 +132,12 @@ struct RemotePlaylistView: View {
                         .foregroundStyle(theme.textPrimary)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(theme.chip))
-                        .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                        .glassSurface(
+                            in: Capsule(style: .continuous),
+                            interactive: true,
+                            fallbackFill: theme.chip,
+                            fallbackStroke: theme.hairline
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -151,14 +171,11 @@ struct RemotePlaylistView: View {
                     PlaylistVideoRow(index: index + 1, video: video, playlistID: info.id.isEmpty ? playlistID : info.id)
                 }
                 if let continuation {
-                    HStack {
-                        Spacer()
-                        ProgressView().controlSize(.small).tint(theme.accent)
-                        Spacer()
+                    PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                        failedLoadMoreToken = nil
+                        Task { await loadMore(token: continuation) }
                     }
-                    .frame(height: 44)
                     .id(continuation)
-                    .onAppear { Task { await loadMore(token: continuation) } }
                 }
             }
         }
@@ -168,6 +185,7 @@ struct RemotePlaylistView: View {
         loading = true
         errorMessage = nil
         continuation = nil
+        failedLoadMoreToken = nil
         videos = []
         info = PlaylistItem(id: playlistID)
         description = nil
@@ -223,8 +241,11 @@ struct RemotePlaylistView: View {
             guard continuation == token else { return }
             let existing = Set(self.videos.map(\.id))
             self.videos.append(contentsOf: videos.filter { !existing.contains($0.id) })
+            failedLoadMoreToken = nil
             continuation = next == token ? nil : next
         } catch {
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more playlist items", style: .error)
         }
     }
@@ -265,7 +286,7 @@ struct PlaylistVideoRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .onMiddleClick { app.openVideoInNewTab(video, playlistID: playlistID) }
+            .onMiddleClick { app.openVideoFromMiddleClick(video, playlistID: playlistID) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -280,7 +301,7 @@ struct PlaylistVideoRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
-                .onMiddleClick { app.openVideoInNewTab(video, playlistID: playlistID) }
+                .onMiddleClick { app.openVideoFromMiddleClick(video, playlistID: playlistID) }
                 .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
                 if !video.channelName.isEmpty {
                     Button {

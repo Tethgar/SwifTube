@@ -24,6 +24,28 @@ enum AppIconChoice: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+/// Where a tab opened by a middle mouse click lands: focused immediately or
+/// inserted unfocused in the background.
+enum MiddleClickTabOpening: String, Codable, CaseIterable, Identifiable, Sendable {
+    case focused
+    case background
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .focused: return "Focused"
+        case .background: return "Unfocused in background"
+        }
+    }
+
+    /// A background middle-click must always take focus when there is no
+    /// existing tab to keep active.
+    func selectsNewTab(hasExistingTabs: Bool) -> Bool {
+        !hasExistingTabs || self == .focused
+    }
+}
+
 /// When playback should float into a Picture in Picture window on its own.
 enum AutoPiPMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case off
@@ -50,6 +72,9 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var region: String = "US"
     var language: String = "en"
 
+    /// How middle-clicked videos open their new tab.
+    var middleClickTabOpening: MiddleClickTabOpening = .focused
+
     // Minimal title bar / visual settings
     var hideNavigationButtons: Bool = false
     var hideTitleBarIcons: Bool = false
@@ -70,6 +95,9 @@ struct AppSettingsData: Codable, Equatable, Sendable {
 
     // Playback
     var defaultQualityHeight: Int = 0
+    /// Prefer HDR10/HLG variants in Auto mode when the current display is
+    /// HDR-capable. Explicit HDR quality picks remain available either way.
+    var preferHDR: Bool = true
     var autoplayNext: Bool = true
     var resumePlayback: Bool = true
     var autoPiP: AutoPiPMode = .both
@@ -77,6 +105,7 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var volume: Double = 0.8
     var captionsEnabled: Bool = false
     var captionLanguage: String = "en"
+    var showHeatmap: Bool = true
 
     // SponsorBlock, DeArrow, Return YouTube Dislike
     var sponsorBlockEnabled: Bool = true

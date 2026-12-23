@@ -14,6 +14,7 @@ struct CommentsSection: View {
     @State private var countText: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var sortMode = 0
     @State private var expandedComments: Set<String> = []
@@ -83,14 +84,15 @@ struct CommentsSection: View {
                         commentThread(comment)
                     }
                     if let continuation {
-                        HStack {
-                            Spacer()
-                            ProgressView().controlSize(.small).tint(theme.accent)
-                            Spacer()
+                        PaginationFooter(failed: failedLoadMoreToken == continuation, height: 38) {
+                            failedLoadMoreToken = nil
+                            Task { await loadMore(token: continuation) }
                         }
-                        .frame(height: 38)
                         .id(continuation)
-                        .onAppear { Task { await loadMore(token: continuation) } }
+                        .onScrollVisibilityChange(threshold: 0.1) { visible in
+                            guard visible, failedLoadMoreToken != continuation else { return }
+                            Task { await loadMore(token: continuation) }
+                        }
                     }
                     if comments.count > 30 {
                         Text("Showing \(comments.count) comments. YouTube's web API does not expose every comment in this signed-out view.")
@@ -109,6 +111,7 @@ struct CommentsSection: View {
             comments = []
             resetReplies()
             continuation = nil
+            failedLoadMoreToken = nil
             countText = nil
             errorMessage = nil
             sortMode = 0
@@ -132,9 +135,12 @@ struct CommentsSection: View {
                 .foregroundStyle(sortMode == mode ? theme.textPrimary : theme.textSecondary)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(sortMode == mode ? theme.card : Color.clear)
+                .glassSurface(
+                    in: Capsule(style: .continuous),
+                    tint: sortMode == mode ? theme.neutralGlassTint : nil,
+                    interactive: sortMode == mode,
+                    active: sortMode == mode,
+                    fallbackFill: theme.card
                 )
         }
         .buttonStyle(.plain)
@@ -253,6 +259,7 @@ struct CommentsSection: View {
             loading = true
             errorMessage = nil
             continuation = nil
+            failedLoadMoreToken = nil
             loadingMore = false
             resetReplies()
         }
@@ -278,8 +285,11 @@ struct CommentsSection: View {
             guard continuation == token else { return }
             let existing = Set(comments.map(\.id))
             comments.append(contentsOf: page.comments.filter { !existing.contains($0.id) })
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
             app.showToast("Could not load more comments", style: .error)
         }
     }

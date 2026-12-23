@@ -108,6 +108,7 @@ final class AccountManager {
     private(set) var isStartingSignIn = false
     private(set) var isWaitingForApproval = false
     private(set) var isSyncing = false
+    private(set) var isImportingHistory = false
     private(set) var lastSyncSummary: String?
 
     /// Called after a sign-in completes or the active account changes.
@@ -122,6 +123,11 @@ final class AccountManager {
     @ObservationIgnored private var signInAttempt = 0
     @ObservationIgnored private let oauthSession: URLSession
     @ObservationIgnored let networkSession: URLSession
+    @ObservationIgnored private var webClientVersionCache: (version: String, fetchedAt: Date)?
+    @ObservationIgnored private var webSignatureTimestampCache: (value: Int, fetchedAt: Date)?
+    /// Test hook for the history-import pager; production requests use
+    /// `authorizedCall("browse", ...)`.
+    @ObservationIgnored var historyPageFetcher: (([String: Any]) async throws -> JSONValue)?
     private let client = InnerTubeClient.shared
 
     private enum StoredCredential: Codable, Equatable {
@@ -593,24 +599,20 @@ final class AccountManager {
     /// The signed-in user's personal home feed (YouTube's own recommendations).
     func homeFeed() async throws -> FeedPage {
         let response = try await authorizedCall("browse", body: ["browseId": "FEwhat_to_watch"])
-        return videosOnly(InnerTubeParser.collectItems(response))
+        return AccountParsing.longVideos(InnerTubeParser.collectItems(response))
     }
 
     /// The signed-in user's subscriptions feed.
     func subscriptionsFeed() async throws -> FeedPage {
         let response = try await authorizedCall("browse", body: ["browseId": "FEsubscriptions"])
-        return videosOnly(InnerTubeParser.collectItems(response))
+        return AccountParsing.longVideos(InnerTubeParser.collectItems(response))
     }
 
-    /// TV feeds are videos only, deduplicated, in feed order (like upstream `videos()`).
-    private func videosOnly(_ page: FeedPage) -> FeedPage {
-        var seen = Set<String>()
-        var out = page
-        out.items = page.items.compactMap { item -> FeedItem? in
-            guard let video = item.video, seen.insert(video.id).inserted else { return nil }
-            return .video(video)
-        }
-        return out
+    /// Next page of the account's Home or Subscriptions feed. Like the first
+    /// page, keeps only regular long-form videos with channel metadata.
+    func feedContinue(_ token: String) async throws -> FeedPage {
+        let response = try await authorizedCall("browse", body: ["continuation": token])
+        return AccountParsing.longVideos(InnerTubeParser.collectItems(response))
     }
 
     func browseContinue(_ token: String) async throws -> FeedPage {
@@ -773,26 +775,190 @@ final class AccountManager {
         return await importWatchHistory(into: library, identity: identity, includeOlder: includeOlder)
     }
 
+    /// Safety bounds for walking FEhistory. YouTube pages hold roughly 100–150
+    /// entries, so 100 pages covers far more than the library's 5,000-entry
+    /// cap while keeping a malformed/repeating continuation from looping.
+    private static let maxHistoryImportPages = 100
+    private static let maxHistoryImportEntries = LibraryStore.defaultMaxHistoryEntries
+
     private func importWatchHistory(into library: LibraryStore, identity: String, includeOlder: Bool) async -> Int {
-        guard isSignedIn, activeIdentity == identity else { return 0 }
+        guard isSignedIn, activeIdentity == identity, !isImportingHistory else { return 0 }
+        isImportingHistory = true
+        defer { isImportingHistory = false }
         var requestedIDs = Set<String>()
         var allFresh: [RemoteHistoryEntry] = []
         var continuation: String?
-        for pageIndex in 0..<(includeOlder ? 3 : 1) {
-            guard !Task.isCancelled else { break }
+        var seenTokens = Set<String>()
+        var pagesFetched = 0
+        let pageLimit = includeOlder ? Self.maxHistoryImportPages : 1
+
+        while !Task.isCancelled,
+              pagesFetched < pageLimit,
+              allFresh.count < Self.maxHistoryImportEntries {
             let body: [String: Any] = continuation.map { ["continuation": $0] } ?? ["browseId": "FEhistory"]
-            guard let response = try? await authorizedCall("browse", body: body) else { break }
+            let response: JSONValue
+            do {
+                if let historyPageFetcher {
+                    response = try await historyPageFetcher(body)
+                } else {
+                    response = try await authorizedCall("browse", body: body)
+                }
+            } catch {
+                // A transient failure after some pages still imports everything
+                // fetched so far; the next sync picks up older pages.
+                break
+            }
             guard activeIdentity == identity else { return 0 }
             if response.pointer("/responseContext/mainAppWebResponseContext/loggedOut")?.boolValue == true { break }
+            pagesFetched += 1
             let page = AccountParsing.parseHistoryPage(response)
-            let fresh = page.entries.filter { requestedIDs.insert($0.video.id).inserted }
-            allFresh.append(contentsOf: fresh)
-            guard let next = page.continuation, next != continuation else { break }
+            allFresh.append(contentsOf: page.entries.filter { requestedIDs.insert($0.video.id).inserted })
+            guard let next = page.continuation, next != continuation,
+                  !next.isEmpty, seenTokens.insert(next).inserted else { break }
             continuation = next
-            if pageIndex == 0, fresh.isEmpty { break }
         }
-        guard !allFresh.isEmpty, activeIdentity == identity else { return 0 }
-        return library.mergeRemoteHistory(allFresh, importedAt: Int(Date().timeIntervalSince1970))
+        let capped = Array(allFresh.prefix(Self.maxHistoryImportEntries))
+        guard !capped.isEmpty, activeIdentity == identity else { return 0 }
+        return library.mergeRemoteHistory(capped, importedAt: Int(Date().timeIntervalSince1970))
+    }
+
+    /// The Shorts feed. Signed-in accounts get YouTube's account-specific
+    /// Shorts suggestions through the authorized client; signed-out users fall
+    /// back to the anonymous seedless/seeded sequence.
+    func shortsFeed(token: String? = nil, seed: String? = nil) async throws -> (items: [VideoItem], continuation: String?) {
+        guard isSignedIn else {
+            return try await InnerTubeClient.shared.shortsFeed(token: token, seed: seed)
+        }
+        return try await InnerTubeClient.shared.shortsFeed(token: token, seed: seed) { [weak self] endpoint, body in
+            guard let self else { throw APIError.message("Not signed in.") }
+            return try await self.authorizedCall(endpoint, body: body)
+        }
+    }
+
+    /// Player response for watch-history reporting. TV accounts use the
+    /// TVHTML5 OAuth client; browser-session accounts ask the web player with
+    /// their cookies, matching the client whose `playbackTracking` URLs will
+    /// be pinged. Also returns the client version used for the matching stats
+    /// pings (the watch-history stats pipeline silently drops stale versions).
+    func watchHistoryPlayerResponse(videoID: String, auth: PlaybackAuth) async throws -> (response: JSONValue, clientVersion: String) {
+        switch auth {
+        case .tv(let token):
+            let response = try await tvPlaybackPlayerResponse(videoID: videoID, token: token)
+            return (response, AccountParsing.tvPlaybackVersion)
+        case .browser(let cookies):
+            let bootstrap = await webWatchHistoryBootstrap(videoID: videoID, cookies: cookies)
+            var payload: [String: Any] = [
+                "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
+                "context": ["client": [
+                    "clientName": "WEB",
+                    "clientVersion": bootstrap.version,
+                    "hl": client.language,
+                    "gl": client.region,
+                ]],
+            ]
+            if let sts = bootstrap.signatureTimestamp {
+                payload["playbackContext"] = [
+                    "contentPlaybackContext": [
+                        "signatureTimestamp": sts,
+                        "html5Preference": "HTML5_PREF_WANTS",
+                    ],
+                ]
+            }
+            var headers = AccountParsing.webAuthHeaders(cookies: cookies)
+            headers["Origin"] = "https://www.youtube.com"
+            headers["X-YouTube-Client-Name"] = "1"
+            headers["X-YouTube-Client-Version"] = bootstrap.version
+            let response = try await client.post(
+                endpoint: "player", payload: payload, headers: headers, session: networkSession
+            )
+            return (response, bootstrap.version)
+        }
+    }
+
+    /// Live WEB client version (cached 1h, scraped from the embed ytcfg) and
+    /// player signature timestamp (cached 6h, scraped from the player bundle).
+    /// Falls back to the built-in version / no playbackContext when scraping
+    /// fails; watch-history reporting still degrades to a best-effort ping.
+    private func webWatchHistoryBootstrap(videoID: String,
+                                          cookies: [String: String]) async -> (version: String, signatureTimestamp: Int?) {
+        let now = Date()
+        let versionFresh = webClientVersionCache.map { now.timeIntervalSince($0.fetchedAt) < 3600 } ?? false
+        let signatureFresh = webSignatureTimestampCache.map { now.timeIntervalSince($0.fetchedAt) < 6 * 3600 } ?? false
+        var version = versionFresh ? (webClientVersionCache?.version ?? InnerTubeClient.webVersion) : InnerTubeClient.webVersion
+        var signature = signatureFresh ? webSignatureTimestampCache?.value : nil
+        if versionFresh, signatureFresh { return (version, signature) }
+
+        var embedHTML: String?
+        if !versionFresh || !signatureFresh {
+            let encodedID = videoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? videoID
+            if let url = URL(string: "https://www.youtube.com/embed/\(encodedID)") {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 10
+                request.setValue(InnerTubeClient.browserUA, forHTTPHeaderField: "User-Agent")
+                request.setValue(AccountParsing.cookieHeader(cookies), forHTTPHeaderField: "Cookie")
+                if let (data, response) = try? await networkSession.data(for: request),
+                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                    embedHTML = String(data: data, encoding: .utf8)
+                }
+            }
+        }
+        if !versionFresh, let html = embedHTML, let live = AccountParsing.parseWebClientVersion(html), !live.isEmpty {
+            version = live
+            webClientVersionCache = (live, now)
+        }
+        if !signatureFresh, let html = embedHTML,
+           let scriptURL = AccountParsing.parseWebPlayerScriptURL(html) {
+            let headers = [
+                "User-Agent": InnerTubeClient.browserUA,
+                "Cookie": AccountParsing.cookieHeader(cookies),
+            ]
+            if let js = try? await client.getText(scriptURL, headers: headers, session: networkSession),
+               let live = AccountParsing.parseSignatureTimestamp(js) {
+                signature = live
+                webSignatureTimestampCache = (live, now)
+            }
+        }
+        return (version, signature ?? webSignatureTimestampCache?.value)
+    }
+
+    /// Sends one `/api/stats/playback` or `/api/stats/watchtime` ping for the
+    /// active account. TV pings use a freshly refreshed OAuth bearer token;
+    /// web pings use the browser session's cookies (stats endpoints expect the
+    /// Cookie header only, not SAPISIDHASH authorization). Best-effort with one
+    /// retry on 5xx/network failure and redirects disabled so cookies can never
+    /// follow a redirect off YouTube.
+    func sendWatchHistoryPing(url: URL, videoID: String, auth: PlaybackAuth) async -> Bool {
+        guard isSignedIn,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              host == "youtube.com" || host.hasSuffix(".youtube.com") else { return false }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://www.youtube.com/watch?v=\(videoID)", forHTTPHeaderField: "Referer")
+        switch auth {
+        case .tv:
+            guard let token = await accessToken() else { return false }
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue(AccountParsing.tvPlaybackUserAgent, forHTTPHeaderField: "User-Agent")
+        case .browser(let cookies):
+            request.setValue(AccountParsing.cookieHeader(cookies), forHTTPHeaderField: "Cookie")
+            request.setValue(AccountParsing.webStatsUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        let redirectBlocker = WatchHistoryRedirectBlocker()
+        for attempt in 0..<2 {
+            do {
+                let (_, response) = try await networkSession.data(for: request, delegate: redirectBlocker)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) { return true }
+                if attempt == 0, (500..<600).contains(status) { continue }
+                return false
+            } catch {
+                if attempt == 0 { continue }
+                return false
+            }
+        }
+        return false
     }
 
     /// The TV client's player response for a video, as the account. Carries the
@@ -879,5 +1045,17 @@ final class AccountManager {
         if searches > 0 { parts.append("\(searches) recent search\(searches == 1 ? "" : "es")") }
         if history > 0 { parts.append("\(history) history entr\(history == 1 ? "y" : "ies")") }
         return parts.isEmpty ? "Account is up to date" : parts.joined(separator: ", ")
+    }
+}
+
+
+/// Prevents watch-history stats pings from following redirects, which could
+/// otherwise replay the explicit Cookie header against another host.
+private final class WatchHistoryRedirectBlocker: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

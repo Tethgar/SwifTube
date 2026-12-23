@@ -162,6 +162,30 @@ enum TimeFormat {
         return "\(n) year\(n == 1 ? "" : "s") ago"
     }
 
+    /// Day-level label used for history imported from YouTube, which only
+    /// exposes dated sections ("Today", "Yesterday", weekday, "Dec 16") and
+    /// not a precise watch time.
+    static func historyDayLabel(for timestamp: Int, now: Date = Date(),
+                                calendar: Calendar = .current) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let startNow = calendar.startOfDay(for: now)
+        let startDate = calendar.startOfDay(for: date)
+        let days = calendar.dateComponents([.day], from: startDate, to: startNow).day ?? 0
+        if days == 0 { return "today" }
+        if days == 1 { return "yesterday" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        if days > 1, days < 7 {
+            formatter.dateFormat = "EEEE"
+        } else {
+            let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+            formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
+        }
+        return formatter.string(from: date)
+    }
+
     static func compactNumber(_ n: Int) -> String {
         switch n {
         case ..<1_000: return "\(n)"

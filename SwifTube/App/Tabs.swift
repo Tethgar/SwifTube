@@ -33,6 +33,23 @@ struct BrowserTab: Identifiable, Equatable {
 
     var forwardTarget: Route? { forwardStack.last }
 
+    /// Last route in this tab's history that can show the floating mini
+    /// player. Watch-to-watch navigation (related videos) can leave several
+    /// trailing player routes; minimizing must skip all of them.
+    var miniPlayerLandingRoute: Route? {
+        path.last { !$0.isWatchRoute && !$0.isShortsRoute }
+    }
+
+    mutating func popToMiniPlayerLandingRoute() {
+        guard let index = path.lastIndex(where: { !$0.isWatchRoute && !$0.isShortsRoute }) else { return }
+        let skipped = Array(path[(index + 1)...])
+        path = Array(path.prefix(index + 1))
+        // Preserve browser-style Forward history through the skipped player
+        // routes (Forward first returns to the nearest skipped page).
+        forwardStack.append(contentsOf: skipped.reversed())
+        cachedTitle = nil
+    }
+
     mutating func push(_ route: Route, title: String? = nil) {
         forwardStack.removeAll()
         if path.count > 100 { path.removeFirst(path.count - 100) }
@@ -116,6 +133,7 @@ enum TabStripVisibility {
     static let height: CGFloat = 36
     static let horizontalPadding: CGFloat = 8
     static let topPadding: CGFloat = 8
+    static let itemSpacing: CGFloat = 4
 
     static func isAvailable(tabCount: Int, isFullScreen: Bool) -> Bool {
         tabCount > 0 && !isFullScreen
@@ -127,13 +145,18 @@ enum TabStripVisibility {
         isPointerInTopBand: Bool,
         isHomePage: Bool = false
     ) -> Bool {
-        isAvailable(tabCount: tabCount, isFullScreen: isFullScreen) && (isPointerInTopBand || isHomePage)
+        guard isAvailable(tabCount: tabCount, isFullScreen: isFullScreen) else { return false }
+        if isPointerInTopBand { return true }
+        // Home reveals the full tab strip permanently only when there are
+        // tabs to show. A lone tab's bubble is hidden, so its new-tab button
+        // waits for the top-band hover like every other single-tab page.
+        return isHomePage && tabCount > 1
     }
 
-    /// The Home page keeps the tab strip visible at all times, so its content
-    /// reserves the strip height instead of sitting underneath it.
-    static func reservesContentSpace(isHomePage: Bool, isFullScreen: Bool) -> Bool {
-        isHomePage && !isFullScreen
+    /// With only one tab open (on any page), hide its bubble; the new-tab
+    /// button takes its leading slot beside the traffic lights instead.
+    static func hidesSingleTab(tabCount: Int) -> Bool {
+        tabCount == 1
     }
 
     /// Hover band that keeps the strip revealed while the pointer travels from
@@ -142,16 +165,17 @@ enum TabStripVisibility {
         max(restBand, topBarHeight + stripHeight)
     }
 
-    /// Fixed leading inset for the tab strip overlay. It reserves the sidebar's
-    /// width regardless of whether the sidebar is currently shown, so switching
-    /// between a page tab and a video tab (which auto-collapses the sidebar)
-    /// never moves the pills.
+    /// Fixed inset that starts the tab bubbles just to the right of the
+    /// traffic lights, independent of sidebar width or visibility. Switching
+    /// pages, sidebar modes or full-screen state never moves the pills.
+    static let trafficLightLeadingInset: CGFloat = 80
+
     static func leadingInset(sidebarWidth: CGFloat) -> CGFloat {
-        sidebarWidth
+        trafficLightLeadingInset
     }
 
     /// Leading offset of the pill content within the window.
     static func contentLeadingOffset(sidebarWidth: CGFloat) -> CGFloat {
-        leadingInset(sidebarWidth: sidebarWidth) + horizontalPadding
+        trafficLightLeadingInset + horizontalPadding
     }
 }

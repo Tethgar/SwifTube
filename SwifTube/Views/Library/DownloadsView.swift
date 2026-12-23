@@ -27,8 +27,12 @@ struct DownloadsView: View {
                         .foregroundStyle(theme.textPrimary)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(theme.chip))
-                        .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                        .glassSurface(
+                            in: Capsule(style: .continuous),
+                            interactive: true,
+                            fallbackFill: theme.chip,
+                            fallbackStroke: theme.hairline
+                        )
                     }
                     .buttonStyle(.plain)
                     if !activeItems.isEmpty {

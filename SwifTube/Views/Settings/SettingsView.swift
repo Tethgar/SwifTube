@@ -83,9 +83,12 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(selected ? theme.selected : Color.clear)
+                    .glassSurface(
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                        tint: selected ? theme.neutralGlassTint : nil,
+                        interactive: selected,
+                        active: selected,
+                        fallbackFill: theme.selected
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
@@ -130,6 +133,7 @@ struct SettingsView: View {
             Spacer(minLength: 12)
             Picker(title, selection: selection) { options() }
                 .labelsHidden()
+                .tint(theme.accent)
                 .frame(width: 190)
         }
         .padding(.horizontal, 16)
@@ -206,7 +210,13 @@ struct SettingsView: View {
                                     .foregroundStyle(selected ? Color.white : theme.textSecondary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 7)
-                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? theme.accent : Color.clear))
+                                    .glassSurface(
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                                        tint: selected ? theme.accent : nil,
+                                        interactive: selected,
+                                        active: selected,
+                                        fallbackFill: theme.accent
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
@@ -245,7 +255,7 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 11)
                 DividerLine()
-                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the sidebar, About page, window title and Help menu.", selection: binding(\.brandingMode)) {
+                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the sidebar, About page and window title.", selection: binding(\.brandingMode)) {
                     Text("SwifTube").tag(BrandingMode.swiftube)
                     Text("YouTube").tag(BrandingMode.youtube)
                 }
@@ -338,7 +348,7 @@ struct SettingsView: View {
                     DividerLine()
                     HStack(spacing: 8) {
                         Button {
-                            app.account.presentSignIn()
+                            app.presentSignIn()
                         } label: {
                             Label("Add account", systemImage: "person.badge.plus")
                                 .font(.system(size: 12.5, weight: .semibold))
@@ -349,17 +359,17 @@ struct SettingsView: View {
                             app.syncAccount(announce: true)
                         } label: {
                             HStack(spacing: 6) {
-                                if app.account.isSyncing {
+                                if app.account.isSyncing || app.account.isImportingHistory {
                                     ProgressView().controlSize(.mini).tint(theme.textPrimary)
                                 } else {
                                     Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 12, weight: .semibold))
                                 }
-                                Text(app.account.isSyncing ? "Syncing…" : "Sync now").font(.system(size: 12.5, weight: .semibold))
+                                Text((app.account.isSyncing || app.account.isImportingHistory) ? "Syncing…" : "Sync now").font(.system(size: 12.5, weight: .semibold))
                             }
                         }
                         .buttonStyle(HoverButtonStyle(theme: theme, radius: 9, horizontalPadding: 11, verticalPadding: 7))
                         .foregroundStyle(theme.textPrimary)
-                        .disabled(app.account.isSyncing)
+                        .disabled(app.account.isSyncing || app.account.isImportingHistory)
                         Spacer()
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -408,7 +418,7 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 12)
-                        Button("Sign in") { app.account.presentSignIn() }
+                        Button("Sign in") { app.presentSignIn() }
                             .buttonStyle(AccentButtonStyle(theme: theme, radius: 10))
                     }
                     .padding(.horizontal, 16).padding(.vertical, 12)
@@ -488,6 +498,22 @@ struct SettingsView: View {
         }
 
         VStack(alignment: .leading, spacing: 8) {
+            cardHeader("Tabs")
+            card {
+                pickerRow(
+                    "Middle-clicked videos",
+                    subtitle: "Choose whether middle-clicking a video opens its new tab focused or unfocused in the background.",
+                    selection: binding(\.middleClickTabOpening)
+                ) {
+                    Text(MiddleClickTabOpening.focused.label)
+                        .tag(MiddleClickTabOpening.focused)
+                    Text(MiddleClickTabOpening.background.label)
+                        .tag(MiddleClickTabOpening.background)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
             cardHeader("Privacy")
             card {
                 toggleRow("Save watch history", subtitle: "Remember progress and resume positions in a local SQLite database.", isOn: binding(\.historyEnabled))
@@ -541,9 +567,13 @@ struct SettingsView: View {
                     Text("2160p (4K)").tag(2160)
                 }
                 DividerLine()
+                toggleRow("HDR playback", subtitle: "Prefer HDR10/HLG streams in Auto when an HDR display is connected and this Mac can decode them. SDR displays stay SDR in Auto; HDR qualities remain selectable manually.", isOn: binding(\.preferHDR))
+                DividerLine()
                 toggleRow("Autoplay next video", subtitle: "Start the next recommendation or playlist item when a video ends.", isOn: binding(\.autoplayNext))
                 DividerLine()
                 toggleRow("Resume where you left off", subtitle: "Continue from your saved position when reopening a video.", isOn: binding(\.resumePlayback))
+                DividerLine()
+                toggleRow("Most replayed graph", subtitle: "Show YouTube's heat line above the seek bar while hovering or dragging it.", isOn: binding(\.showHeatmap))
                 DividerLine()
                 pickerRow("Auto Picture in Picture", subtitle: "Float playback in a PiP window when you switch desktops or leave the app. It docks back when you return.", selection: binding(\.autoPiP)) {
                     Text("Off").tag(AutoPiPMode.off)
@@ -695,6 +725,7 @@ struct SettingsView: View {
                             Text("Off").tag("off")
                         }
                         .labelsHidden()
+                        .tint(theme.accent)
                         .frame(width: 170)
                     }
                     .padding(.horizontal, 16).padding(.vertical, 8)
@@ -1022,7 +1053,7 @@ struct SettingsView: View {
                         DividerLine()
                         featureRow("Search with suggestions, URL opening and filters", "magnifyingglass")
                         DividerLine()
-                        featureRow("Native HLS playback with quality, speed, captions, chapters and PiP", "play.rectangle.fill")
+                        featureRow("Native HLS playback with HDR10/HLG, quality, speed, captions, chapters, Most replayed graph and PiP", "play.rectangle.fill")
                         DividerLine()
                         featureRow("SponsorBlock auto-skip, DeArrow titles/thumbnails and Return YouTube Dislike", "checkmark.shield.fill")
                         DividerLine()

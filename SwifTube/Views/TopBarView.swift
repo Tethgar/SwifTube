@@ -3,6 +3,12 @@ import SwiftUI
 struct TopBarView: View {
     static let height: CGFloat = 52
     static let compactHeight: CGFloat = 36
+    /// Axis height that centers the title-bar controls on the tab strip row
+    /// in minimal mode (8pt top padding + 26pt pills => 21pt center).
+    static let minimalChromeAnchorHeight: CGFloat = 42
+    /// Top inset for page content when the minimal title bar floats
+    /// transparently over it (8pt strip padding + 36pt tab strip row).
+    static let minimalContentTopInset: CGFloat = TabStripVisibility.height + TabStripVisibility.topPadding
 
     static func resolvedHeight(for data: AppSettingsData) -> CGFloat {
         if data.isMinimalTitleBar { return 0 }
@@ -15,27 +21,15 @@ struct TopBarView: View {
     }
 
     /// Height of the navigation axis that the floating traffic lights align to.
-    /// In pure minimal mode the bar collapses to zero, but the hover chrome
-    /// still centers on the compact-bar axis.
+    /// In pure minimal mode the bar collapses to zero and the tab strip takes
+    /// over the top row, so the traffic lights center on that tab row.
     static func chromeAnchorHeight(for data: AppSettingsData) -> CGFloat {
-        data.isMinimalTitleBar ? compactHeight : resolvedHeight(for: data)
+        data.isMinimalTitleBar ? minimalChromeAnchorHeight : resolvedHeight(for: data)
     }
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
-    @Bindable private var boundApp: AppState
-    @FocusState private var searchFocused: Bool
     @State private var showAccountPopover = false
-    @State private var searchExpanded = false
-    @State private var searchButtonHovering = false
-    @State private var suggestions: [String] = []
-    @State private var selectedIndex = -1
-    @State private var interactionActive = false
-    @State private var suggestTask: Task<Void, Never>?
-
-    init(app: AppState) {
-        self.boundApp = app
-    }
 
     private var barHeight: CGFloat {
         Self.resolvedHeight(for: app.settings.data)
@@ -44,54 +38,48 @@ struct TopBarView: View {
     var body: some View {
         HStack(spacing: 8) {
             if !app.settings.data.hideNavigationButtons {
-                HStack(spacing: 2) {
-                    if !app.sidebarVisible { Spacer().frame(width: 80) }
-                    IconButton(symbol: "line.3.horizontal", help: "Toggle Sidebar") {
-                        withAnimation(.easeInOut(duration: 0.2)) { app.toggleSidebar() }
-                    }
-                    if !app.sidebarVisible {
-                        IconButton(symbol: "house", help: "Home", active: app.route == .home) {
-                            app.goRoot(.home)
+                glassContainer(spacing: 2) {
+                    HStack(spacing: 2) {
+                        if !app.sidebarVisible { Spacer().frame(width: 80) }
+                        IconButton(symbol: "line.3.horizontal", help: "Toggle Sidebar") {
+                            withAnimation(.easeInOut(duration: 0.2)) { app.toggleSidebar() }
                         }
-                        .transition(.opacity.combined(with: .move(edge: .leading)))
+                        IconButton(symbol: "arrow.left", help: "Back (⌘[)") { app.back() }
+                            .disabled(!app.canGoBack)
+                            .opacity(app.canGoBack ? 1 : 0.35)
+                        IconButton(symbol: "arrow.right", help: "Forward (⌘])") { app.forward() }
+                            .disabled(!app.canGoForward)
+                            .opacity(app.canGoForward ? 1 : 0.35)
+                        IconButton(symbol: "arrow.clockwise", help: "Reload (⌘R)") {
+                            app.reload()
+                        }
+                        .accessibilityLabel("Reload")
                     }
-                    IconButton(symbol: "arrow.left", help: "Back (⌘[)") { app.back() }
-                        .disabled(!app.canGoBack)
-                        .opacity(app.canGoBack ? 1 : 0.35)
-                    IconButton(symbol: "arrow.right", help: "Forward (⌘])") { app.forward() }
-                        .disabled(!app.canGoForward)
-                        .opacity(app.canGoForward ? 1 : 0.35)
-                    IconButton(symbol: "arrow.clockwise", help: "Reload (⌘R)") {
-                        app.reload()
-                    }
-                    .accessibilityLabel("Reload")
                 }
             }
 
             Spacer(minLength: 8)
 
-            if !app.settings.data.hideTitleBarIcons {
-                searchControl
+            if !app.settings.data.hideTitleBarIcons, !app.settings.data.isMinimalTitleBar {
+                TopBarSearchControl(app: app)
 
-                HStack(spacing: 4) {
-                    IconButton(symbol: "arrow.down.circle", help: "Downloads") {
-                        app.goRoot(.downloads)
+                glassContainer(spacing: 4) {
+                    HStack(spacing: 4) {
+                        IconButton(symbol: "arrow.down.circle", help: "Downloads") {
+                            app.goRoot(.downloads)
+                        }
+                        IconButton(symbol: "gearshape", help: "Settings (⌘,)", active: app.route.isSettingsRoute) {
+                            app.goRoot(.settings(.general))
+                        }
+                        accountControl
                     }
-                    IconButton(symbol: "gearshape", help: "Settings (⌘,)", active: app.route.isSettingsRoute) {
-                        app.goRoot(.settings(.general))
-                    }
-                    accountControl
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: searchExpanded)
         .padding(.horizontal, 9)
         .frame(height: barHeight)
         .background(theme.topBar)
         .zIndex(30)
-        .onChange(of: app.settings.data.hideTitleBarIcons) { _, hidden in
-            if hidden { closeSearch() }
-        }
     }
 
     @ViewBuilder
@@ -105,6 +93,7 @@ struct TopBarView: View {
             } label: {
                 CompactAvatarView(url: account.avatar, size: 26)
                     .frame(width: 34, height: 34)
+                    .glassSurface(in: Circle(), interactive: true)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -114,35 +103,30 @@ struct TopBarView: View {
                 AccountPopover(isPresented: $showAccountPopover)
                     .environment(app)
                     .environment(\.theme, theme)
+                    .tint(theme.accent)
             }
         } else if app.account.otherAccounts.isEmpty {
             IconButton(symbol: "person.crop.circle", help: "Sign in with your Google account") {
-                app.account.presentSignIn()
+                app.presentSignIn()
             }
             .accessibilityLabel("Sign in")
         } else {
             // Signed out but accounts are still saved on this Mac (for example
             // after the active grant was revoked): keep them switchable.
-            Menu {
-                Button {
-                    app.account.presentSignIn()
-                } label: {
-                    Label("Sign in to YouTube…", systemImage: "person.crop.circle")
-                }
-                Divider()
-                Section("Saved accounts") {
-                    ForEach(Array(app.account.otherAccounts.enumerated()), id: \.offset) { index, other in
-                        Button(other.name) { app.account.switchAccount(to: index) }
-                    }
-                }
+            Button {
+                showAccountPopover.toggle()
             } label: {
                 profileIcon
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
             .help("Sign in or switch to a saved account")
             .accessibilityLabel("Account and sign-in options")
+            .popover(isPresented: $showAccountPopover, arrowEdge: .bottom) {
+                AccountPopover(isPresented: $showAccountPopover)
+                    .environment(app)
+                    .environment(\.theme, theme)
+                    .tint(theme.accent)
+            }
         }
     }
 
@@ -153,6 +137,43 @@ struct TopBarView: View {
             .frame(width: 34, height: 34)
             .contentShape(Rectangle())
     }
+}
+
+/// Search button / expandable search field shared by the regular top bar and
+/// the minimal-mode tab strip overlay. `compact` matches the 26pt tab pills.
+struct TopBarSearchControl: View {
+    /// Extra top-hover reveal distance while the compact minimal-mode search is
+    /// open so the pointer can travel from the field onto its suggestions.
+    static let compactDropdownRevealHeight: CGFloat = 460
+
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @Bindable private var boundApp: AppState
+    let compact: Bool
+    let expandedMaxWidth: CGFloat
+    var focusRequest: Int
+    var onActivityChange: ((Bool) -> Void)?
+    @FocusState private var searchFocused: Bool
+    @State private var searchExpanded = false
+    @State private var searchButtonHovering = false
+    @State private var suggestions: [String] = []
+    @State private var selectedIndex = -1
+    @State private var interactionActive = false
+    @State private var suggestTask: Task<Void, Never>?
+
+    init(app: AppState, compact: Bool = false, expandedMaxWidth: CGFloat = 640,
+         focusRequest: Int = 0,
+         onActivityChange: ((Bool) -> Void)? = nil) {
+        self.boundApp = app
+        self.compact = compact
+        self.expandedMaxWidth = expandedMaxWidth
+        self.focusRequest = focusRequest
+        self.onActivityChange = onActivityChange
+    }
+
+    var body: some View {
+        searchControl
+    }
 
     private var searchButton: some View {
         Button {
@@ -162,18 +183,26 @@ struct TopBarView: View {
                 openSearch()
             }
         } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 32, height: 32)
-                .background(Circle().fill(searchButtonHovering ? theme.accent : Color.black))
-                .overlay(
-                    Circle().strokeBorder(
-                        theme.isDark && !searchButtonHovering ? Color.white.opacity(0.12) : Color.clear,
-                        lineWidth: 1
+            if #available(macOS 26.0, *) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(searchButtonHovering ? theme.accent : theme.textPrimary)
+                    .frame(width: compact ? 26 : 32, height: compact ? 26 : 32)
+                    .contentShape(Circle())
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: compact ? 26 : 32, height: compact ? 26 : 32)
+                    .background(Circle().fill(searchButtonHovering ? theme.accent : Color.black))
+                    .overlay(
+                        Circle().strokeBorder(
+                            theme.isDark && !searchButtonHovering ? Color.white.opacity(0.12) : Color.clear,
+                            lineWidth: 1
+                        )
                     )
-                )
-                .contentShape(Circle())
+                    .contentShape(Circle())
+            }
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -186,23 +215,24 @@ struct TopBarView: View {
     }
 
     private var searchControl: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: compact ? 6 : 8) {
             if searchExpanded {
                 searchInputContent
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
             searchButton
         }
-        .padding(.leading, searchExpanded ? 12 : 0)
-        .padding(.trailing, 2)
-        .frame(height: 36)
-        .frame(maxWidth: searchExpanded ? 640 : 34)
-        .background(theme.field, in: Capsule(style: .continuous))
+        .padding(.leading, searchExpanded ? (compact ? 10 : 12) : 0)
+        .padding(.trailing, compact ? 0 : 2)
+        .frame(height: compact ? 26 : 36)
+        .frame(maxWidth: searchExpanded ? expandedMaxWidth : (compact ? 26 : 34))
+        .animation(.easeInOut(duration: 0.2), value: searchExpanded)
+        .glassSurface(in: Capsule(style: .continuous), interactive: false, fallbackFill: theme.field)
         .clipShape(Capsule(style: .continuous))
         .overlay(alignment: .top) {
             if searchFocused, interactionActive, !dropdownEntries.isEmpty {
                 suggestionPanel
-                    .offset(y: 46)
+                    .offset(y: compact ? 36 : 46)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
@@ -216,7 +246,8 @@ struct TopBarView: View {
                 closeSearch()
             }
         )
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
             if searchExpanded { closeSearch() }
         }
         .onChange(of: app.searchText) { _, newValue in
@@ -234,17 +265,35 @@ struct TopBarView: View {
                 scheduleSuggestions(app.searchText)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { note in
+            // In minimal mode RootView owns the notification so it can first
+            // reveal/mount the tab strip even when it is currently hidden.
+            guard !compact, let window = note.object as? NSWindow, window === app.hostWindow else { return }
             openSearch()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .dismissSearchFocus)) { _ in
+        .onChange(of: focusRequest) { _, newValue in
+            // Request tokens increment upward; the reset back to zero after
+            // closing must not immediately reopen the field.
+            if compact, newValue > 0 { openSearch() }
+        }
+        .onAppear {
+            if compact, focusRequest > 0 { openSearch() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dismissSearchFocus)) { note in
+            guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
             closeSearch()
+        }
+        .onChange(of: searchExpanded) { _, expanded in
+            onActivityChange?(expanded)
         }
         .onChange(of: app.route) { _, _ in
             closeSearch()
         }
         .onChange(of: app.activeTabID) { _, _ in
             closeSearch()
+        }
+        .onDisappear {
+            onActivityChange?(false)
         }
     }
 
@@ -356,7 +405,7 @@ struct TopBarView: View {
                     HStack(spacing: 10) {
                         Image(systemName: isRecentMode ? "clock" : "magnifyingglass")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(theme.textTertiary)
+                            .foregroundStyle(index == selectedIndex ? theme.accent : theme.textTertiary)
                             .frame(width: 16)
                         Text(entry)
                             .font(.system(size: 13.5))
@@ -366,7 +415,7 @@ struct TopBarView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(index == selectedIndex ? theme.hover : Color.clear)
+                    .background(index == selectedIndex ? theme.accent.opacity(0.16) : Color.clear)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -397,9 +446,15 @@ struct TopBarView: View {
         }
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity)
-        .background(theme.card, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(theme.border, lineWidth: 1))
-        .shadow(color: theme.shadow, radius: 22, y: 10)
+        .glassSurface(
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous),
+            interactive: false,
+            fallbackFill: theme.card,
+            fallbackStroke: theme.border,
+            fallbackShadow: theme.shadow,
+            fallbackShadowRadius: 22,
+            fallbackShadowY: 10
+        )
     }
 
     private func scheduleSuggestions(_ raw: String) {
@@ -474,16 +529,16 @@ struct AccountPopover: View {
             }
             VStack(spacing: 2) {
                 if app.account.isSignedIn {
-                    row(symbol: "arrow.triangle.2.circlepath", title: app.account.isSyncing ? "Syncing…" : "Sync now") {
+                    row(symbol: "arrow.triangle.2.circlepath", title: (app.account.isSyncing || app.account.isImportingHistory) ? "Syncing…" : "Sync now") {
                         isPresented = false
                         app.syncAccount(announce: true)
                     }
-                    .disabled(app.account.isSyncing)
+                    .disabled(app.account.isSyncing || app.account.isImportingHistory)
                 }
                 row(symbol: "person.badge.plus", title: app.account.isSignedIn ? "Add account" : "Sign in to YouTube") {
                     isPresented = false
                     // Let the popover dismiss before the sign-in sheet opens.
-                    DispatchQueue.main.async { app.account.presentSignIn() }
+                    DispatchQueue.main.async { app.presentSignIn() }
                 }
                 if !app.account.otherAccounts.isEmpty {
                     Text(app.account.isSignedIn ? "Switch account" : "Saved accounts")
@@ -519,7 +574,8 @@ struct AccountPopover: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                         }
-                        .buttonStyle(HoverButtonStyle(theme: theme, radius: 8, horizontalPadding: 0, verticalPadding: 0))
+                        .buttonStyle(HoverButtonStyle(theme: theme, radius: 8, horizontalPadding: 0, verticalPadding: 0,
+                                          hoverFill: theme.accent.opacity(0.18)))
                         .help("Switch to \(other.name)")
                     }
                 }
@@ -552,7 +608,8 @@ struct AccountPopover: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
         }
-        .buttonStyle(HoverButtonStyle(theme: theme, radius: 8, horizontalPadding: 0, verticalPadding: 0))
+        .buttonStyle(HoverButtonStyle(theme: theme, radius: 8, horizontalPadding: 0, verticalPadding: 0,
+                                          hoverFill: theme.accent.opacity(0.18)))
     }
 }
 

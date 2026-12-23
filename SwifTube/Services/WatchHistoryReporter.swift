@@ -1,14 +1,18 @@
 import Foundation
 
-/// Reports playback to the signed-in account's YouTube watch history the way
-/// YouTube's own TV player does (ported from upstream `src/api/web/reporting.rs`
-/// for the TV sign-in): a playback ping at start, watchtime pings as playback
+/// Reports playback to the signed-in account's YouTube watch history using the
+/// same player/client the account is signed in with: TVHTML5 bearer pings for
+/// TV activation-code grants and WEB cookie/SAPISIDHASH pings for browser
+/// sessions. Sends a playback ping at start, watchtime pings as playback
 /// progresses or pauses, and a final ping when playback stops. Reporting is
 /// best-effort and silently does nothing when signed out or offline.
 @MainActor
 final class WatchHistoryReporter {
     private struct Watch {
         let identity: String
+        let auth: PlaybackAuth
+        let client: AccountParsing.WatchHistoryClient
+        let clientVersion: String
         let videoID: String
         let playbackURL: String
         let watchtimeURL: String
@@ -42,14 +46,21 @@ final class WatchHistoryReporter {
     }
 
     private func begin(videoID: String, at position: Double, identity: String) async {
-        guard account.activeIdentity == identity, let token = await account.accessToken() else { return }
+        guard account.activeIdentity == identity, let auth = await account.playbackAuth() else { return }
         guard account.activeIdentity == identity,
-              let response = try? await account.tvPlaybackPlayerResponse(videoID: videoID, token: token) else { return }
+              let result = try? await account.watchHistoryPlayerResponse(videoID: videoID, auth: auth) else { return }
         guard !Task.isCancelled, watch == nil, account.activeIdentity == identity else { return }
+        let response = result.response
+        let client: AccountParsing.WatchHistoryClient
+        switch auth {
+        case .tv: client = .tv
+        case .browser: client = .web
+        }
         func trackingURL(_ key: String) -> String? {
             guard let raw = response.pointer("/playbackTracking/\(key)/baseUrl")?.stringValue, !raw.isEmpty else { return nil }
             // Tracking URLs come back on s.youtube.com; www answers the same
-            // endpoints and is where the TV client's pings are accepted.
+            // endpoints and is where both clients' stats pings are accepted
+            // without a redirect that could drop auth/cookies.
             return raw.replacingOccurrences(of: "https://s.youtube.com/", with: "https://www.youtube.com/")
         }
         guard let playback = trackingURL("videostatsPlaybackUrl"), let watchtime = trackingURL("videostatsWatchtimeUrl") else { return }
@@ -57,7 +68,9 @@ final class WatchHistoryReporter {
         let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
         let cpn = String((0..<16).map { _ in alphabet.randomElement() ?? "A" })
         let now = Date()
-        var fresh = Watch(identity: identity, videoID: videoID, playbackURL: playback, watchtimeURL: watchtime,
+        var fresh = Watch(identity: identity, auth: auth, client: client,
+                          clientVersion: result.clientVersion, videoID: videoID,
+                          playbackURL: playback, watchtimeURL: watchtime,
                           cpn: cpn, length: length, startedAt: now, lastPingAt: now, lastPosition: position,
                           pings: 0, playing: true)
         let fields: [(String, String)] = [
@@ -136,24 +149,12 @@ final class WatchHistoryReporter {
     }
 
     private func send(_ watch: inout Watch, base: String, fields: [(String, String)]) async -> Bool {
-        guard account.activeIdentity == watch.identity, let token = await account.accessToken() else { return false }
+        guard account.activeIdentity == watch.identity else { return false }
         let elapsed = Date().timeIntervalSince(watch.startedAt)
         guard let url = AccountParsing.statsPingURL(base: base, cpn: watch.cpn, length: watch.length,
-                                                    elapsed: elapsed, fields: fields) else { return false }
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("https://www.youtube.com/watch?v=\(watch.videoID)", forHTTPHeaderField: "Referer")
-        request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-        for attempt in 0..<2 {
-            guard let (_, response) = try? await account.networkSession.data(for: request) else {
-                if attempt == 0 { continue }
-                return false
-            }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if (200..<300).contains(status) { return true }
-            if attempt == 0, (500..<600).contains(status) { continue }
-            return false
-        }
-        return false
+                                                    elapsed: elapsed, fields: fields,
+                                                    client: watch.client,
+                                                    clientVersion: watch.clientVersion) else { return false }
+        return await account.sendWatchHistoryPing(url: url, videoID: watch.videoID, auth: watch.auth)
     }
 }

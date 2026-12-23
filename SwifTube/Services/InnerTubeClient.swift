@@ -23,7 +23,7 @@ enum APIError: LocalizedError {
 final class InnerTubeClient: @unchecked Sendable {
     static let shared = InnerTubeClient()
 
-    static let webVersion = "2.20251120.01.00"
+    static let webVersion = "2.20261222.00.00"
     static let browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
     static let videosTabParams = "EgZ2aWRlb3PyBgQKAjoA"
     static let shortsTabParams = "EgZzaG9ydHPyBgUKA5oBAA=="
@@ -230,11 +230,21 @@ final class InnerTubeClient: @unchecked Sendable {
 
     // MARK: - Shorts
 
-    func shortsFeed(token: String? = nil, seed: String? = nil) async throws -> (items: [VideoItem], continuation: String?) {
+    func shortsFeed(
+        token: String? = nil,
+        seed: String? = nil,
+        authorizedCall: ((String, [String: Any]) async throws -> JSONValue)? = nil
+    ) async throws -> (items: [VideoItem], continuation: String?) {
+        let personal = authorizedCall != nil
+        func request(_ endpoint: String, _ body: [String: Any]) async throws -> JSONValue {
+            if let authorizedCall { return try await authorizedCall(endpoint, body) }
+            return try await call(endpoint, body: body)
+        }
+
         var sequence: String
         if let token, !token.isEmpty {
             sequence = token
-        } else if let seed, !seed.isEmpty {
+        } else if let seed, !seed.isEmpty, !personal {
             // protobuf { 1: seed }, base64url encoded
             var bytes: [UInt8] = [0x0a, UInt8(min(seed.utf8.count, 127))]
             bytes.append(contentsOf: Array(seed.utf8.prefix(127)))
@@ -242,7 +252,7 @@ final class InnerTubeClient: @unchecked Sendable {
                 .replacingOccurrences(of: "+", with: "-")
                 .replacingOccurrences(of: "/", with: "_")
         } else {
-            let response = try await call("reel/reel_item_watch", body: [
+            let response = try await request("reel/reel_item_watch", [
                 "params": "CA8%3D", "disablePlayerResponse": true, "inputType": "REEL_WATCH_INPUT_TYPE_SEEDLESS",
             ])
             guard let seedContinuation = response["sequenceContinuation"]?.stringValue else {
@@ -255,7 +265,7 @@ final class InnerTubeClient: @unchecked Sendable {
             sequence = seedContinuation
         }
 
-        let response = try await call("reel/reel_watch_sequence", body: ["sequenceParams": sequence])
+        let response = try await request("reel/reel_watch_sequence", ["sequenceParams": sequence])
         var seen = Set<String>()
         var items: [VideoItem] = []
         for entry in response["entries"]?.arrayValue ?? [] {

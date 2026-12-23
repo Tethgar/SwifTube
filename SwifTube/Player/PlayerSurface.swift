@@ -21,6 +21,15 @@ final class PlayerSurfaceNSView: NSView {
         layer = root
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = NSColor.black.cgColor
+        // AVPlayerLayer tone maps HDR to SDR automatically, but on macOS 26+
+        // a layer's default preferredDynamicRange is `.standard`; opt into the
+        // full EDR range so HDR10/HLG video uses the display's headroom. Older
+        // systems use the legacy EDR opt-in instead.
+        if #available(macOS 26.0, *) {
+            playerLayer.preferredDynamicRange = .high
+        } else {
+            playerLayer.wantsExtendedDynamicRangeContent = true
+        }
         root.addSublayer(playerLayer)
     }
 
@@ -88,11 +97,15 @@ private struct ScrubTooltipWidthKey: PreferenceKey {
 }
 
 struct PlayerScrubBar: View {
+    static let heatmapHeight: CGFloat = 36
+
     let duration: Double
     let currentTime: Double
     let loadedTime: Double
     let chapters: [Chapter]
     let segments: [SponsorSegment]
+    let heatmap: [HeatMarker]
+    let heatmapEnabled: Bool
     let onSeek: (Double) -> Void
 
     @State private var dragFraction: Double?
@@ -104,6 +117,96 @@ struct PlayerScrubBar: View {
         chapters
             .filter { $0.start <= time }
             .max { $0.start < $1.start }
+    }
+
+    static func shouldShowHeatmap(
+        isActive: Bool,
+        isEnabled: Bool,
+        duration: Double,
+        markers: [HeatMarker]
+    ) -> Bool {
+        isActive && isEnabled && duration > 0 && !markers.isEmpty
+    }
+
+    /// Smooths YouTube's per-bucket intensity scores into normalized points
+    /// spanning the full scrub bar (x and y in 0...1), matching the upstream
+    /// Stream Tube graph.
+    static func smoothHeatmapPoints(_ markers: [HeatMarker], duration: Double) -> [CGPoint] {
+        guard duration > 0, !markers.isEmpty else { return [] }
+        var raw: [CGPoint] = markers.map { marker in
+            let center = marker.start + marker.duration * 0.5
+            return CGPoint(
+                x: min(1, max(0, center / duration)),
+                y: min(1, max(0, marker.intensity))
+            )
+        }
+        raw.sort { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+
+        let count = raw.count
+        var points: [CGPoint] = []
+        points.reserveCapacity(count + 2)
+        for index in 0..<count {
+            let intensity: CGFloat
+            if count == 1 {
+                intensity = raw[0].y
+            } else if index == 0 {
+                intensity = 0.75 * raw[0].y + 0.25 * raw[1].y
+            } else if index + 1 == count {
+                intensity = 0.25 * raw[count - 2].y + 0.75 * raw[count - 1].y
+            } else {
+                intensity = 0.20 * raw[index - 1].y + 0.60 * raw[index].y + 0.20 * raw[index + 1].y
+            }
+            points.append(CGPoint(x: raw[index].x, y: min(1, max(0, intensity))))
+        }
+        if let first = points.first, first.x > 0 {
+            points.insert(CGPoint(x: 0, y: first.y), at: 0)
+        }
+        if let last = points.last, last.x < 1 {
+            points.append(CGPoint(x: 1, y: last.y))
+        }
+        return points
+    }
+
+    /// Builds the filled area and top stroke of the "Most replayed" graph in
+    /// the given canvas size.
+    static func heatmapPaths(points: [CGPoint], size: CGSize) -> (fill: Path, stroke: Path)? {
+        guard points.count >= 2, size.width > 1, size.height > 1 else { return nil }
+        let screen = points.map { point in
+            CGPoint(
+                x: size.width * point.x,
+                y: size.height * (1 - (0.06 + 0.88 * point.y))
+            )
+        }
+        var fill = Path()
+        var stroke = Path()
+        fill.move(to: CGPoint(x: 0, y: size.height))
+        fill.addLine(to: screen[0])
+        stroke.move(to: screen[0])
+
+        let last = screen.count - 1
+        for index in 0..<last {
+            let p0 = screen[max(0, index - 1)]
+            let p1 = screen[index]
+            let p2 = screen[index + 1]
+            let p3 = screen[min(last, index + 2)]
+            let minY = min(p1.y, p2.y)
+            let maxY = max(p1.y, p2.y)
+            // Clamp Catmull-Rom tangents to each segment's vertical bounds so
+            // the curve stays smooth without dipping below the bar.
+            let control1 = CGPoint(
+                x: min(max(p1.x + (p2.x - p0.x) / 6, p1.x), p2.x),
+                y: min(max(p1.y + (p2.y - p0.y) / 6, minY), maxY)
+            )
+            let control2 = CGPoint(
+                x: min(max(p2.x - (p3.x - p1.x) / 6, p1.x), p2.x),
+                y: min(max(p2.y - (p3.y - p1.y) / 6, minY), maxY)
+            )
+            fill.addCurve(to: p2, control1: control1, control2: control2)
+            stroke.addCurve(to: p2, control1: control1, control2: control2)
+        }
+        fill.addLine(to: CGPoint(x: size.width, y: size.height))
+        fill.closeSubpath()
+        return (fill, stroke)
     }
 
     private var hoveredChapter: Chapter? {
@@ -122,42 +225,119 @@ struct PlayerScrubBar: View {
         return min(1, max(0, loadedTime / duration))
     }
 
+    private static func scrubFraction(forX x: CGFloat, inset: CGFloat, trackWidth: CGFloat) -> Double {
+        guard trackWidth > 0 else { return 0 }
+        return Double(min(1, max(0, (x - inset) / trackWidth)))
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(0, geo.size.width)
-            let barHeight: CGFloat = hovering || dragFraction != nil ? 6 : 4
+            let isActive = hovering || dragFraction != nil
+            let railHeight: CGFloat = 12
+            let barHeight: CGFloat = isActive ? 6 : 4
+            let barInset = max(0, (railHeight - barHeight) / 2)
+            let barTrackWidth = max(0, width - barInset * 2)
+            let playedHeight: CGFloat = 8
+            let playedInset = max(0, (railHeight - playedHeight) / 2)
+            let playedTrackWidth = max(0, width - playedInset * 2)
+            let playedWidth = playedTrackWidth * playedFraction
+            let thumbCenterX = playedInset + playedWidth
+            let thumbDiameter: CGFloat = dragFraction != nil ? 14 : 11
+            let heatmapVisible = Self.shouldShowHeatmap(
+                isActive: isActive,
+                isEnabled: heatmapEnabled,
+                duration: duration,
+                markers: heatmap
+            )
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.24)).frame(height: barHeight)
-                Capsule().fill(Color.white.opacity(0.38)).frame(width: width * bufferedFraction, height: barHeight)
-                ForEach(chapters.dropFirst()) { chapter in
-                    if duration > 0 {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.55))
-                            .frame(width: 1.5, height: barHeight + 3)
-                            .offset(x: min(width - 1, max(0, width * chapter.start / duration)))
-                    }
-                }
+                // Liquid Glass rail behind the progress, buffered, chapter and
+                // sponsor markers; older systems get the translucent fallback.
+                Capsule()
+                    .fill(Color.clear)
+                    .frame(height: 12)
+                    .glassSurface(
+                        in: Capsule(style: .continuous),
+                        interactive: false,
+                        fallbackFill: Color.white.opacity(0.16),
+                        fallbackStroke: Color.white.opacity(0.15)
+                    )
+                Capsule()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(width: barTrackWidth, height: barHeight)
+                    .offset(x: barInset)
+                Capsule()
+                    .fill(Color.white.opacity(0.38))
+                    .frame(width: barTrackWidth * bufferedFraction, height: barHeight)
+                    .offset(x: barInset)
                 ForEach(segments) { segment in
                     if duration > 0 {
-                        let startX = width * min(1, max(0, segment.start / duration))
-                        let endX = width * min(1, max(0, segment.end / duration))
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(Color(hex: segment.colorHex))
-                            .frame(width: max(2, endX - startX), height: barHeight)
-                            .offset(x: startX)
+                        let startX = barInset + barTrackWidth * min(1, max(0, segment.start / duration))
+                        let endX = barInset + barTrackWidth * min(1, max(0, segment.end / duration))
+                        let availableWidth = max(0, (width - barInset) - startX)
+                        let segmentWidth = min(availableWidth, max(barHeight, endX - startX))
+                        if segmentWidth > 0 {
+                            Capsule(style: .continuous)
+                                .fill(Color(hex: segment.colorHex))
+                                .frame(width: segmentWidth, height: barHeight)
+                                .offset(x: startX)
+                        }
                     }
                 }
-                Capsule().fill(Color.white).frame(width: width * playedFraction, height: barHeight)
+                if playedWidth > 0.5 {
+                    Capsule()
+                        .fill(Color.clear)
+                        .frame(width: playedWidth, height: playedHeight)
+                        .glassSurface(
+                            in: Capsule(style: .continuous),
+                            tint: Color.white.opacity(0.26),
+                            interactive: false,
+                            fallbackFill: Color.white.opacity(0.88)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.85), Color.white.opacity(0.18)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 0.75
+                                )
+                                .allowsHitTesting(false)
+                        )
+                        .offset(x: playedInset)
+                }
+                ForEach(chapters.dropFirst()) { chapter in
+                    if duration > 0 {
+                        let fraction = chapter.start / duration
+                        let passed = fraction <= playedFraction
+                        Rectangle()
+                            .fill(passed ? Color.black.opacity(0.4) : Color.white.opacity(0.58))
+                            .frame(width: 1.5, height: barHeight + 3)
+                            .offset(x: min(width - barInset - 1,
+                                           max(barInset, barInset + barTrackWidth * fraction)))
+                    }
+                }
                 Circle()
                     .fill(Color.white)
-                    .frame(width: dragFraction != nil ? 14 : 11, height: dragFraction != nil ? 14 : 11)
+                    .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                    .offset(x: min(width, width * playedFraction) - (dragFraction != nil ? 7 : 5.5))
+                    .offset(x: min(width - playedInset, max(playedInset, thumbCenterX)) - thumbDiameter / 2)
                     .opacity(hovering || dragFraction != nil || duration > 0 ? 1 : 0)
             }
             .frame(width: width, height: 20)
             .overlay(alignment: .topLeading) {
-                if let chapter = hoveredChapter, let hoverFraction, width > 0 {
+                if heatmapVisible {
+                    ScrubHeatmapGraph(markers: heatmap, duration: duration)
+                        .frame(width: width, height: Self.heatmapHeight)
+                        .offset(y: (20 - barHeight) / 2 - 1 - Self.heatmapHeight)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let chapter = hoveredChapter, let hoverFraction, playedTrackWidth > 0 {
                     let trimmed = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     let title = trimmed.isEmpty ? chapter.startText : trimmed
                     let measured = tooltipWidth > 0 ? tooltipWidth : 120
@@ -165,7 +345,7 @@ struct PlayerScrubBar: View {
                     let half = clampedWidth / 2
                     let minX = min(width / 2, half + 4)
                     let maxX = max(minX, width - half - 4)
-                    let x = min(max(width * hoverFraction, minX), maxX)
+                    let x = min(max(playedInset + playedTrackWidth * hoverFraction, minX), maxX)
                     Text(title)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
@@ -188,7 +368,7 @@ struct PlayerScrubBar: View {
                             }
                         )
                         .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
-                        .position(x: x, y: -8)
+                        .position(x: x, y: heatmapVisible ? -42 : -8)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
@@ -201,7 +381,9 @@ struct PlayerScrubBar: View {
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let location):
-                    hoverFraction = width > 0 ? min(1, max(0, location.x / width)) : nil
+                    hoverFraction = playedTrackWidth > 0
+                        ? Self.scrubFraction(forX: location.x, inset: playedInset, trackWidth: playedTrackWidth)
+                        : nil
                 case .ended:
                     hoverFraction = nil
                 }
@@ -209,12 +391,12 @@ struct PlayerScrubBar: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard duration > 0, width > 0 else { return }
-                        dragFraction = min(1, max(0, value.location.x / width))
+                        guard duration > 0, playedTrackWidth > 0 else { return }
+                        dragFraction = Self.scrubFraction(forX: value.location.x, inset: playedInset, trackWidth: playedTrackWidth)
                     }
                     .onEnded { value in
-                        guard duration > 0, width > 0 else { return }
-                        let fraction = min(1, max(0, value.location.x / width))
+                        guard duration > 0, playedTrackWidth > 0 else { return }
+                        let fraction = Self.scrubFraction(forX: value.location.x, inset: playedInset, trackWidth: playedTrackWidth)
                         dragFraction = nil
                         onSeek(fraction * duration)
                     }
@@ -223,6 +405,21 @@ struct PlayerScrubBar: View {
         }
         .frame(height: 20)
         .opacity(duration > 0 ? 1 : 0.45)
+    }
+}
+
+private struct ScrubHeatmapGraph: View {
+    let markers: [HeatMarker]
+    let duration: Double
+
+    var body: some View {
+        let points = PlayerScrubBar.smoothHeatmapPoints(markers, duration: duration)
+        Canvas { context, size in
+            guard let paths = PlayerScrubBar.heatmapPaths(points: points, size: size) else { return }
+            context.fill(paths.fill, with: .color(.white.opacity(0.22)))
+            context.stroke(paths.stroke, with: .color(.white.opacity(0.42)), lineWidth: 1.25)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -267,7 +464,9 @@ struct PlayerControlsBar: View {
     private let speeds: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     var body: some View {
-        VStack(spacing: 7) {
+        // Keep the scrub rail the same length as the controls capsule below,
+        // with compact vertical spacing between them.
+        VStack(spacing: 4) {
             PlayerScrubBarHost(player: player)
 
             ViewThatFits(in: .horizontal) {
@@ -347,7 +546,8 @@ struct PlayerControlsBar: View {
                     Button {
                         player.setQuality(nil)
                     } label: {
-                        menuChoice("Auto", selected: player.selectedVariantID == nil)
+                        menuChoice(player.autoSelectionIsHDR ? "Auto · HDR" : "Auto",
+                                   selected: player.selectedVariantID == nil)
                     }
                     Divider()
                     ForEach(player.variants) { variant in
@@ -358,7 +558,9 @@ struct PlayerControlsBar: View {
                         }
                     }
                 } label: {
-                    menuLabel(player.selectedVariant?.label ?? "Auto", symbol: "slider.horizontal.3", dimmed: false)
+                    menuLabel(player.selectedVariant?.label
+                              ?? (player.autoSelectionIsHDR ? "Auto · HDR" : "Auto"),
+                              symbol: "slider.horizontal.3", dimmed: false)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -412,6 +614,13 @@ struct PlayerControlsBar: View {
 
             PlayerMoreMenu(player: player)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .glassSurface(
+            in: RoundedRectangle(cornerRadius: 17, style: .continuous),
+            interactive: false,
+            fallbackFill: .clear
+        )
     }
 
     private func menuLabel(_ text: String, symbol: String?, dimmed: Bool) -> some View {
@@ -475,7 +684,9 @@ private struct PlayerScrubBarHost: View {
             currentTime: player.currentTime,
             loadedTime: player.loadedTime,
             chapters: player.chapters,
-            segments: player.markerSegments
+            segments: player.markerSegments,
+            heatmap: player.heatmap,
+            heatmapEnabled: player.settings.data.showHeatmap
         ) { target in
             player.seek(to: target)
         }
@@ -580,6 +791,22 @@ private final class ChromeActivityClock {
 
 // MARK: - Full player chrome (video + overlays + controls)
 
+/// Thresholds for pinch transitions between the full video player and the
+/// floating mini player. Pinching in (shrinking) minimizes; pinching out
+/// (enlarging) restores the full player.
+enum PlayerPinchGesture {
+    static let transitionThreshold: CGFloat = 0.12
+    static let minimumScaleDelta: CGFloat = 0.08
+
+    static func wantsMiniPlayer(magnification: CGFloat) -> Bool {
+        magnification <= 1 - transitionThreshold
+    }
+
+    static func wantsFullPlayer(magnification: CGFloat) -> Bool {
+        magnification >= 1 + transitionThreshold
+    }
+}
+
 struct PlayerChrome: View {
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
@@ -639,7 +866,7 @@ struct PlayerChrome: View {
                         .frame(maxWidth: 460)
                         .textSelection(.enabled)
                     Button("Try Again") { player.retry() }
-                        .buttonStyle(AccentButtonStyle(theme: theme))
+                        .buttonStyle(VideoOverlayButtonStyle())
                         .padding(.top, 2)
                 }
                 .padding(24)
@@ -657,7 +884,14 @@ struct PlayerChrome: View {
                         player.togglePlayPause()
                     } label: {
                         ZStack {
-                            Circle().fill(Color.black.opacity(0.55)).frame(width: 66, height: 66)
+                            Circle()
+                                .fill(Color.clear)
+                                .frame(width: 66, height: 66)
+                                .glassSurface(
+                                    in: Circle(),
+                                    interactive: true,
+                                    fallbackFill: Color.black.opacity(0.55)
+                                )
                             if player.isBuffering {
                                 ProgressView().controlSize(.regular).tint(.white)
                             } else {
@@ -677,7 +911,7 @@ struct PlayerChrome: View {
                 if controlsVisible {
                     VStack(spacing: 8) {
                         if let toast = player.activeSkipToast {
-                            SponsorSkipBanner(toast: toast, player: player, theme: theme)
+                            SponsorSkipBanner(toast: toast, player: player)
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                         PlayerControlsBar(
@@ -692,9 +926,8 @@ struct PlayerChrome: View {
                         )
                     }
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 14)
                     .padding(.top, 26)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom))
                     .contentShape(Rectangle())
                     // Clicks in the padding around the controls belong to the
                     // controls, not to the click-to-play gesture underneath.
@@ -724,6 +957,17 @@ struct PlayerChrome: View {
         .onTapGesture {
             if player.phase == .ready { player.togglePlayPause() }
         }
+        .simultaneousGesture(
+            MagnifyGesture(minimumScaleDelta: PlayerPinchGesture.minimumScaleDelta)
+                .onEnded { value in
+                    guard PlayerPinchGesture.wantsMiniPlayer(magnification: value.magnification) else { return }
+                    if let onMiniPlayer {
+                        onMiniPlayer()
+                    } else {
+                        app.enterMiniPlayer()
+                    }
+                }
+        )
         .onChange(of: playbackActive) { _, active in
             if active {
                 if hovering { pointerActivity() } else { stopHidingChrome() }
@@ -748,8 +992,10 @@ struct PlayerChrome: View {
         }
         // The player is a dark surface in both app themes; without this the
         // borderless Menu labels (CC, quality, speed) inherit the light-mode
-        // control text color and render black on the video.
+        // control text color and render black on the video. Keep every
+        // in-player control white regardless of the app's accent color.
         .environment(\.colorScheme, .dark)
+        .tint(.white)
     }
 
     /// Shows the controls and cursor, then hides both again when the pointer
@@ -941,7 +1187,6 @@ struct PointerActivityMonitor: NSViewRepresentable {
 struct SponsorSkipBanner: View {
     let toast: SponsorSkipToast
     let player: PlayerController
-    let theme: Theme
 
     var body: some View {
         HStack(spacing: 10) {
@@ -955,12 +1200,12 @@ struct SponsorSkipBanner: View {
                 Button("Undo") { player.undoLastSkip() }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(.white)
             } else {
                 Button("Skip") { player.skipActiveSegment() }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(.white)
             }
             Button {
                 player.dismissSkipToast()
@@ -971,8 +1216,12 @@ struct SponsorSkipBanner: View {
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
-        .background(Color.black.opacity(0.82), in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+        .glassSurface(
+            in: Capsule(style: .continuous),
+            interactive: false,
+            fallbackFill: Color.black.opacity(0.82),
+            fallbackStroke: Color.white.opacity(0.15)
+        )
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -999,8 +1248,11 @@ struct CaptionOverlay: View {
 /// Floating mini player docked to the bottom-right of the window while the
 /// user browses other pages — SwifTube's version of YouTube's miniplayer (I).
 struct MiniPlayerView: View {
+    /// Shared inset from the mini player's edges to the expand, close, and
+    /// play/pause controls so all three corner buttons sit evenly.
+    static let controlEdgePadding: CGFloat = 10
+
     @Environment(AppState.self) private var app
-    @Environment(\.theme) private var theme
     @State private var hovering = false
 
     private var player: PlayerController { app.player }
@@ -1026,9 +1278,7 @@ struct MiniPlayerView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
                     Button("Try Again") { player.retry() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(theme.accent)
+                        .buttonStyle(VideoOverlayButtonStyle())
                 }
             case .ready:
                 if !player.isPlaying, !player.isBuffering {
@@ -1041,17 +1291,19 @@ struct MiniPlayerView: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 4) {
-                    Spacer()
                     if controlsVisible {
                         miniButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Open in watch page") {
                             app.expandMiniPlayer()
                         }
+                    }
+                    Spacer(minLength: 0)
+                    if controlsVisible {
                         miniButton(symbol: "xmark", help: "Close miniplayer") {
                             app.closeMiniPlayer()
                         }
                     }
                 }
-                .padding(7)
+                .padding(Self.controlEdgePadding)
                 .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
                 .opacity(controlsVisible ? 1 : 0)
 
@@ -1065,8 +1317,9 @@ struct MiniPlayerView: View {
                             Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: 12.5, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
+                                .frame(width: 26, height: 26)
+                                .glassSurface(in: Circle(), interactive: true)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help(player.isPlaying ? "Pause (Space)" : "Play (Space)")
@@ -1077,9 +1330,9 @@ struct MiniPlayerView: View {
                         Spacer(minLength: 6)
                         MiniPlayerTimeLabel(player: player)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, Self.controlEdgePadding)
                     .padding(.top, 22)
-                    .padding(.bottom, 9)
+                    .padding(.bottom, Self.controlEdgePadding)
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
                     .contentShape(Rectangle())
                     // Clicks on the control strip don't toggle playback.
@@ -1092,6 +1345,7 @@ struct MiniPlayerView: View {
         }
         .aspectRatio(16 / 9, contentMode: .fit)
         .frame(width: 360)
+        .tint(.white)
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
@@ -1101,6 +1355,13 @@ struct MiniPlayerView: View {
         .onTapGesture {
             if player.phase == .ready { player.togglePlayPause() }
         }
+        .simultaneousGesture(
+            MagnifyGesture(minimumScaleDelta: PlayerPinchGesture.minimumScaleDelta)
+                .onEnded { value in
+                    guard PlayerPinchGesture.wantsFullPlayer(magnification: value.magnification) else { return }
+                    app.expandMiniPlayer()
+                }
+        )
         .animation(.easeOut(duration: 0.16), value: controlsVisible)
     }
 
@@ -1110,8 +1371,12 @@ struct MiniPlayerView: View {
                 .font(.system(size: 11.5, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 26, height: 26)
-                .background(Circle().fill(Color.black.opacity(0.55)))
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                .glassSurface(
+                    in: Circle(),
+                    interactive: true,
+                    fallbackFill: Color.black.opacity(0.55),
+                    fallbackStroke: Color.white.opacity(0.18)
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)

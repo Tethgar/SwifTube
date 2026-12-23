@@ -8,6 +8,37 @@ struct SwifTubeCoreTests {
 
     // MARK: Filter encoding
 
+    // MARK: - Endless scrolling
+
+    @Test func endlessScrollTriggersNearBottomAndResetsFailureAwayFromBottom() {
+        #expect(EndlessScroll.bottomDistance(contentOffsetY: 0, contentHeight: 1200, containerHeight: 600) == 600)
+        #expect(EndlessScroll.bottomDistance(contentOffsetY: 600, contentHeight: 1200, containerHeight: 600) == 0)
+        #expect(EndlessScroll.bottomDistance(contentOffsetY: 900, contentHeight: 1200, containerHeight: 600) == 0)
+        #expect(EndlessScroll.bottomDistance(contentOffsetY: -120, contentHeight: 1200, containerHeight: 600) == 720)
+        #expect(EndlessScroll.bottomDistance(contentOffsetY: 0, contentHeight: 300, containerHeight: 600) == 0)
+        #expect(EndlessScroll.shouldTrigger(distance: EndlessScroll.threshold))
+        #expect(!EndlessScroll.shouldTrigger(distance: EndlessScroll.threshold + 1))
+
+        // Re-arming must stay reachable even when a feed's total overflow is
+        // much smaller than the nominal 560pt reset threshold.
+        #expect(EndlessScroll.failureResetDistance(overflow: 1000) == 500)
+        #expect(EndlessScroll.failureResetDistance(overflow: 600) == 300)
+        #expect(EndlessScroll.failureResetDistance(overflow: 400) == 300)
+        #expect(EndlessScroll.failureResetDistance(overflow: 320) == 300)
+        #expect(EndlessScroll.failureResetDistance(overflow: 301) == 281)
+        #expect(EndlessScroll.failureResetDistance(overflow: 300) == nil)
+        #expect(EndlessScroll.failureResetDistance(overflow: 0) == nil)
+        #expect(EndlessScroll.shouldResetFailure(distance: 501, overflow: 1000))
+        #expect(!EndlessScroll.shouldResetFailure(distance: 500, overflow: 1000))
+        #expect(EndlessScroll.shouldResetFailure(distance: 301, overflow: 400))
+        #expect(!EndlessScroll.shouldResetFailure(distance: 300, overflow: 400))
+        #expect(EndlessScroll.shouldResetFailure(distance: 321, overflow: 320))
+        #expect(!EndlessScroll.shouldResetFailure(distance: 300, overflow: 320))
+        // Very short feeds require the footer's explicit Retry button instead
+        // of relying on a scroll-away distance that can never be reached.
+        #expect(!EndlessScroll.shouldResetFailure(distance: 600, overflow: 300))
+    }
+
     @Test func searchFilterEncodingMatchesYouTubeProtobuf() {
         #expect(SearchFilter().encode() == nil)
         #expect(SearchFilter(kind: 1).encode() == "EgIQAQ==")
@@ -28,7 +59,11 @@ struct SwifTubeCoreTests {
         data.setMinimalTitleBar(true)
         #expect(data.isMinimalTitleBar)
         #expect(TopBarView.resolvedHeight(for: data) == 0)
-        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.compactHeight)
+        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.minimalChromeAnchorHeight)
+        #expect(TopBarView.minimalChromeAnchorHeight == 42)
+        #expect(HomeView.topPadding == TabStripVisibility.height + 8)
+        #expect(TopAreaHoverMonitor.hideDelay >= 0.2 && TopAreaHoverMonitor.hideDelay <= 0.6)
+        #expect(HomeView.topPadding == 44)
 
         data.compactTitleBarHeight = false
         #expect(!data.isMinimalTitleBar)
@@ -137,7 +172,111 @@ struct SwifTubeCoreTests {
         #expect(!WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 760, isTheater: false))
         #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 1440, isTheater: true))
         #expect(AppWindowMetrics.minWidth == 540)
+
+        // The watch page sidebar clears the floating minimal title bar.
+        #expect(TopBarView.minimalContentTopInset == 44)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: false, isFullScreenTheater: false, isNarrow: false) == 30)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: true, isFullScreenTheater: false, isNarrow: false) == 44)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: true, isFullScreenTheater: true, isNarrow: false) == 22)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: false, isFullScreenTheater: false, isNarrow: true) == 0)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: false, isTheater: false, isFullScreenTheater: false, isNarrow: false) == 0)
         #expect(AppWindowMetrics.minHeight == 360)
+    }
+
+    @Test func fullScreenTheaterRoundsViewportCornersOverBlack() {
+        let radius = AppWindowMetrics.resolvedViewportCornerRadius
+        let blackViewport = AppWindowMetrics.usesBlackViewportBackground
+        #expect(AppWindowMetrics.viewportCornerRadius == 17)
+
+        // Full-screen theater rounds the viewport below the menu bar in both themes
+        // and uses a black backdrop so the antialiased edge does not show a light rim.
+        #expect(radius(false, true, true) == AppWindowMetrics.viewportCornerRadius)
+        #expect(radius(true, true, true) == AppWindowMetrics.viewportCornerRadius)
+        #expect(blackViewport(false, true, true))
+        #expect(blackViewport(true, true, true))
+        #expect(!blackViewport(false, true, false))
+
+        // Existing windowed/light-full-screen behavior stays intact.
+        #expect(radius(false, false, true) == AppWindowMetrics.viewportCornerRadius)
+        #expect(radius(true, false, true) == 0)
+        #expect(radius(false, true, false) == 0)
+        #expect(radius(true, true, false) == 0)
+        #expect(radius(false, false, false) == AppWindowMetrics.viewportCornerRadius)
+        #expect(radius(true, false, false) == 0)
+        #expect(!blackViewport(false, false, true))
+        #expect(!blackViewport(false, false, false))
+    }
+
+    @Test func softScrollEdgesOnlyFadeAtOverflowingEdges() {
+        #expect(SoftScrollEdges.state(contentOffsetX: 0, contentInsetLeading: 0,
+                                      contentSizeWidth: 700, containerWidth: 600) == .init(leading: false, trailing: true))
+        #expect(SoftScrollEdges.state(contentOffsetX: 50, contentInsetLeading: 0,
+                                      contentSizeWidth: 700, containerWidth: 600) == .init(leading: true, trailing: true))
+        #expect(SoftScrollEdges.state(contentOffsetX: 100, contentInsetLeading: 0,
+                                      contentSizeWidth: 700, containerWidth: 600) == .init(leading: true, trailing: false))
+        #expect(SoftScrollEdges.state(contentOffsetX: -6, contentInsetLeading: 6,
+                                      contentSizeWidth: 700, containerWidth: 600) == .init(leading: false, trailing: true))
+        #expect(SoftScrollEdges.state(contentOffsetX: 0, contentInsetLeading: 0,
+                                      contentSizeWidth: 500, containerWidth: 600) == .init(leading: false, trailing: false))
+    }
+
+    @Test @MainActor func middleClickTabOpeningPreferenceControlsFocus() {
+        #expect(AppSettingsData().middleClickTabOpening == .focused)
+        #expect(MiddleClickTabOpening.focused.label == "Focused")
+        #expect(MiddleClickTabOpening.background.label == "Unfocused in background")
+        #expect(MiddleClickTabOpening.focused.selectsNewTab(hasExistingTabs: true))
+        #expect(!MiddleClickTabOpening.background.selectsNewTab(hasExistingTabs: true))
+        #expect(MiddleClickTabOpening.background.selectsNewTab(hasExistingTabs: false))
+
+        let defaults = UserDefaults(suiteName: "swiftube-tests-middle-click-\(UUID().uuidString)")!
+        defaults.set(try! JSONEncoder().encode(["themeMode": "dark"]), forKey: AppSettings.storageKey)
+        #expect(AppSettings(store: defaults).data.middleClickTabOpening == .focused)
+
+        var settings = AppSettingsData()
+        settings.middleClickTabOpening = .background
+        let data = try! JSONEncoder().encode(settings)
+        #expect(try! JSONDecoder().decode(AppSettingsData.self, from: data).middleClickTabOpening == .background)
+    }
+
+    @Test func pinchGestureTransitionsBetweenFullAndMiniPlayer() {
+        #expect(PlayerPinchGesture.wantsMiniPlayer(magnification: 0.85))
+        #expect(!PlayerPinchGesture.wantsMiniPlayer(magnification: 0.95))
+        #expect(!PlayerPinchGesture.wantsMiniPlayer(magnification: 1.0))
+        #expect(PlayerPinchGesture.wantsFullPlayer(magnification: 1.15))
+        #expect(!PlayerPinchGesture.wantsFullPlayer(magnification: 1.05))
+        #expect(!PlayerPinchGesture.wantsFullPlayer(magnification: 1.0))
+    }
+
+    @Test func browserTabMiniPlayerLandingSkipsTrailingPlayerRoutes() {
+        var tab = BrowserTab(path: [.home, .search(query: "swift"), .watch(videoID: "a"), .watch(videoID: "b")],
+                             cachedTitle: "Watch B")
+        #expect(tab.miniPlayerLandingRoute == .search(query: "swift"))
+        tab.popToMiniPlayerLandingRoute()
+        #expect(tab.path == [.home, .search(query: "swift")])
+        #expect(tab.cachedTitle == nil)
+        #expect(tab.forwardStack == [.watch(videoID: "b"), .watch(videoID: "a")])
+        #expect(tab.forwardTarget == .watch(videoID: "a"))
+
+        var onlyWatch = BrowserTab(path: [.watch(videoID: "a")])
+        #expect(onlyWatch.miniPlayerLandingRoute == nil)
+        onlyWatch.popToMiniPlayerLandingRoute()
+        #expect(onlyWatch.path == [.watch(videoID: "a")])
+
+        let shortsTrail = BrowserTab(path: [.home, .shorts, .watch(videoID: "a")])
+        #expect(shortsTrail.miniPlayerLandingRoute == .home)
+    }
+
+    @Test func softVerticalScrollEdgesOnlyFadeAtOverflowingEdges() {
+        #expect(SoftVerticalScrollEdges.state(contentOffsetY: 0, contentInsetTop: 0,
+                                              contentSizeHeight: 900, containerHeight: 600) == .init(top: false, bottom: true))
+        #expect(SoftVerticalScrollEdges.state(contentOffsetY: 150, contentInsetTop: 0,
+                                              contentSizeHeight: 900, containerHeight: 600) == .init(top: true, bottom: true))
+        #expect(SoftVerticalScrollEdges.state(contentOffsetY: 300, contentInsetTop: 0,
+                                              contentSizeHeight: 900, containerHeight: 600) == .init(top: true, bottom: false))
+        #expect(SoftVerticalScrollEdges.state(contentOffsetY: -6, contentInsetTop: 6,
+                                              contentSizeHeight: 900, containerHeight: 600) == .init(top: false, bottom: true))
+        #expect(SoftVerticalScrollEdges.state(contentOffsetY: 0, contentInsetTop: 0,
+                                              contentSizeHeight: 600, containerHeight: 600) == .init(top: false, bottom: false))
     }
 
     @Test func sidebarIconsOnlyNarrowsSidebar() {
@@ -149,6 +288,28 @@ struct SwifTubeCoreTests {
         #expect(SidebarLayout.width(for: data) == SidebarLayout.iconsOnlyWidth)
         #expect(SidebarLayout.iconsOnlyWidth == 80)
         #expect(SidebarLayout.iconButtonSize == 40)
+
+        // Icons-only rows center their icon column beneath the yellow traffic
+        // light in every titlebar mode (and under the custom full-screen one).
+        let regular = AppSettingsData()
+        #expect(AppWindowMetrics.trafficLightCenterX(for: regular, isWindowFullScreen: false) == 49)
+        #expect(SidebarLayout.iconsOnlyRowPadding(for: regular) == (19, 1))
+        var compact = AppSettingsData()
+        compact.compactTitleBarHeight = true
+        #expect(AppWindowMetrics.trafficLightCenterX(for: compact, isWindowFullScreen: false) == 41)
+        #expect(SidebarLayout.iconsOnlyRowPadding(for: compact) == (11, 9))
+        var minimal = AppSettingsData()
+        minimal.setMinimalTitleBar(true)
+        #expect(AppWindowMetrics.trafficLightCenterX(for: minimal, isWindowFullScreen: false) == 44)
+        #expect(SidebarLayout.iconsOnlyRowPadding(for: minimal) == (14, 6))
+        #expect(AppWindowMetrics.trafficLightCenterX(for: minimal, isWindowFullScreen: true) == 44)
+        #expect(SidebarLayout.iconsOnlyRowPadding(for: minimal, isWindowFullScreen: true) == (14, 6))
+        for settings in [regular, compact, minimal] {
+            let padding = SidebarLayout.iconsOnlyRowPadding(for: settings)
+            let rowCenter = padding.leading + SidebarLayout.iconsOnlyRowWidth / 2
+            #expect(rowCenter == AppWindowMetrics.trafficLightCenterX(for: settings, isWindowFullScreen: false))
+            #expect(padding.leading + padding.trailing == SidebarLayout.iconsOnlyHorizontalPadding * 2)
+        }
 
         #expect(SettingsSection.appearance.title == "Appearance")
         #expect(!SettingsSection.allCases.contains { $0.title == "Visual Settings" })
@@ -225,16 +386,46 @@ struct SwifTubeCoreTests {
         #expect(TabStripVisibility.isVisible(tabCount: 2, isFullScreen: false, isPointerInTopBand: true))
         #expect(!TabStripVisibility.isVisible(tabCount: 3, isFullScreen: true, isPointerInTopBand: true))
 
-        // The Home page keeps the strip visible even without title-bar hover.
-        #expect(TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false, isHomePage: true))
+        // Home keeps multiple tabs visible without hover, but a single tab's
+        // hidden bubble leaves only the new-tab button, which waits for the
+        // top-band hover just like on Shorts and other single-tab pages.
+        #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false, isHomePage: true))
+        #expect(TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: true, isHomePage: true))
         #expect(TabStripVisibility.isVisible(tabCount: 2, isFullScreen: false, isPointerInTopBand: false, isHomePage: true))
         #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: false, isPointerInTopBand: false, isHomePage: false))
         #expect(!TabStripVisibility.isVisible(tabCount: 1, isFullScreen: true, isPointerInTopBand: true, isHomePage: true))
-        #expect(TabStripVisibility.reservesContentSpace(isHomePage: true, isFullScreen: false))
-        #expect(!TabStripVisibility.reservesContentSpace(isHomePage: false, isFullScreen: false))
-        #expect(!TabStripVisibility.reservesContentSpace(isHomePage: true, isFullScreen: true))
         #expect(TabStripVisibility.height == 36)
         #expect(TabStripVisibility.topPadding == TabStripVisibility.horizontalPadding)
+        #expect(TabStripVisibility.itemSpacing == 4)
+
+        // Any single tab hides its bubble for every page; the new-tab button
+        // then sits at the trailing edge of the strip.
+        #expect(TabStripVisibility.hidesSingleTab(tabCount: 1))
+        #expect(!TabStripVisibility.hidesSingleTab(tabCount: 0))
+        #expect(!TabStripVisibility.hidesSingleTab(tabCount: 2))
+
+        // Native full screen keeps traffic lights visible on Home and reveals
+        // them on title-bar hover elsewhere.
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: true))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: true))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false))
+        #expect(!AppWindowMetrics.showsTrafficLightBackdrop(isDark: true, isTopAreaHovering: false))
+        #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: true, isTopAreaHovering: true))
+        #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: false, isTopAreaHovering: false))
+        #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: false, isTopAreaHovering: true))
+        // Video pages collapse the sidebar: lights hide until top-band hover.
+        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: true))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true, isSidebarVisible: false))
     }
 
     @Test func tabStripHoverBandsFollowTitleBarHeight() {
@@ -266,13 +457,13 @@ struct SwifTubeCoreTests {
             ) == TabStripVisibility.height
         )
 
-        // Switching between page tabs and video tabs (which auto-collapse the
-        // sidebar) must not shift the strip horizontally.
-        #expect(TabStripVisibility.leadingInset(sidebarWidth: 80) == 80)
+        // Tabs stay anchored near the traffic lights regardless of sidebar
+        // width/visibility or full-screen mode.
         for width in [SidebarLayout.iconsOnlyWidth, SidebarLayout.minimalWidth, SidebarLayout.regularWidth] {
-            #expect(TabStripVisibility.leadingInset(sidebarWidth: width) == width)
-            #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: width) == width + TabStripVisibility.horizontalPadding)
+            #expect(TabStripVisibility.leadingInset(sidebarWidth: width) == TabStripVisibility.trafficLightLeadingInset)
+            #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: width) == TabStripVisibility.trafficLightLeadingInset + TabStripVisibility.horizontalPadding)
         }
+        #expect(TabStripVisibility.trafficLightLeadingInset == 80)
         #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: SidebarLayout.iconsOnlyWidth) == 88)
     }
 
@@ -343,6 +534,133 @@ struct SwifTubeCoreTests {
         #expect(tracker.end() == nil)
     }
 
+    @Test @MainActor func swipeNavigationYieldsToOverflowingHorizontalScroller() {
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        let horizontal = NSScrollView(frame: NSRect(x: 20, y: 100, width: 200, height: 40))
+        horizontal.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 40))
+        content.addSubview(horizontal)
+
+        #expect(SwipeNavigationMonitor.containsOverflowingHorizontalScrollView(
+            in: content, at: NSPoint(x: 100, y: 120)))
+        #expect(!SwipeNavigationMonitor.containsOverflowingHorizontalScrollView(
+            in: content, at: NSPoint(x: 300, y: 120)))
+
+        let fitting = NSScrollView(frame: NSRect(x: 20, y: 20, width: 200, height: 40))
+        fitting.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 40))
+        content.addSubview(fitting)
+        #expect(!SwipeNavigationMonitor.containsOverflowingHorizontalScrollView(
+            in: content, at: NSPoint(x: 100, y: 40)))
+    }
+
+    @Test func shortsLayoutFitsWindowedWidthsWithoutOverflow() {
+        // Typical window: card fills the height (with padding) and the info
+        // panel narrows to fit alongside it.
+        if case .sideBySide(let cardHeight, let infoWidth) = ShortsLayout.layout(contentWidth: 684, contentHeight: 733) {
+            #expect(cardHeight == 733 - ShortsLayout.verticalPadding * 2)
+            #expect(infoWidth >= ShortsLayout.minInfoWidth)
+            #expect(infoWidth < ShortsLayout.maxInfoWidth)
+            let cardWidth = ShortsLayout.cardWidth(forCardHeight: cardHeight)
+            let total = cardWidth + infoWidth
+                + ShortsLayout.compactColumnSpacing
+                + ShortsLayout.compactHorizontalPadding
+                + ShortsLayout.compactTrailingPadding
+            #expect(abs(total - 684) < 0.01)
+        } else {
+            Issue.record("Expected side-by-side layout at 684pt content width")
+        }
+
+        // Full-width window keeps the tall card and the full info column.
+        if case .sideBySide(let cardHeight, let infoWidth) = ShortsLayout.layout(contentWidth: 1200, contentHeight: 900) {
+            #expect(cardHeight == 900 - ShortsLayout.verticalPadding * 2)
+            #expect(infoWidth == ShortsLayout.maxInfoWidth)
+        } else {
+            Issue.record("Expected side-by-side layout in a wide window")
+        }
+
+        // When a full-height card leaves too little room for the info panel,
+        // the card still fills the height but the info panel stacks below.
+        if case .stacked(let cardHeight, let infoWidth) = ShortsLayout.layout(contentWidth: 555, contentHeight: 742) {
+            #expect(infoWidth == 511)
+            #expect(cardHeight == 742 - ShortsLayout.verticalPadding * 2)
+        } else {
+            Issue.record("Expected stacked layout at 555pt content width")
+        }
+        if case .stacked(let cardHeight, let infoWidth) = ShortsLayout.layout(contentWidth: 336, contentHeight: 727) {
+            #expect(infoWidth == 292)
+            #expect(cardHeight < 727 - ShortsLayout.verticalPadding * 2)
+        } else {
+            Issue.record("Expected stacked layout at 336pt content width")
+        }
+    }
+
+    @Test func shortsSwipeTrackerMapsVerticalSwipesToNavigation() {
+        var tracker = VerticalSwipeTracker()
+        #expect(tracker.end() == nil)
+        tracker.add(horizontal: 0, vertical: -100)
+        #expect(tracker.totalY == 0)
+
+        tracker.begin()
+        #expect(tracker.isTracking)
+        tracker.add(horizontal: 4, vertical: -30)
+        #expect(tracker.isVerticalSwipe)
+        tracker.add(horizontal: 8, vertical: -40)
+        #expect(tracker.end() == .next)
+        #expect(!tracker.isTracking)
+
+        tracker.begin()
+        tracker.add(horizontal: -5, vertical: 70)
+        #expect(tracker.end() == .previous)
+
+        tracker.begin()
+        tracker.add(horizontal: 80, vertical: 60)
+        #expect(!tracker.isVerticalSwipe)
+        #expect(tracker.end() == nil)
+
+        tracker.begin()
+        tracker.add(horizontal: 2, vertical: -40)
+        #expect(tracker.end() == nil)
+    }
+
+    @Test func pullToRefreshTrackerRequiresTopPullRelease() {
+        var tracker = PullToRefreshTracker()
+        tracker.begin(atTop: false)
+        tracker.add(vertical: 100)
+        #expect(tracker.progress == 0)
+        var ended = tracker.end()
+        #expect(!ended)
+
+        tracker.begin(atTop: true)
+        tracker.add(vertical: 32)
+        #expect(abs(tracker.progress - 0.5) < 0.0001)
+        #expect(!tracker.isTriggered)
+        ended = tracker.end()
+        #expect(!ended)
+        #expect(!tracker.isTracking)
+
+        tracker.begin(atTop: true)
+        tracker.add(vertical: 80)
+        #expect(tracker.progress == 1)
+        #expect(tracker.isTriggered)
+        ended = tracker.end()
+        #expect(ended)
+        #expect(!tracker.isTracking)
+
+        // Reversing past the starting point cancels progress.
+        tracker.begin(atTop: true)
+        tracker.add(vertical: 40)
+        tracker.add(vertical: -50)
+        #expect(tracker.progress == 0)
+        ended = tracker.end()
+        #expect(!ended)
+
+        tracker.begin(atTop: true)
+        tracker.add(vertical: 100)
+        tracker.cancel()
+        #expect(tracker.progress == 0)
+        ended = tracker.end()
+        #expect(!ended)
+    }
+
     // MARK: Scrub bar chapter lookup
 
     @Test func scrubBarChapterLookupMatchesHoveredTime() {
@@ -361,6 +679,51 @@ struct SwifTubeCoreTests {
         #expect(PlayerScrubBar.chapter(at: 10, in: []) == nil)
         let lateStart = [Chapter(title: "After intro", start: 15, thumbnail: nil)]
         #expect(PlayerScrubBar.chapter(at: 10, in: lateStart) == nil)
+    }
+
+    @Test func scrubBarHeatmapSmoothingAndVisibility() {
+        let markers = [
+            HeatMarker(start: 0, duration: 20, intensity: 0),
+            HeatMarker(start: 20, duration: 20, intensity: 1),
+            HeatMarker(start: 40, duration: 20, intensity: 0.2),
+        ]
+        let points = PlayerScrubBar.smoothHeatmapPoints(markers, duration: 60)
+        #expect(points.count == 5)
+        #expect(points.first?.x == 0)
+        #expect(points.last?.x == 1)
+        #expect(points.allSatisfy { (0...1).contains($0.x) && (0...1).contains($0.y) })
+        #expect(abs(points[1].x - 10.0 / 60.0) < 0.0001)
+        #expect(abs(points[1].y - 0.25) < 0.0001)
+        #expect(abs(points[2].y - 0.64) < 0.0001)
+        #expect(abs(points[3].y - 0.40) < 0.0001)
+
+        let single = PlayerScrubBar.smoothHeatmapPoints(
+            [HeatMarker(start: 5, duration: 5, intensity: 0.3)],
+            duration: 20
+        )
+        #expect(single.count == 3)
+        #expect(single.first?.x == 0 && single.last?.x == 1)
+        #expect(single.allSatisfy { abs($0.y - 0.3) < 0.0001 })
+        #expect(PlayerScrubBar.smoothHeatmapPoints([], duration: 60).isEmpty)
+        #expect(PlayerScrubBar.smoothHeatmapPoints(markers, duration: 0).isEmpty)
+
+        #expect(PlayerScrubBar.shouldShowHeatmap(isActive: true, isEnabled: true, duration: 60, markers: markers))
+        #expect(!PlayerScrubBar.shouldShowHeatmap(isActive: false, isEnabled: true, duration: 60, markers: markers))
+        #expect(!PlayerScrubBar.shouldShowHeatmap(isActive: true, isEnabled: false, duration: 60, markers: markers))
+        #expect(!PlayerScrubBar.shouldShowHeatmap(isActive: true, isEnabled: true, duration: 0, markers: markers))
+        #expect(!PlayerScrubBar.shouldShowHeatmap(isActive: true, isEnabled: true, duration: 60, markers: []))
+
+        if let paths = PlayerScrubBar.heatmapPaths(points: points, size: CGSize(width: 200, height: 36)) {
+            let strokeBounds = paths.stroke.boundingRect
+            let fillBounds = paths.fill.boundingRect
+            #expect(strokeBounds.minX >= -0.01 && strokeBounds.maxX <= 200.01)
+            #expect(strokeBounds.minY >= -0.01 && strokeBounds.maxY <= 36.01)
+            #expect(fillBounds.minX >= -0.01 && fillBounds.maxX <= 200.01)
+            #expect(fillBounds.minY >= -0.01 && abs(fillBounds.maxY - 36) < 0.01)
+        } else {
+            Issue.record("Expected heatmap paths for a valid canvas")
+        }
+        #expect(PlayerScrubBar.heatmapPaths(points: [], size: CGSize(width: 200, height: 36)) == nil)
     }
 
     // MARK: Signed-in playback helpers
@@ -393,10 +756,23 @@ struct SwifTubeCoreTests {
         #expect(parsed?.width == 640)
         #expect(parsed?.height == 360)
         #expect(parsed?.fps == 25)
+        #expect(parsed?.dynamicRange == "")
+        let hdrParsed = YtDlpStreamOutput.parse("3840\n2160\n60\nHDR10\nav01.0.13M.10\nhttps://cdn.example/hdr.mp4\n")
+        #expect(hdrParsed?.url == "https://cdn.example/hdr.mp4")
+        #expect(hdrParsed?.width == 3840)
+        #expect(hdrParsed?.height == 2160)
+        #expect(hdrParsed?.fps == 60)
+        #expect(hdrParsed?.dynamicRange == "HDR10")
+        #expect(hdrParsed?.codec == "av01.0.13M.10")
         let missing = YtDlpStreamOutput.parse("NA\nNA\nNA\nhttps://cdn.example/video.mp4")
         #expect(missing?.width == 0)
         #expect(missing?.fps == 0)
         #expect(YtDlpStreamOutput.parse("no stream here") == nil)
+
+        let hdrQuality = DownloadQuality.bestHDR
+        #expect(DownloadQuality.allCases.contains(.bestHDR))
+        #expect(hdrQuality.ffmpegSelector.contains("dynamic_range^=HDR"))
+        #expect(hdrQuality.muxedSelector.contains("dynamic_range^=HDR"))
     }
 
     @Test @MainActor func playbackAuthUsesActiveAccountCredential() async {
@@ -429,6 +805,13 @@ struct SwifTubeCoreTests {
         } else {
             Issue.record("Signed-out manager should not provide playback auth")
         }
+
+        // Watch-history pings must never attach session cookies to another host.
+        let rejected = await browserManager.sendWatchHistoryPing(
+            url: URL(string: "https://example.com/api/stats/watchtime?docid=x")!,
+            videoID: "dQw4w9WgXcQ", auth: browserAuth!
+        )
+        #expect(!rejected)
     }
 
     // MARK: Time helpers
@@ -474,6 +857,14 @@ struct SwifTubeCoreTests {
         #expect(InnerTubeParser.parseYouTubeURL("https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA") == .channel("UCsBjURrPoezykLs9EqgamOA"))
         #expect(InnerTubeParser.parseYouTubeURL("https://example.com/watch?v=dQw4w9WgXcQ") == nil)
         #expect(InnerTubeParser.parseYouTubeURL("how to make coffee") == nil)
+
+        #expect(AppState.validatedYouTubeLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?.host == "www.youtube.com")
+        #expect(AppState.validatedYouTubeLink("https://youtu.be/dQw4w9WgXcQ?t=1")?.host == "youtu.be")
+        #expect(AppState.validatedYouTubeLink("http://music.youtube.com/watch?v=dQw4w9WgXcQ") != nil)
+        #expect(AppState.validatedYouTubeLink("ftp://www.youtube.com/watch?v=dQw4w9WgXcQ") == nil)
+        #expect(AppState.validatedYouTubeLink("https://example.com/watch?v=dQw4w9WgXcQ") == nil)
+        #expect(AppState.validatedYouTubeLink("https://notyoutube.com/watch?v=dQw4w9WgXcQ") == nil)
+        #expect(AppState.validatedYouTubeLink("   ") == nil)
     }
 
     // MARK: JSON traversal
@@ -609,6 +1000,32 @@ struct SwifTubeCoreTests {
         #expect(InnerTubeParser.chaptersFromDescription("0:00 only one").isEmpty)
     }
 
+    @Test func watchInfoParsesMostReplayedHeatmap() throws {
+        let json = try JSONValue.parse(Data(#"""
+        {
+          "contents": { "twoColumnWatchNextResults": {} },
+          "engagementPanels": [
+            { "macroMarkersListEntity": { "markersList": {
+              "markerType": "MARKER_TYPE_CHAPTERS",
+              "markers": [{ "startMillis": "0", "durationMillis": "1000", "intensityScoreNormalized": "1" }]
+            } } },
+            { "macroMarkersListEntity": { "markersList": {
+              "markerType": "MARKER_TYPE_HEATMAP",
+              "markers": [
+                { "startMillis": "0", "durationMillis": "15000", "intensityScoreNormalized": "0.25" },
+                { "startMillis": 15000, "durationMillis": 15000, "intensityScoreNormalized": 1 }
+              ]
+            } } }
+          ]
+        }
+        """#.utf8))
+        let info = InnerTubeParser.parseWatchInfo(json, videoID: "heatmapVid", requestedPlaylistID: nil)
+        #expect(info.heatmap == [
+            HeatMarker(start: 0, duration: 15, intensity: 0.25),
+            HeatMarker(start: 15, duration: 15, intensity: 1),
+        ])
+    }
+
     @Test func commentsFromEntityPayloads() throws {
         let json = try JSONValue.parse(Data(#"""
         {
@@ -663,17 +1080,198 @@ struct SwifTubeCoreTests {
         v2160.m3u8
         """
         let variants = StreamResolver.parseVariants(master, masterURL: "https://manifest.example.com/master.m3u8")
-        #expect(variants.map(\.label) == ["2160p60", "1080p60", "720p"])
+        #expect(variants.map(\.label) == ["2160p60", "1080p60 HDR", "1080p60", "720p"])
         let best1080 = variants.first { $0.label == "1080p60" }
         #expect(best1080?.url == "https://manifest.example.com/v1080high.m3u8")
         #expect(best1080?.bandwidth == 8_000_000)
         #expect(best1080?.isHDR == false)
+        let hdr1080 = variants.first { $0.label == "1080p60 HDR" }
+        #expect(hdr1080?.url == "https://manifest.example.com/v1080hdr.m3u8")
+        #expect(hdr1080?.isHDR == true)
+        #expect(hdr1080?.videoCodec == "vp09.02.51.10")
         #expect(variants.last?.url == "https://cdn.example.com/v720.m3u8")
         #expect(StreamResolver.qualityClass(width: 1920, height: 960) == 1080)
         #expect(StreamResolver.qualityClass(width: 1080, height: 1920) == 1080)
         #expect(StreamResolver.isHDRCodecs("vp09.02.51.10"))
         #expect(StreamResolver.isHDRCodecs("av01.0.12M.10.0.110.09.16.09.0"))
+        #expect(StreamResolver.isHDRCodecs("dvh1.08.06"))
         #expect(!StreamResolver.isHDRCodecs("avc1.64002a"))
+        #expect(!StreamResolver.isHDRCodecs("hvc1.2.4.L150.B0"))
+    }
+
+    @Test func hlsVariantParsingHonorsHDRRangeAndCodecLabels() {
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS="vp09.00.51.08,mp4a.40.2",VIDEO-RANGE=SDR
+        sdr-vp9.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=16000000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS="vp09.02.51.10,mp4a.40.2",VIDEO-RANGE=PQ
+        hdr10.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="hvc1.2.4.L150.B0,mp4a.40.2",VIDEO-RANGE=HLG
+        hlg.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="av01.0.09M.10.0.110.09.16.09.0",VIDEO-RANGE=PQ
+        av1-hdr10.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.64002a,mp4a.40.2",VIDEO-RANGE=SDR
+        avc-sdr.m3u8
+        """
+        let variants = StreamResolver.parseVariants(master, masterURL: "https://manifest.example.com/master.m3u8")
+        #expect(variants.map(\.label) == ["2160p60 HDR", "2160p60", "1080p60 HDR", "1080p60"])
+        // Both HDR and SDR 4K renditions survive even though they share
+        // resolution and frame rate; SDR VP9 stays SDR because VIDEO-RANGE=SDR.
+        #expect(variants[0].url == "https://manifest.example.com/hdr10.m3u8")
+        #expect(variants[0].isHDR && variants[0].videoCodec == "vp09.02.51.10")
+        #expect(variants[1].url == "https://manifest.example.com/sdr-vp9.m3u8")
+        #expect(!variants[1].isHDR)
+        // At 1080p60 HDR, HEVC wins the codec preference over AV1.
+        #expect(variants[2].url == "https://manifest.example.com/hlg.m3u8")
+        #expect(variants.filter { $0.height == 1080 && $0.isHDR }.count == 1)
+        #expect(variants[3].url == "https://manifest.example.com/avc-sdr.m3u8")
+    }
+
+    @Test func masterPlaylistFilteringKeepsAudioAndDropsVP9CodecAttribute() throws {
+        let master = """
+        #EXTM3U
+        #EXT-X-INDEPENDENT-SEGMENTS
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="English",DEFAULT=YES,URI="audio/en.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="Spanish",URI="https://cdn.example.com/audio/es.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=16000000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS="vp09.02.51.10,mp4a.40.2",VIDEO-RANGE=PQ,AUDIO="aac"
+        variants/hdr.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.64002a,mp4a.40.2",VIDEO-RANGE=SDR,AUDIO="aac"
+        https://cdn.example.com/variants/sdr.m3u8
+        """
+        let normalized = StreamResolver.normalizedMasterPlaylist(master, baseURL: "https://manifest.example.com/master.m3u8")
+        #expect(normalized.contains("URI=\"https://manifest.example.com/audio/en.m3u8\""))
+        #expect(normalized.contains("https://manifest.example.com/variants/hdr.m3u8"))
+        let variants = StreamResolver.parseVariants(normalized, masterURL: "https://manifest.example.com/master.m3u8")
+        let hdr = try #require(variants.first { $0.isHDR })
+        let sdr = try #require(variants.first { !$0.isHDR })
+
+        let hdrOnly = try #require(StreamResolver.filteredMasterPlaylist(normalized, variants: [hdr]))
+        #expect(hdrOnly.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",DEFAULT=YES,URI=\"https://manifest.example.com/audio/en.m3u8\""))
+        #expect(hdrOnly.contains("https://manifest.example.com/variants/hdr.m3u8"))
+        #expect(!hdrOnly.contains("sdr.m3u8"))
+        #expect(!hdrOnly.contains("CODECS="))
+        #expect(hdrOnly.contains("VIDEO-RANGE=PQ"))
+        #expect(hdrOnly.contains("RESOLUTION=3840x2160"))
+
+        let sdrOnly = try #require(StreamResolver.filteredMasterPlaylist(normalized, variants: [sdr]))
+        #expect(sdrOnly.contains("CODECS=\"avc1.64002a,mp4a.40.2\""))
+        #expect(sdrOnly.contains("https://cdn.example.com/variants/sdr.m3u8"))
+        #expect(!sdrOnly.contains("hdr.m3u8"))
+        #expect(StreamResolver.filteredMasterPlaylist(normalized, variants: []) == nil)
+    }
+
+    @Test func playbackVariantSelectionPrefersHDRWhenEligible() throws {
+        let hevcSDR = VideoVariant(url: "sdr4k", width: 3840, height: 2160, fps: 60, bandwidth: 20_000_000,
+                                   codecs: "hvc1.2.4.L150.B0", label: "2160p60", isHDR: false,
+                                   videoCodec: "hvc1")
+        let vp9HD = VideoVariant(url: "hdr1080", width: 1920, height: 1080, fps: 60, bandwidth: 8_000_000,
+                                 codecs: "vp09.02.41.10", label: "1080p60 HDR", isHDR: true,
+                                 videoCodec: "vp09.02.41.10")
+        let vp9HDR4K = VideoVariant(url: "hdr4k", width: 3840, height: 2160, fps: 60, bandwidth: 32_000_000,
+                                    codecs: "vp09.02.51.10", label: "2160p60 HDR", isHDR: true,
+                                    videoCodec: "vp09.02.51.10")
+        let all = [vp9HDR4K, hevcSDR, vp9HD]
+        let mac27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        let mac26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+
+        let autoHDR = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: nil, preferHDR: true, hdrDisplayEligible: true, osVersion: mac27))
+        #expect(autoHDR.isHDR)
+        #expect(autoHDR.selectedVariantID == nil)
+        #expect(autoHDR.variants.map(\.url) == ["hdr4k", "hdr1080"])
+
+        // No HDR display, HDR preference off, or a Mac that cannot decode VP9
+        // falls back to the SDR rendition in Auto.
+        let sdrDisplay = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: nil, preferHDR: true, hdrDisplayEligible: false, osVersion: mac27))
+        #expect(!sdrDisplay.isHDR)
+        #expect(sdrDisplay.variants.map(\.url) == ["sdr4k"])
+        let prefOff = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: nil, preferHDR: false, hdrDisplayEligible: true, osVersion: mac27))
+        #expect(prefOff.variants.map(\.url) == ["sdr4k"])
+        let oldOS = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: nil, preferHDR: true, hdrDisplayEligible: true, osVersion: mac26))
+        #expect(oldOS.variants.map(\.url) == ["sdr4k"])
+
+        // Default-quality ceiling narrows the HDR pool and records the cap.
+        let capped = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: nil, preferHDR: true, hdrDisplayEligible: true,
+            defaultQualityHeight: 1080, respectDefaultQuality: true, osVersion: mac27))
+        #expect(capped.isHDR)
+        #expect(capped.selectedVariantID == "hdr1080")
+        #expect(capped.variants.map(\.url) == ["hdr1080"])
+
+        // A quality group offering both AV1 and VP9 HDR keeps a decodable
+        // alternative: on M3 macOS 27 AV1 is fine, on pre-M3 macOS 27 VP9 is
+        // retained, and on macOS 26 (no VP9) hardware AV1 is retained.
+        let av1HDR = VideoVariant(url: "av1", width: 1920, height: 1080, fps: 60, bandwidth: 6_000_000,
+                                  codecs: "av01.0.09M.10", label: "1080p60 HDR", isHDR: true,
+                                  videoCodec: "av01.0.09m.10")
+        let vp9HDR = VideoVariant(url: "vp9", width: 1920, height: 1080, fps: 60, bandwidth: 7_000_000,
+                                  codecs: "vp09.02.41.10", label: "1080p60 HDR", isHDR: true,
+                                  videoCodec: "vp09.02.41.10")
+        let mixedMaster = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="av01.0.09M.10",VIDEO-RANGE=PQ
+        https://cdn.example.com/av1.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="vp09.02.41.10",VIDEO-RANGE=PQ
+        https://cdn.example.com/vp9.m3u8
+        """
+        let m3 = StreamResolver.parseVariants(mixedMaster, masterURL: "https://manifest.example.com/master.m3u8",
+                                              osVersion: mac27, av1Supported: true)
+        #expect(m3.map(\.url) == ["https://cdn.example.com/av1.m3u8"])
+        let preM3 = StreamResolver.parseVariants(mixedMaster, masterURL: "https://manifest.example.com/master.m3u8",
+                                                 osVersion: mac27, av1Supported: false)
+        #expect(preM3.map(\.url) == ["https://cdn.example.com/vp9.m3u8"])
+        let mac26HardwareAV1 = StreamResolver.parseVariants(mixedMaster, masterURL: "https://manifest.example.com/master.m3u8",
+                                                            osVersion: mac26, av1Supported: true)
+        #expect(mac26HardwareAV1.map(\.url) == ["https://cdn.example.com/av1.m3u8"])
+        #expect(!av1HDR.videoCodec.isEmpty && !vp9HDR.videoCodec.isEmpty)
+
+        // When no HDR rendition fits under the default cap, the closest
+        // (lowest) HDR rendition is pinned instead of leaving Auto uncapped.
+        let capFallback = try #require(StreamResolver.selectPlaybackVariants(
+            [vp9HDR4K, hevcSDR], manual: nil, preferHDR: true, hdrDisplayEligible: true,
+            defaultQualityHeight: 720, respectDefaultQuality: true,
+            osVersion: mac27, av1Supported: true))
+        #expect(capFallback.variants.map(\.url) == ["hdr4k"])
+        #expect(capFallback.selectedVariantID == "hdr4k")
+
+        // Explicit manual picks override Auto, and unsupported manual codecs
+        // are rejected instead of producing an unplayable item.
+        let manualSDR = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: hevcSDR, preferHDR: true, hdrDisplayEligible: true, osVersion: mac27))
+        #expect(!manualSDR.isHDR)
+        #expect(manualSDR.selectedVariantID == "sdr4k")
+        #expect(manualSDR.variants.map(\.url) == ["sdr4k"])
+        let manualHDR = try #require(StreamResolver.selectPlaybackVariants(
+            all, manual: vp9HDR4K, preferHDR: false, hdrDisplayEligible: false, osVersion: mac27))
+        #expect(manualHDR.isHDR)
+        #expect(manualHDR.selectedVariantID == "hdr4k")
+        #expect(StreamResolver.selectPlaybackVariants(
+            all, manual: vp9HDR4K, preferHDR: true, hdrDisplayEligible: true, osVersion: mac26) == nil)
+    }
+
+    @Test func variantPlaybackGatingAndFormatHDRDetection() throws {
+        let vp9 = VideoVariant(url: "v1", width: 3840, height: 2160, fps: 60, bandwidth: 30_000_000,
+                               codecs: "vp09.02.51.10", label: "2160p60 HDR", isHDR: true,
+                               videoCodec: "vp09.02.51.10")
+        #expect(StreamResolver.isVariantPlayable(vp9, osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
+        #expect(!StreamResolver.isVariantPlayable(vp9, osVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 6, patchVersion: 0)))
+        let hevc = VideoVariant(url: "v2", width: 3840, height: 2160, fps: 60, bandwidth: 20_000_000,
+                                codecs: "hvc1.2.4.L150.B0", label: "2160p60 HDR", isHDR: true,
+                                videoCodec: "hvc1")
+        #expect(StreamResolver.isVariantPlayable(hevc, osVersion: OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)))
+
+        let hdrJSON = try JSONValue.parse(Data(#"{"mimeType":"video/mp4; codecs=\"av01.0.13M.10.0.110.09.16.09.0\"","qualityLabel":"2160p60 HDR","dynamicRange":"HDR10","colorInfo":{"transferCharacteristics":"COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084"}}"#.utf8))
+        #expect(StreamResolver.isHDRFormat(hdrJSON))
+        let sdrJSON = try JSONValue.parse(Data(#"{"mimeType":"video/mp4; codecs=\"avc1.64002A\"","qualityLabel":"1080p60","dynamicRange":"SDR","colorInfo":{"transferCharacteristics":"COLOR_TRANSFER_CHARACTERISTICS_BT709"}}"#.utf8))
+        #expect(!StreamResolver.isHDRFormat(sdrJSON))
+        #expect(StreamResolver.isHDRMetadata(dynamicRange: "HDR10+", codecs: "av01.0.13M.10"))
+        #expect(StreamResolver.isHDRMetadata(dynamicRange: "HLG", codecs: "hvc1.2.4.L150.B0"))
+        #expect(StreamResolver.isHDRMetadata(dynamicRange: "", qualityLabel: "2160p60 HDR"))
+        #expect(StreamResolver.videoCodec(fromMimeType: "video/mp4; codecs=\"av01.0.13M.10.0.110.09.16.09.0, mp4a.40.2\"") == "av01.0.13m.10.0.110.09.16.09.0")
+        #expect(StreamResolver.videoCodec(fromCodecString: "mp4a.40.2, hvc1.2.4.L150.B0") == "hvc1.2.4.l150.b0")
     }
 
     @Test func playerDetailsExtractsCaptionsAndMetadata() throws {
@@ -897,6 +1495,26 @@ struct LibraryStoreTests {
         return (LibraryStore(path: path), path)
     }
 
+    @Test func seenShortsPersistAcrossReopen() {
+        let (store, path) = makeStore()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        #expect(!store.hasSeenShort("short-a"))
+        store.markShortSeen("short-a")
+        store.markShortSeen("short-a")
+        #expect(store.hasSeenShort("short-a"))
+        store.recordHistory(
+            video: VideoItem(id: "short-b", title: "Short B", thumbnail: "", isShort: true),
+            progress: 1,
+            duration: 15
+        )
+        #expect(store.hasSeenShort("short-b"))
+
+        let reopened = LibraryStore(path: path)
+        #expect(reopened.hasSeenShort("short-a"))
+        #expect(reopened.hasSeenShort("short-b"))
+        #expect(!reopened.hasSeenShort("short-c"))
+    }
+
     @Test func playlistsSeededAndItemsToggle() {
         let (store, path) = makeStore()
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -1109,6 +1727,7 @@ struct BrandingSettingsTests {
         #expect(settings.data.appIcon == .swiftube)
         #expect(settings.data.autoPiP == .both)
         #expect(settings.data.dearrowShowOriginalTitle == true)
+        #expect(settings.data.showHeatmap == true)
         #expect(settings.data.sponsorBlockActions == SponsorCategory.defaultActions)
     }
 
@@ -1318,6 +1937,32 @@ struct AutoPiPTests {
         defaults.set(Data(#"{"autoPiP":"bogus","themeMode":"light"}"#.utf8), forKey: AppSettings.storageKey)
         #expect(AppSettings(store: defaults).data == AppSettingsData())
     }
+
+    @Test func mostReplayedGraphSettingDefaultsOnAndPersists() {
+        #expect(AppSettingsData().showHeatmap)
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let settings = AppSettings(store: defaults)
+        settings.data.showHeatmap = false
+        #expect(AppSettings(store: defaults).data.showHeatmap == false)
+        settings.reset()
+        #expect(settings.data.showHeatmap)
+    }
+
+    @Test func hdrPlaybackSettingDefaultsOnAndPersists() {
+        #expect(AppSettingsData().preferHDR)
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let settings = AppSettings(store: defaults)
+        settings.data.preferHDR = false
+        #expect(AppSettings(store: defaults).data.preferHDR == false)
+        settings.reset()
+        #expect(settings.data.preferHDR)
+
+        // Saves written before the toggle existed keep HDR enabled.
+        defaults.set(Data(#"{"preferHDR":null,"themeMode":"dark"}"#.utf8), forKey: AppSettings.storageKey)
+        #expect(AppSettings(store: defaults).data.preferHDR)
+    }
 }
 
 @Suite("Account and sign-in")
@@ -1412,6 +2057,27 @@ struct AccountTests {
         #expect(!AccountParsing.sameAccount(stored("a", "Me", "@me"), stored("b", "Me", "@me2")))
         #expect(!AccountParsing.sameAccount(stored("a", "Me", "@me"), stored("b", "Me", nil)))
         #expect(!AccountParsing.sameAccount(stored("a", "", nil), stored("b", "", nil)))
+    }
+
+    // MARK: Feeds
+
+    @Test func longVideosDropsShortsChannellessAndDuplicates() {
+        let page = FeedPage(
+            items: [
+                .video(VideoItem(id: "regular1", title: "Regular", channelName: "Creator", publishedText: "2 days ago")),
+                .video(VideoItem(id: "short1", title: "A Short", channelName: "Creator", viewsText: "1M views", isShort: true)),
+                .video(VideoItem(id: "noChannel", title: "No channel", viewsText: "5K views")),
+                .video(VideoItem(id: "regular1", title: "Duplicate", channelName: "Creator")),
+                .channel(ChannelItem(id: "UCchannel")),
+            ],
+            continuation: "next-token",
+            chips: [FeedChip(title: "All", selected: true)]
+        )
+        let filtered = AccountParsing.longVideos(page)
+        #expect(filtered.items.compactMap(\.video?.id) == ["regular1"])
+        #expect(filtered.items.first?.video?.publishedTimestamp != nil)
+        #expect(filtered.continuation == "next-token")
+        #expect(filtered.chips.map(\.title) == ["All"])
     }
 
     // MARK: Subscriptions
@@ -1620,6 +2286,107 @@ struct AccountTests {
         #expect(next.entries[0].progress == 120)
     }
 
+    @Test func historySectionsResolveDayHeadersAndContinuation() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 13))!
+        func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
+            Int(calendar.startOfDay(for: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+                .timeIntervalSince1970)
+        }
+        func section(_ title: String, _ id: String) -> String {
+            """
+            {"itemSectionRenderer":{"header":{"itemSectionHeaderRenderer":{"title":{"simpleText":"\(title)"}}},
+             "contents":[{"videoRenderer":{"videoId":"\(id)","title":{"simpleText":"Video"}}}]}}
+            """
+        }
+        let root = try json("""
+        {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            \(section("Today", "todayVid01")),
+            \(section("Today", "todayVid02")),
+            \(section("Yesterday", "yestVid0001")),
+            \(section("Monday", "monVid00001")),
+            \(section("Dec 16", "dec16Vid001")),
+            \(section("Dec 16, 2024", "oldVid00001")),
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next-page"}}}}
+        ]}}}}]}}}
+        """)
+        let page = AccountParsing.parseHistoryPage(root, now: now, calendar: calendar)
+        #expect(page.entries.map(\.video.id) == ["todayVid01", "todayVid02", "yestVid0001", "monVid00001", "dec16Vid001", "oldVid00001"])
+        #expect(page.continuation == "next-page")
+        #expect(page.entries.map(\.watchedDay) == [
+            dayStart(2026, 12, 23), dayStart(2026, 12, 23), dayStart(2026, 12, 22),
+            dayStart(2026, 12, 21), dayStart(2026, 12, 16), dayStart(2024, 12, 16),
+        ])
+
+        let continued = try json("""
+        {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+            \(section("Dec 15", "dec15Vid001")),
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"page-three"}}}}
+        ]}}]}
+        """)
+        let next = AccountParsing.parseHistoryPage(continued, now: now, calendar: calendar)
+        #expect(next.entries.map(\.video.id) == ["dec15Vid001"])
+        #expect(next.entries.first?.watchedDay == dayStart(2026, 12, 15))
+        #expect(next.continuation == "page-three")
+
+        #expect(TimeFormat.historyDayLabel(for: dayStart(2026, 12, 23), now: now, calendar: calendar) == "today")
+        #expect(TimeFormat.historyDayLabel(for: dayStart(2026, 12, 22), now: now, calendar: calendar) == "yesterday")
+        #expect(TimeFormat.historyDayLabel(for: dayStart(2026, 12, 21), now: now, calendar: calendar) == "Monday")
+        #expect(TimeFormat.historyDayLabel(for: dayStart(2026, 12, 16), now: now, calendar: calendar) == "Dec 16")
+        #expect(TimeFormat.historyDayLabel(for: dayStart(2024, 12, 16), now: now, calendar: calendar) == "Dec 16, 2024")
+    }
+
+    @Test @MainActor func historyImportWalksAllContinuationPages() async throws {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let manager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+
+        let pages: [[String: Any]] = [
+            // An empty first page must not stop older history from importing.
+            ["contents": [["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "t1"]]]]]],
+            ["contents": [
+                ["videoRenderer": ["videoId": "histPage2a", "title": ["simpleText": "Two A"]]],
+                ["videoRenderer": ["videoId": "histPage2b", "title": ["simpleText": "Two B"]]],
+                ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "t2"]]]],
+            ]],
+            ["contents": [
+                ["videoRenderer": ["videoId": "histPage3a", "title": ["simpleText": "Three A"]]],
+                ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "t3"]]]],
+            ]],
+            ["contents": [
+                ["videoRenderer": ["videoId": "histPage4a", "title": ["simpleText": "Four A"]]],
+                ["videoRenderer": ["videoId": "histPage4b", "title": ["simpleText": "Four B"]]],
+                ["continuationItemRenderer": ["continuationEndpoint": ["continuationCommand": ["token": "t4"]]]],
+            ]],
+            ["contents": [
+                // Duplicate of an earlier page is ignored by the importer.
+                ["videoRenderer": ["videoId": "histPage2a", "title": ["simpleText": "Two A"]]],
+                ["videoRenderer": ["videoId": "histPage5a", "title": ["simpleText": "Five A"]]],
+            ]],
+        ]
+        var requestedTokens: [String?] = []
+        manager.historyPageFetcher = { body in
+            let token = body["continuation"] as? String
+            requestedTokens.append(token)
+            let index = token.flatMap { Int($0.dropFirst()) } ?? 0
+            let data = try JSONSerialization.data(withJSONObject: pages[index])
+            return try JSONValue.parse(data)
+        }
+        let imported = await manager.importWatchHistory(into: store)
+        #expect(requestedTokens == [nil, "t1", "t2", "t3", "t4"])
+        #expect(imported == 6)
+        #expect(store.history.count == 6)
+        #expect(Set(store.history.map(\.video.id)) == Set(
+            ["histPage2a", "histPage2b", "histPage3a", "histPage4a", "histPage4b", "histPage5a"]
+        ))
+        #expect(store.historyEntry(for: "histPage5a") != nil)
+    }
+
     @Test func statsPingURLMergesAndDeduplicatesFields() {
         let base = "https://www.youtube.com/api/stats/watchtime?ns=yt&el=detailpage&cpn=oldcpn&len=999&c=OLD"
         let url = AccountParsing.statsPingURL(
@@ -1644,6 +2411,42 @@ struct AccountTests {
         #expect(text.contains("state=playing"))
         #expect(text.contains("final=1"))
         #expect(text.contains("rt=12.500"))
+    }
+
+    @Test func webWatchHistoryPingURLAndBootstrapParsers() {
+        let base = "https://www.youtube.com/api/stats/watchtime?ns=yt&el=detailpage&cpn=oldcpn&len=999&c=OLD&ver=1"
+        let url = AccountParsing.statsPingURL(
+            base: base, cpn: "WEB-CPN_12345678", length: 300.5, elapsed: 12.25,
+            fields: [("cmt", "12.000"), ("st", "0.000"), ("et", "12.000"),
+                     ("state", "playing"), ("rtn", "1"), ("rti", "1"),
+                     ("idpj", "-1"), ("ldpj", "-1")],
+            client: .web, clientVersion: "2.20261222.00.00"
+        )
+        let text = url?.absoluteString ?? ""
+        #expect(text.contains("cpn=WEB-CPN_12345678"))
+        #expect(!text.contains("cpn=oldcpn"))
+        #expect(text.contains("c=WEB"))
+        #expect(!text.contains("TVHTML5"))
+        #expect(text.contains("cver=2.20261222.00.00"))
+        #expect(text.contains("cplayer=UNIPLAYER"))
+        #expect(text.contains("cplatform=DESKTOP"))
+        #expect(text.contains("cos=Windows"))
+        #expect(text.contains("cosver=10.0"))
+        #expect(text.contains("cbr=Chrome"))
+        #expect(text.contains("cbrver=140.0.0.0"))
+        #expect(text.contains("ver=2"))
+        #expect(text.contains("len=300.500"))
+        #expect(text.contains("rt=12.250"))
+        #expect(text.contains("state=playing"))
+
+        let html = #"{"INNERTUBE_CLIENT_VERSION":"2.20261222.00.00","jsUrl":"\/s\/player\/abc123\/player_embed_es6_tcl.vflset\/en_US\/base.js"}"#
+        #expect(AccountParsing.parseWebClientVersion(html) == "2.20261222.00.00")
+        #expect(AccountParsing.parseWebPlayerScriptURL(html)
+                == "https://www.youtube.com/s/player/abc123/player_embed_es6_tcl.vflset/en_US/base.js")
+        #expect(AccountParsing.parseWebPlayerScriptURL(#"{"jsUrl":"https://evil.example/s/player/abc/base.js"}"#) == nil)
+        #expect(AccountParsing.parseWebPlayerScriptURL(#"{"jsUrl":"https://www.youtube.com/s/player/abc/other.js"}"#) == nil)
+        #expect(AccountParsing.parseSignatureTimestamp("var x={signatureTimestamp:20802001};") == 20802001)
+        #expect(AccountParsing.parseSignatureTimestamp("var x={signatureTimestamp: notANumber};") == nil)
     }
 
     @Test func remoteHistoryAndSearchMerge() {
@@ -1679,6 +2482,63 @@ struct AccountTests {
         #expect(store.searchHistory.contains("remote newest"))
         #expect(store.searchHistory.firstIndex(of: "remote newest")! < store.searchHistory.firstIndex(of: "remote older")!)
         #expect(store.mergeRemoteSearchHistory(["remote newest"]) == 0)
+    }
+
+    @Test @MainActor func remoteHistoryDayDatesMarkImportedAndRepairLegacy() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Calendar.current.timeZone
+        func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
+            Int(calendar.startOfDay(for: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+                .timeIntervalSince1970)
+        }
+        func remote(_ id: String, day: Int? = nil) -> RemoteHistoryEntry {
+            RemoteHistoryEntry(video: VideoItem(id: id, title: id, durationSeconds: 300),
+                               progress: 30, watchedDay: day)
+        }
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        let local = VideoItem(id: "localVid001", title: "Local", durationSeconds: 200)
+        store.recordHistory(video: local, progress: 42, duration: 200)
+        let localBefore = store.historyEntry(for: local.id)!
+
+        // Old-style imported rows with artificial one-hour-ago timestamps.
+        let importedAt = localBefore.watchedAt - 86_400
+        #expect(store.mergeRemoteHistory([
+            remote("legacyA0001"), remote("legacyB0001"), remote("legacyC0001"),
+            remote("legacyD0001"),
+        ], importedAt: importedAt) == 4)
+        #expect(!store.historyEntry(for: "legacyA0001")!.isImported)
+        #expect(store.historyEntry(for: "legacyA0001")!.watchedAt == importedAt - 3600)
+
+        let day = dayStart(2026, 12, 16)
+        let entries = [
+            remote("legacyA0001", day: day), remote("legacyB0001", day: day),
+            remote("legacyC0001", day: day), remote("legacyD0001", day: day),
+            remote("newVid00001", day: day), remote("localVid001", day: day),
+        ]
+        let merged = store.mergeRemoteHistory(entries, importedAt: localBefore.watchedAt + 10)
+        #expect(merged == 5, "four legacy repairs + one new import")
+        for id in ["legacyA0001", "legacyB0001", "legacyC0001", "legacyD0001", "newVid00001"] {
+            let entry = store.historyEntry(for: id)!
+            #expect(entry.isImported)
+            #expect(entry.watchedAt >= day && entry.watchedAt < day + 86_400)
+            #expect(TimeFormat.historyDayLabel(for: entry.watchedAt, now: Date(timeIntervalSince1970: TimeInterval(localBefore.watchedAt)),
+                                              calendar: calendar) == "Dec 16")
+        }
+        // A genuinely local watch keeps its exact timestamp and relative label.
+        let localAfter = store.historyEntry(for: local.id)!
+        #expect(localAfter.watchedAt == localBefore.watchedAt)
+        #expect(!localAfter.isImported)
+        #expect(localAfter.progress == 42)
+        // Re-syncing the same day is a no-op (no repeated timestamp churn).
+        #expect(store.mergeRemoteHistory(entries, importedAt: localBefore.watchedAt + 20) == 0)
+
+        let reopened = LibraryStore(path: path)
+        #expect(reopened.historyEntry(for: "legacyA0001")?.isImported == true)
+        #expect(reopened.historyEntry(for: "newVid00001")?.isImported == true)
+        #expect(reopened.historyEntry(for: local.id)?.isImported == false)
+        #expect(reopened.historyEntry(for: "legacyA0001")?.watchedAt == store.historyEntry(for: "legacyA0001")?.watchedAt)
     }
 
     // MARK: Persistence & multi-account
@@ -1880,6 +2740,37 @@ struct AccountTests {
         #expect(page.info.channelName == "Creator")
         #expect(page.description == "A web playlist")
         #expect(page.videos.map(\.id) == ["webVid00001"])
+    }
+
+    @Test func tileRendererShowSurfacesLatestEpisodeAndShowPlaylist() throws {
+        let response = try json("""
+        { "contents": [
+            { "tileRenderer": {
+                "contentType": "TILE_CONTENT_TYPE_VIDEO", "contentId": "episodeVid1",
+                "onSelectCommand": { "browseEndpoint": { "browseId": "VLPLshow123" } },
+                "metadata": { "tileMetadataRenderer": {
+                    "title": { "simpleText": "My Show" },
+                    "lines": [ { "lineRenderer": { "items": [
+                        { "lineItemRenderer": { "text": { "simpleText": "Latest Episode" } } },
+                        { "lineItemRenderer": { "text": { "simpleText": "Channel Name" } } }
+                    ] } } ]
+                } },
+                "header": { "tileHeaderRenderer": { "thumbnail": {
+                    "thumbnails": [ { "url": "https://i.ytimg.com/vi/episodeVid1/hq.jpg", "width": 480, "height": 270 } ],
+                    "overlays": [ { "thumbnailOverlayTimeStatusRenderer": { "text": { "simpleText": "12 episodes" } } } ]
+                } } }
+            } }
+        ] }
+        """)
+        let page = InnerTubeParser.collectItems(response)
+        guard case .video(let video)? = page.items.first else { Issue.record("Expected a show tile"); return }
+        #expect(video.id == "episodeVid1")
+        #expect(video.title == "Latest Episode")
+        #expect(video.channelName == "Channel Name")
+        #expect(video.viewsText == "My Show • 12 episodes")
+        #expect(video.playlistID == "PLshow123")
+        #expect(video.durationText == nil)
+        #expect(video.durationSeconds == nil)
     }
 
     @Test func tileRendererParsingForSignedInFeeds() throws {

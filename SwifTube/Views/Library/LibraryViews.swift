@@ -9,6 +9,7 @@ struct SubscriptionsView: View {
     @State private var continuation: String?
     @State private var loading = true
     @State private var loadingMore = false
+    @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var refreshing = false
 
@@ -47,8 +48,12 @@ struct SubscriptionsView: View {
                             .foregroundStyle(theme.textPrimary)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(theme.chip))
-                            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                            .glassSurface(
+                                in: Capsule(style: .continuous),
+                                interactive: true,
+                                fallbackFill: theme.chip,
+                                fallbackStroke: theme.hairline
+                            )
                         }
                         .buttonStyle(.plain)
                         .disabled(refreshing)
@@ -61,7 +66,7 @@ struct SubscriptionsView: View {
                         title: "No subscriptions yet",
                         message: "Sign in with your Google account to see your YouTube subscriptions here, or open any channel and click Subscribe to follow it locally on this Mac.",
                         actionTitle: "Sign in",
-                        action: { app.account.presentSignIn() }
+                        action: { app.presentSignIn() }
                     )
                     .frame(minHeight: 380)
                 } else {
@@ -84,14 +89,11 @@ struct SubscriptionsView: View {
                         } else {
                             VideoGrid(videos: filtered)
                             if isSignedIn, let continuation {
-                                HStack {
-                                    Spacer()
-                                    ProgressView().controlSize(.small).tint(theme.accent)
-                                    Spacer()
+                                PaginationFooter(failed: failedLoadMoreToken == continuation) {
+                                    failedLoadMoreToken = nil
+                                    Task { await loadMore(token: continuation) }
                                 }
-                                .frame(height: 44)
                                 .id(continuation)
-                                .onAppear { Task { await loadMore(token: continuation) } }
                             }
                         }
                     }
@@ -102,9 +104,24 @@ struct SubscriptionsView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
+            EndlessScroll.metrics(geometry)
+        } action: { _, metrics in
+            handleScrollMetrics(metrics)
+        }
         .task(id: "\(isSignedIn ? (app.account.accountKey ?? "account") : "guest")|\(app.library.subscriptionsRevision)|\(app.refreshID)") {
             await load(showSpinner: false)
         }
+    }
+
+    private func handleScrollMetrics(_ metrics: EndlessScrollMetrics) {
+        if EndlessScroll.shouldResetFailure(distance: metrics.distance, overflow: metrics.overflow) {
+            failedLoadMoreToken = nil
+        }
+        guard EndlessScroll.shouldTrigger(distance: metrics.distance),
+              let token = continuation, isSignedIn, !loading, !loadingMore,
+              token != failedLoadMoreToken else { return }
+        Task { await loadMore(token: token) }
     }
 
     private var channelStrip: some View {
@@ -135,6 +152,7 @@ struct SubscriptionsView: View {
     private func load(showSpinner: Bool) async {
         if showSpinner { refreshing = true } else { loading = items.isEmpty }
         errorMessage = nil
+        failedLoadMoreToken = nil
         if isSignedIn {
             let identity = app.account.accountKey
             if showSpinner {
@@ -150,7 +168,7 @@ struct SubscriptionsView: View {
                 // Follow a couple of continuations so the feed starts out full.
                 var pages = 0
                 while let next = token, pages < 2, !Task.isCancelled {
-                    guard let more = try? await app.account.browseContinue(next) else { break }
+                    guard let more = try? await app.account.feedContinue(next) else { break }
                     videos.append(contentsOf: more.items.compactMap(\.video).filter { seen.insert($0.id).inserted })
                     token = more.continuation == next ? nil : more.continuation
                     pages += 1
@@ -189,13 +207,16 @@ struct SubscriptionsView: View {
         loadingMore = true
         defer { loadingMore = false }
         do {
-            let page = try await app.account.browseContinue(token)
+            let page = try await app.account.feedContinue(token)
             guard continuation == token else { return }
             let existing = Set(items.map(\.id))
             items.append(contentsOf: page.items.compactMap(\.video).filter { !existing.contains($0.id) })
+            failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
-            if continuation == token { continuation = nil }
+            guard !Task.isCancelled, continuation == token else { return }
+            failedLoadMoreToken = token
+            app.showToast("Could not load more videos", style: .error)
         }
     }
 }
@@ -218,6 +239,12 @@ struct HistoryView: View {
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var showClearConfirmation = false
+    @State private var syncingHistory = false
+    @State private var didAutoRepairHistory = false
+
+    private var syncingDisplayed: Bool {
+        syncingHistory || app.account.isImportingHistory
+    }
 
     private var groups: [(label: String, entries: [HistoryEntry])] {
         let calendar = Calendar.current
@@ -255,17 +282,25 @@ struct HistoryView: View {
                             syncFromAccount()
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 12, weight: .semibold))
-                                Text("Sync from YouTube").font(.system(size: 13, weight: .semibold))
+                                if syncingDisplayed {
+                                    ProgressView().controlSize(.mini).tint(theme.textPrimary)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 12, weight: .semibold))
+                                }
+                                Text(syncingDisplayed ? "Syncing…" : "Sync from YouTube").font(.system(size: 13, weight: .semibold))
                             }
                             .foregroundStyle(theme.textPrimary)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(theme.chip))
-                            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                            .glassSurface(
+                                in: Capsule(style: .continuous),
+                                interactive: true,
+                                fallbackFill: theme.chip,
+                                fallbackStroke: theme.hairline
+                            )
                         }
                         .buttonStyle(.plain)
-                        .disabled(app.account.isSyncing)
+                        .disabled(app.account.isSyncing || syncingDisplayed)
                         .help("Import watch history from your signed-in YouTube account")
                     }
                     if !app.library.history.isEmpty {
@@ -279,8 +314,12 @@ struct HistoryView: View {
                             .foregroundStyle(theme.textSecondary)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(theme.chip))
-                            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                            .glassSurface(
+                                in: Capsule(style: .continuous),
+                                interactive: true,
+                                fallbackFill: theme.chip,
+                                fallbackStroke: theme.hairline
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -319,6 +358,16 @@ struct HistoryView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: "\(app.account.accountKey ?? "guest")|\(app.library.historyRevision)") {
+            // Old builds imported history with an artificial "one hour ago"
+            // timestamp. Automatically run one repair sync when History opens;
+            // the merge backfills accurate day labels from YouTube's sections.
+            guard !didAutoRepairHistory, app.account.isSignedIn,
+                  !app.account.isImportingHistory, !app.account.isSyncing,
+                  app.library.hasLegacyImportedHistory else { return }
+            didAutoRepairHistory = true
+            if !syncingHistory { syncFromAccount() }
+        }
         .confirmationDialog("Clear your entire watch history?", isPresented: $showClearConfirmation) {
             Button("Clear History", role: .destructive) {
                 app.library.clearHistory()
@@ -349,9 +398,12 @@ struct HistoryView: View {
     }
 
     private func syncFromAccount() {
-        guard app.account.isSignedIn else { return }
-        Task {
+        guard app.account.isSignedIn, !syncingHistory,
+              !app.account.isSyncing, !app.account.isImportingHistory else { return }
+        syncingHistory = true
+        Task { @MainActor in
             let imported = await app.account.importWatchHistory(into: app.library)
+            syncingHistory = false
             app.refreshID += 1
             app.showToast(imported > 0 ? "Imported \(imported) video\(imported == 1 ? "" : "s") from YouTube" : "YouTube watch history is up to date", style: .success)
         }
@@ -379,7 +431,7 @@ struct HistoryRow: View {
                 .frame(width: 224, height: 126)
             }
             .buttonStyle(.plain)
-            .onMiddleClick { app.openVideoInNewTab(entry.video) }
+            .onMiddleClick { app.openVideoFromMiddleClick(entry.video) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -394,7 +446,7 @@ struct HistoryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
-                .onMiddleClick { app.openVideoInNewTab(entry.video) }
+                .onMiddleClick { app.openVideoFromMiddleClick(entry.video) }
                 .help(DeArrowService.displayTitle(for: entry.video, settings: app.settings.data))
                 if !entry.video.channelName.isEmpty {
                     Button {
@@ -418,7 +470,9 @@ struct HistoryRow: View {
                             .foregroundStyle(theme.textTertiary)
                     }
                 }
-                Text("Watched \(TimeFormat.relativeFromTimestamp(entry.watchedAt))")
+                Text(entry.isImported
+                     ? "Watched \(TimeFormat.historyDayLabel(for: entry.watchedAt))"
+                     : "Watched \(TimeFormat.relativeFromTimestamp(entry.watchedAt))")
                     .font(.system(size: 12))
                     .foregroundStyle(theme.textTertiary)
             }
@@ -573,7 +627,7 @@ struct PlaylistsView: View {
                         Image(systemName: "arrow.clockwise").font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                             .frame(width: 28, height: 28)
-                            .background(Circle().fill(theme.chip))
+                            .glassSurface(in: Circle(), interactive: true, fallbackFill: theme.chip)
                     }
                     .buttonStyle(.plain)
                     .help("Refresh YouTube playlists")
@@ -854,8 +908,12 @@ struct LocalPlaylistDetailView: View {
                             .foregroundStyle(theme.textPrimary)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(theme.chip))
-                            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                            .glassSurface(
+                                in: Capsule(style: .continuous),
+                                interactive: true,
+                                fallbackFill: theme.chip,
+                                fallbackStroke: theme.hairline
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -922,7 +980,7 @@ struct LocalPlaylistEntryRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .onMiddleClick { app.openVideoInNewTab(video) }
+            .onMiddleClick { app.openVideoFromMiddleClick(video) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
@@ -937,7 +995,7 @@ struct LocalPlaylistEntryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
-                .onMiddleClick { app.openVideoInNewTab(video) }
+                .onMiddleClick { app.openVideoFromMiddleClick(video) }
                 .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
                 if !video.channelName.isEmpty {
                     Button {

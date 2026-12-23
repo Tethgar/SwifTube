@@ -83,6 +83,62 @@ struct SidebarNavigationState: Equatable {
     }
 }
 
+/// Long-lived services shared by every SwifTube window. Settings, the local
+/// library and downloads stay in step across windows; each window owns its
+/// own tabs, navigation and player.
+@MainActor
+final class AppServices {
+    static let shared = AppServices()
+
+    let settings: AppSettings
+    let library: LibraryStore
+    let downloads: DownloadManager
+
+    private init() {
+        let settings = AppSettings()
+        let library = LibraryStore()
+        self.settings = settings
+        self.library = library
+        self.downloads = DownloadManager(settings: settings, library: library)
+    }
+}
+
+/// Tracks which SwifTube window is currently key so menu commands can
+/// refresh their titles/enablement and act on that window instead of always
+/// using the primary window's state.
+@MainActor
+@Observable
+final class ActiveWindowTracker {
+    static let shared = ActiveWindowTracker()
+
+    private(set) var target: AppState?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.willCloseNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            }
+            observers.append(token)
+        }
+        refresh()
+    }
+
+    func refresh() {
+        let resolved = AppState.resolvedCommandState()
+        if target !== resolved { target = resolved }
+    }
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -91,6 +147,20 @@ final class AppState {
     let client: InnerTubeClient
     let player: PlayerController
     let downloads: DownloadManager
+
+    @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored private static weak var primaryWindowState: AppState?
+    @ObservationIgnored private static var windowStates: [ObjectIdentifier: WeakWindowState] = [:]
+    @ObservationIgnored private static var lastIncomingURL: URL?
+    @ObservationIgnored private static var lastIncomingURLAt = Date.distantPast
+
+    private final class WeakWindowState {
+        weak var value: AppState?
+
+        init(_ value: AppState) {
+            self.value = value
+        }
+    }
 
     var tabs: [BrowserTab] = []
     var activeTabID = UUID()
@@ -108,6 +178,7 @@ final class AppState {
     var deArrowRefreshID = 0
     var toast: ToastMessage?
     var saveSheetVideo: VideoItem?
+    var isSignInPresented = false
     private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var subscriptionChangesInFlight: Set<String> = []
     @ObservationIgnored private var sidebarAutoCollapsed = false
@@ -126,39 +197,108 @@ final class AppState {
     var canGoBack: Bool { activeTab?.canGoBack ?? false }
     var canGoForward: Bool { activeTab?.canGoForward ?? false }
 
-    init() {
-        let settings = AppSettings()
-        let library = LibraryStore()
+    init(services: AppServices? = nil, initialRoute: Route? = nil, isPrimaryWindow: Bool = true) {
+        let services = services ?? .shared
+        let settings = services.settings
+        let library = services.library
         self.settings = settings
         self.library = library
         self.client = InnerTubeClient.shared
         self.player = PlayerController(settings: settings, library: library)
-        self.downloads = DownloadManager(settings: settings, library: library)
+        self.downloads = services.downloads
 
         client.updateLocale(language: settings.data.language, region: settings.data.region)
         StreamResolver.shared.updateLocale(language: settings.data.language, region: settings.data.region)
 
         let startRoute: Route
-        switch settings.data.startPage {
-        case "subscriptions": startRoute = .subscriptions
-        case "history": startRoute = .history
-        case "playlists": startRoute = .playlists
-        default: startRoute = .home
+        if let initialRoute {
+            startRoute = initialRoute
+        } else {
+            switch settings.data.startPage {
+            case "subscriptions": startRoute = .subscriptions
+            case "history": startRoute = .history
+            case "playlists": startRoute = .playlists
+            default: startRoute = .home
+            }
         }
         let firstTab = BrowserTab(path: [startRoute])
         tabs = [firstTab]
         activeTabID = firstTab.id
+        if startRoute.isWatchRoute || startRoute == .shorts {
+            sidebarVisible = false
+            sidebarAutoCollapsed = true
+        }
 
         player.onAutoplayEnd = { [weak self] in self?.advanceAfterEnd() }
         player.onRemoteNext = { [weak self] in self?.playNext() }
         player.onRemotePrevious = { [weak self] in self?.playPrevious() }
         player.onToast = { [weak self] message in self?.showToast(message) }
         player.onRequestRestorePlayerUI = { [weak self] in self?.restorePlayerFromPictureInPicture() ?? false }
-        AccountManager.shared.onAccountActivated = { [weak self] in self?.handleAccountActivated() }
-        AccountManager.shared.onSessionExpired = { [weak self] in self?.handleSessionExpired() }
+        if isPrimaryWindow {
+            Self.primaryWindowState = self
+            AccountManager.shared.onAccountActivated = { [weak self] in self?.handleAccountActivated() }
+            AccountManager.shared.onSessionExpired = { [weak self] in self?.handleSessionExpired() }
+        }
+    }
+
+    // MARK: - Window state
+
+    /// Binds this state to the window hosting its root view so the player,
+    /// PiP restore and menu commands can target the right window.
+    func attachWindow(_ window: NSWindow?) {
+        if let old = hostWindow, old !== window {
+            Self.windowStates.removeValue(forKey: ObjectIdentifier(old))
+        }
+        hostWindow = window
+        player.hostWindow = window
+        if let window {
+            Self.windowStates[ObjectIdentifier(window)] = WeakWindowState(self)
+            if window.isKeyWindow {
+                player.activate()
+            }
+        }
+    }
+
+    static func resolvedCommandState() -> AppState? {
+        if let key = NSApp.keyWindow {
+            if let state = state(for: key) { return state }
+            if let parent = key.sheetParent, let state = state(for: parent) { return state }
+        }
+        if let main = NSApp.mainWindow, let state = state(for: main) { return state }
+        return primaryWindowState
+    }
+
+    static func commandTarget(fallback: AppState) -> AppState {
+        resolvedCommandState() ?? fallback
+    }
+
+    private static func state(for window: NSWindow) -> AppState? {
+        windowStates[ObjectIdentifier(window)]?.value
+    }
+
+    /// Called when a secondary window closes: stop its player and release the
+    /// observer it owns without touching the primary window.
+    func windowWillClose() {
+        if let window = hostWindow {
+            Self.windowStates.removeValue(forKey: ObjectIdentifier(window))
+        }
+        hostWindow = nil
+        player.tearDown()
+        isMiniPlayerActive = false
+        isFullscreenPlayer = false
     }
 
     // MARK: - Account
+
+    func presentSignIn() {
+        account.isSignInPresented = true
+        isSignInPresented = true
+    }
+
+    func dismissSignIn() {
+        isSignInPresented = false
+        account.dismissSignIn()
+    }
 
     private func handleAccountActivated() {
         guard let info = account.account else { return }
@@ -175,7 +315,7 @@ final class AppState {
     /// into the local library and refreshes the feeds. Concurrent calls are
     /// coalesced by `AccountManager.syncEverything`.
     func syncAccount(announce: Bool = false) {
-        guard account.isSignedIn else { return }
+        guard account.isSignedIn, !account.isImportingHistory else { return }
         let library = self.library
         let settings = self.settings.data
         Task { [weak self] in
@@ -227,7 +367,9 @@ final class AppState {
     @discardableResult
     private func restorePlayerFromPictureInPicture() -> Bool {
         NSApp.activate()
-        guard let window = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) ?? NSApp.mainWindow else { return false }
+        guard let window = hostWindow
+            ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain })
+            ?? NSApp.mainWindow else { return false }
         window.makeKeyAndOrderFront(nil)
         if let videoID = player.videoID, !(route.isWatchRoute || route.isShortsRoute) {
             push(.watch(videoID: videoID, playlistID: player.playlistID))
@@ -274,8 +416,10 @@ final class AppState {
         isFullscreenPlayer = false
         isMiniPlayerActive = true
         if route.isWatchRoute || route.isShortsRoute {
-            if canGoBack {
-                back()
+            if let destination = activeTab?.miniPlayerLandingRoute {
+                playerWillLeave(destination)
+                updateSidebarForRouteChange(to: destination)
+                mutateActiveTab { $0.popToMiniPlayerLandingRoute() }
             } else {
                 goRoot(.home)
             }
@@ -350,23 +494,33 @@ final class AppState {
 
     func newTab(route: Route = .home, title: String? = nil, select: Bool = true) {
         let tab = BrowserTab(path: [route], cachedTitle: title)
+        let shouldSelect = select || tabs.isEmpty
         let insertIndex = tabs.isEmpty ? 0 : min(activeTabIndex + 1, tabs.count)
-        if select {
+        if shouldSelect {
             playerWillLeave(route)
             updateSidebarForRouteChange(to: route)
         }
         tabs.insert(tab, at: insertIndex)
-        if select {
+        if shouldSelect {
             activeTabID = tab.id
             isFullscreenPlayer = false
         }
     }
 
-    func openVideoInNewTab(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
+    func openVideoInNewTab(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil,
+                           select: Bool = true) {
         newTab(
             route: .watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start),
-            title: DeArrowService.displayTitle(for: video, settings: settings.data)
+            title: DeArrowService.displayTitle(for: video, settings: settings.data),
+            select: select
         )
+    }
+
+    /// Middle-clicking a video opens it in a new tab according to the
+    /// "Middle-clicked videos" preference: focused or unfocused in background.
+    func openVideoFromMiddleClick(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
+        let select = settings.data.middleClickTabOpening.selectsNewTab(hasExistingTabs: !tabs.isEmpty)
+        openVideoInNewTab(video, playlistID: playlistID, start: start, select: select)
     }
 
     func activateTab(_ id: UUID) {
@@ -406,7 +560,9 @@ final class AppState {
         if tabs.count > 1 {
             closeTab(activeTabID)
         } else {
-            let window = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) ?? NSApp.keyWindow
+            let window = hostWindow
+                ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain })
+                ?? NSApp.keyWindow
             window?.performClose(nil)
         }
     }
@@ -518,16 +674,36 @@ final class AppState {
         return true
     }
 
-    func openResolved(_ resolved: InnerTubeParser.ResolvedURL) {
+    private func route(for resolved: InnerTubeParser.ResolvedURL) -> Route {
         switch resolved {
-        case .video(let id): push(.watch(videoID: id))
-        case .videoInPlaylist(let videoID, let playlistID): push(.watch(videoID: videoID, playlistID: playlistID))
-        case .channel(let id): push(.channel(channelID: id))
-        case .playlist(let id): push(.remotePlaylist(playlistID: id))
+        case .video(let id):
+            return .watch(videoID: id)
+        case .videoInPlaylist(let videoID, let playlistID):
+            return .watch(videoID: videoID, playlistID: playlistID)
+        case .channel(let id):
+            return .channel(channelID: id)
+        case .playlist(let id):
+            return .remotePlaylist(playlistID: id)
         }
     }
 
+    func openResolved(_ resolved: InnerTubeParser.ResolvedURL) {
+        push(route(for: resolved))
+    }
+
+    private func openResolvedInNewWindow(_ resolved: InnerTubeParser.ResolvedURL) {
+        AppWindowManager.shared.openWindow(for: route(for: resolved))
+    }
+
     func handleIncomingURL(_ url: URL) {
+        // SwiftUI may deliver a URL event to every open window; handle it once.
+        let now = Date()
+        if let last = Self.lastIncomingURL, last == url,
+           now.timeIntervalSince(Self.lastIncomingURLAt) < 0.35 {
+            return
+        }
+        Self.lastIncomingURL = url
+        Self.lastIncomingURLAt = now
         guard url.scheme?.lowercased() == "swiftube" else {
             if let resolved = InnerTubeParser.parseYouTubeURL(url.absoluteString) { openResolved(resolved) }
             return
@@ -540,7 +716,7 @@ final class AppState {
             if account.isSignedIn {
                 goRoot(.settings(.general))
             } else {
-                account.presentSignIn()
+                presentSignIn()
             }
             return
         case "shorts":
@@ -558,6 +734,11 @@ final class AppState {
         case "subscriptions":
             goRoot(.subscriptions)
             return
+        case "open":
+            if let raw = queryItems.first(where: { $0.name == "url" })?.value {
+                openYouTubeLink(raw)
+            }
+            return
         case "settings":
             let raw = queryItems.first(where: { $0.name == "section" })?.value ?? ""
             let section = SettingsSection(rawValue: raw)
@@ -569,7 +750,7 @@ final class AppState {
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 searchText = query
                 handleSearchSubmit(query)
-                NotificationCenter.default.post(name: .dismissSearchFocus, object: nil)
+                NotificationCenter.default.post(name: .dismissSearchFocus, object: hostWindow)
             }
             return
         default:
@@ -585,6 +766,39 @@ final class AppState {
             openResolved(resolved)
         } else if let youtubeURL = converted.url {
             handleSearchSubmit(youtubeURL.absoluteString)
+        }
+    }
+
+    /// Returns a URL only when it is an http(s) link on a YouTube host.
+    nonisolated static func validatedYouTubeLink(_ raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty,
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be"
+        else { return nil }
+        return url
+    }
+
+    /// Opens a YouTube link forwarded by the Safari extension in its own
+    /// window so the current SwifTube window is left untouched. Common URL
+    /// shapes resolve locally; anything else asks YouTube's resolver.
+    func openYouTubeLink(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.validatedYouTubeLink(text) != nil else { return }
+        if let resolved = InnerTubeParser.parseYouTubeURL(text) {
+            openResolvedInNewWindow(resolved)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let resolved = try await self.client.resolveURL(text)
+                self.openResolvedInNewWindow(resolved)
+            } catch {
+                self.showToast("That YouTube link could not be opened in SwifTube", style: .error)
+            }
         }
     }
 

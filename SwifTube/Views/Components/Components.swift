@@ -15,14 +15,22 @@ struct ChipButton: View {
                 }
                 Text(label).font(.system(size: 13, weight: .semibold))
             }
-            .foregroundStyle(selected ? theme.chipSelectedText : theme.textPrimary)
+            // Match the sidebar's selected row: accent-colored foreground
+            // over the neutral Liquid Glass selection tint.
+            .foregroundStyle(selected ? theme.accent : theme.textPrimary)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(selected ? theme.chipSelected : theme.chip)
+            .glassSurface(
+                in: Capsule(style: .continuous),
+                tint: selected ? theme.neutralGlassTint : nil,
+                // Keep the liquid-glass material but avoid an interactive
+                // hover/press surface inside a horizontal scroller: AppKit
+                // latches momentum scroll events to the view under the pointer,
+                // and interactive glass can swallow them over the pills.
+                interactive: false,
+                fallbackFill: selected ? theme.selected : theme.chip,
+                fallbackStroke: selected ? nil : theme.hairline
             )
-            .overlay(Capsule().strokeBorder(selected ? Color.clear : theme.hairline, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -35,6 +43,7 @@ struct IconButton: View {
     var size: CGFloat = 15
     var action: () -> Void
     @Environment(\.theme) private var theme
+    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
@@ -42,12 +51,16 @@ struct IconButton: View {
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(active ? theme.accent : theme.textPrimary)
                 .frame(width: 34, height: 34)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(active ? theme.accent.opacity(0.14) : Color.clear)
+                .glassSurface(
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                    tint: active ? theme.accent.opacity(0.28) : nil,
+                    interactive: true,
+                    fallbackFill: active ? theme.accent.opacity(0.14) : (hovering ? theme.hover : Color.clear)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(HoverButtonStyle(theme: theme, radius: 10, horizontalPadding: 0, verticalPadding: 0))
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .help(help)
     }
 }

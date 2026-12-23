@@ -81,7 +81,7 @@ struct SignInSheet: View {
         .frame(width: mode == .browser ? 860 : 470)
         .background(theme.card)
         .onDisappear {
-            if account.isSignInPresented { account.dismissSignIn() }
+            if app.isSignInPresented { app.dismissSignIn() }
         }
     }
 
@@ -283,7 +283,7 @@ struct SignInSheet: View {
     }
 
     private func close() {
-        account.dismissSignIn()
+        app.dismissSignIn()
         dismiss()
     }
 }

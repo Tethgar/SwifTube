@@ -76,6 +76,10 @@ struct RemoteHistoryEntry: Equatable, Sendable {
     var progress: Double?
     var progressPrecision: Double = 1
     var removalToken: String?
+    /// Local start-of-day (unix seconds) resolved from YouTube's history
+    /// section header ("Today", "Yesterday", weekday, "Dec 16"). Nil when the
+    /// response has no date sections (legacy layouts).
+    var watchedDay: Int? = nil
 }
 
 struct RemoteHistoryPage: Sendable {
@@ -165,6 +169,25 @@ enum AccountParsing {
         if let h1 = x.handle, !h1.isEmpty, let h2 = y.handle, !h2.isEmpty { return h1 == h2 }
         if (x.handle ?? "").isEmpty, (y.handle ?? "").isEmpty { return !x.name.isEmpty && x.name == y.name }
         return false
+    }
+
+    /// Regular long-form videos of an account feed. Mirrors upstream
+    /// `web::long_videos`: Shorts shelf items carry no channel or runtime, so
+    /// they must not be flattened into the normal video grid; channelless and
+    /// duplicate entries are dropped as well.
+    static func longVideos(_ page: FeedPage) -> FeedPage {
+        var seen = Set<String>()
+        var out = page
+        out.items = page.items.compactMap { item -> FeedItem? in
+            guard let raw = item.video, !raw.isShort, !raw.channelName.isEmpty,
+                  seen.insert(raw.id).inserted else { return nil }
+            var video = raw
+            if video.publishedTimestamp == nil, let text = video.publishedText {
+                video.publishedTimestamp = TimeFormat.parseRelativeTime(text)
+            }
+            return .video(video)
+        }
+        return out
     }
 
     // MARK: Browser sign-in
@@ -398,32 +421,138 @@ enum AccountParsing {
 
     // MARK: Watch history
 
-    static func parseHistoryPage(_ response: JSONValue) -> RemoteHistoryPage {
+    static func parseHistoryPage(_ response: JSONValue, now: Date = Date(),
+                                 calendar: Calendar = .current) -> RemoteHistoryPage {
         var page = RemoteHistoryPage()
         var continuation: String?
         var seen = Set<String>()
-        func collect(_ root: JSONValue) {
-            walkHistory(root, &continuation) { item, node in
-                guard seen.insert(item.id).inserted else { return }
-                let (position, precision) = historyPosition(item, node: node)
-                page.entries.append(RemoteHistoryEntry(
-                    video: item,
-                    progress: position,
-                    progressPrecision: precision,
-                    removalToken: JSONHelpers.feedbackToken(node, icons: ["DELETE", "REMOVE_FROM_HISTORY"])
-                ))
+
+        func append(_ video: VideoItem, node: JSONValue, label: String?) {
+            guard seen.insert(video.id).inserted else { return }
+            let (position, precision) = historyPosition(video, node: node)
+            let watchedDay = label.flatMap {
+                historyDayStart(for: $0, now: now, calendar: calendar)
+            }
+            page.entries.append(RemoteHistoryEntry(
+                video: video,
+                progress: position,
+                progressPrecision: precision,
+                removalToken: JSONHelpers.feedbackToken(node, icons: ["DELETE", "REMOVE_FROM_HISTORY"]),
+                watchedDay: watchedDay
+            ))
+        }
+
+        func consumeSectionItems(_ items: [JSONValue]) {
+            var activeLabel: String?
+            for item in items {
+                if let section = item["itemSectionRenderer"] {
+                    if let label = historySectionLabel(section["header"]) {
+                        activeLabel = label
+                    }
+                    var token = continuation
+                    walkHistory(section["contents"] ?? .null, &token) { video, node in
+                        append(video, node: node, label: activeLabel)
+                    }
+                    continuation = token
+                } else {
+                    var token = continuation
+                    walkHistory(item, &token) { video, node in
+                        append(video, node: node, label: activeLabel)
+                    }
+                    continuation = token
+                }
             }
         }
-        collect(response)
-        // Continuations on history can arrive as append/reload commands.
-        for command in response["onResponseReceivedCommands"]?.arrayValue ?? [] {
-            if let items = command.pointer("/appendContinuationItemsAction/continuationItems")
-                ?? command.pointer("/reloadContinuationItemsCommand/continuationItems") {
-                collect(.object(["items": items]))
+
+        var handledStructuredSections = false
+        for tab in response.pointer("/contents/twoColumnBrowseResultsRenderer/tabs")?.arrayValue ?? [] {
+            guard let sections = tab.pointer("/tabRenderer/content/sectionListRenderer/contents")?.arrayValue else { continue }
+            handledStructuredSections = true
+            consumeSectionItems(sections)
+        }
+        for key in ["onResponseReceivedActions", "onResponseReceivedCommands"] {
+            for command in response[key]?.arrayValue ?? [] {
+                if let items = command.pointer("/appendContinuationItemsAction/continuationItems")?.arrayValue
+                    ?? command.pointer("/reloadContinuationItemsCommand/continuationItems")?.arrayValue {
+                    handledStructuredSections = true
+                    consumeSectionItems(items)
+                }
+            }
+        }
+        if !handledStructuredSections {
+            // Legacy/flat history layouts (and the TV client) carry entries
+            // directly without dated item sections.
+            walkHistory(response, &continuation) { video, node in
+                append(video, node: node, label: nil)
             }
         }
         page.continuation = continuation
         return page
+    }
+
+    /// Reads the date heading above a YouTube history section
+    /// (`itemSectionHeaderRenderer.title`).
+    private static func historySectionLabel(_ header: JSONValue?) -> String? {
+        guard let header else { return nil }
+        let title = header.pointer("/itemSectionHeaderRenderer/title")
+            ?? header.pointer("/title")
+        let text = JSONHelpers.oneLine(title?.text ?? "")
+        return text.isEmpty ? nil : text
+    }
+
+    /// Resolves YouTube history's day headings ("Today", "Yesterday",
+    /// weekdays, "Dec 16", optionally with a year) to the local start of that
+    /// day. YouTube only exposes day-level history dates, not watch times.
+    static func historyDayStart(for label: String, now: Date = Date(),
+                                calendar: Calendar = .current) -> Int? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let today = calendar.startOfDay(for: now)
+        if lower == "today" {
+            return Int(today.timeIntervalSince1970)
+        }
+        if lower == "yesterday" {
+            return calendar.date(byAdding: .day, value: -1, to: today)
+                .map { Int(calendar.startOfDay(for: $0).timeIntervalSince1970) }
+        }
+        let weekdays: [String: Int] = [
+            "sunday": 1, "sun": 1, "monday": 2, "mon": 2, "tuesday": 3, "tue": 3, "tues": 3,
+            "wednesday": 4, "wed": 4, "thursday": 5, "thu": 5, "thur": 5, "thurs": 5,
+            "friday": 6, "fri": 6, "saturday": 7, "sat": 7,
+        ]
+        if let target = weekdays[lower] {
+            let current = calendar.component(.weekday, from: today)
+            var daysBack = (current - target + 7) % 7
+            if daysBack == 0 { daysBack = 7 }
+            return calendar.date(byAdding: .day, value: -daysBack, to: today)
+                .map { Int(calendar.startOfDay(for: $0).timeIntervalSince1970) }
+        }
+        let months: [String: Int] = [
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+            "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+            "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+        ]
+        let tokens = trimmed
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: { $0 == " " || $0 == "." })
+            .map { String($0).lowercased() }
+        guard tokens.count >= 2, let month = months[tokens[0]], let day = Int(tokens[1]),
+              (1...31).contains(day) else { return nil }
+        let yearIndex = tokens.firstIndex(where: { $0.count == 4 && Int($0) != nil })
+        let explicitYear = yearIndex.flatMap { Int(tokens[$0]) }
+        let currentYear = calendar.component(.year, from: now)
+        var components = DateComponents(year: explicitYear ?? currentYear, month: month, day: day)
+        guard let raw = calendar.date(from: components),
+              calendar.component(.month, from: raw) == month,
+              calendar.component(.day, from: raw) == day else { return nil }
+        var resolved = calendar.startOfDay(for: raw)
+        if explicitYear == nil, resolved > today,
+           let previousYear = calendar.date(byAdding: .year, value: -1, to: resolved) {
+            resolved = calendar.startOfDay(for: previousYear)
+        }
+        return Int(resolved.timeIntervalSince1970)
     }
 
     private static let historySkippedSections: Set<String> = [
@@ -487,10 +616,20 @@ enum AccountParsing {
 
     // MARK: Watch-history reporting
 
-    /// The base stats URL from the TV player response with the fields
-    /// YouTube's own player adds merged in (existing keys replaced, never repeated).
+    /// Which YouTube player/client the watchtime pings imitate. TV reports use
+    /// the TVHTML5 OAuth client; browser-session accounts use the web client
+    /// with their YouTube cookies.
+    enum WatchHistoryClient: Sendable, Equatable {
+        case tv
+        case web
+    }
+
+    /// The base stats URL from the player response with the fields YouTube's
+    /// own player adds merged in (existing keys replaced, never repeated).
     static func statsPingURL(base: String, cpn: String, length: Double, elapsed: Double,
-                             fields: [(String, String)]) -> URL? {
+                             fields: [(String, String)],
+                             client: WatchHistoryClient = .tv,
+                             clientVersion: String = InnerTubeClient.webVersion) -> URL? {
         let parts = base.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         let path = String(parts.first ?? "")
         var pairs: [(String, String)] = []
@@ -503,19 +642,37 @@ enum AccountParsing {
         var added: [(String, String)] = [
             ("ver", "2"),
             ("cpn", cpn),
-            ("c", "TVHTML5"),
-            ("cver", tvPlaybackVersion),
-            ("cplayer", "UNIPLAYER"),
-            ("cplatform", "TV"),
-            ("cos", "Tizen"),
-            ("cosver", "2.4.0"),
+        ]
+        switch client {
+        case .tv:
+            added.append(contentsOf: [
+                ("c", "TVHTML5"),
+                ("cver", tvPlaybackVersion),
+                ("cplayer", "UNIPLAYER"),
+                ("cplatform", "TV"),
+                ("cos", "Tizen"),
+                ("cosver", "2.4.0"),
+            ])
+        case .web:
+            added.append(contentsOf: [
+                ("c", "WEB"),
+                ("cver", clientVersion),
+                ("cplayer", "UNIPLAYER"),
+                ("cplatform", "DESKTOP"),
+                ("cos", "Windows"),
+                ("cosver", "10.0"),
+                ("cbr", "Chrome"),
+                ("cbrver", "140.0.0.0"),
+            ])
+        }
+        added.append(contentsOf: [
             ("fs", "0"),
             ("volume", "100"),
             ("muted", "0"),
             ("lact", "1200"),
             ("len", String(format: "%.3f", length)),
             ("rt", String(format: "%.3f", elapsed)),
-        ]
+        ])
         added.append(contentsOf: fields)
         for (key, value) in added {
             if let index = pairs.firstIndex(where: { $0.0 == key }) {
@@ -526,5 +683,40 @@ enum AccountParsing {
         }
         let query = pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
         return URL(string: query.isEmpty ? path : "\(path)?\(query)")
+    }
+
+    /// Stats pings use the desktop Chrome profile matching the WEB stats
+    /// fields (`cbr`, `cos=Windows`), independent of the API client's Mac UA.
+    static let webStatsUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+    /// Extracts the live WEB client version from an embed page's ytcfg.
+    static func parseWebClientVersion(_ html: String) -> String? {
+        firstMatch(#""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#, in: html)
+    }
+
+    /// Extracts the player `base.js` URL from an embed page, resolved against
+    /// youtube.com and restricted to YouTube's own HTTPS player script path.
+    static func parseWebPlayerScriptURL(_ html: String) -> String? {
+        guard let raw = firstMatch(#""jsUrl"\s*:\s*"([^"]+)""#, in: html) else { return nil }
+        let unescaped = raw.replacingOccurrences(of: "\\/", with: "/")
+        guard let url = URL(string: unescaped, relativeTo: URL(string: webOrigin)),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              host == "youtube.com" || host.hasSuffix(".youtube.com"),
+              url.path.contains("/s/player/"), url.path.hasSuffix("/base.js") else { return nil }
+        return url.absoluteString
+    }
+
+    /// Extracts `signatureTimestamp:<digits>` from YouTube's player JS.
+    static func parseSignatureTimestamp(_ js: String) -> Int? {
+        firstMatch(#"signatureTimestamp\s*[:=]\s*(\d+)"#, in: js).flatMap(Int.init)
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
     }
 }

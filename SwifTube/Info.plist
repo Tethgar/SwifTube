@@ -41,5 +41,7 @@
 	<string>SwifTube contributors. Based on Stream Tube (MIT).</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SFSafariWebExtensionConverterVersion</key>
+	<string>27.3</string>
 </dict>
 </plist>
