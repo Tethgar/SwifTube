@@ -5,9 +5,8 @@
 <h1 align="center">SwifTube</h1>
 
 <p align="center">
-  <strong>A fully native macOS YouTube client, written in Swift.</strong><br>
-  Built on top of <a href="https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop">Stream Tube</a>.
-  Native AVPlayer playback, no Electron; a web view is only used for optional browser sign-in.
+  <strong>A native macOS YouTube client, written in Swift.</strong><br>
+  AVFoundation playback, a Liquid Glass interface, browser-style tabs and a floating mini player — no Electron.
 </p>
 
 <p align="center">
@@ -15,12 +14,15 @@
   <img src="https://img.shields.io/badge/Swift-5-F05138" alt="Swift 5">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-0A84FF" alt="SwiftUI and AppKit">
   <img src="https://img.shields.io/badge/player-AVFoundation-34C759" alt="AVFoundation">
+  <img src="https://img.shields.io/badge/Safari%20extension-included-006CFF" alt="Safari Web Extension included">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
 </p>
 
-SwifTube is a native macOS rewrite of Stream Tube. The interface is built with SwiftUI and AppKit, video plays through AVFoundation's `AVPlayer`, images are decoded and cached in-process, and the local library lives in SQLite. YouTube's web endpoints are called directly from Swift, using the same client strategy as the original app.
+SwifTube is a native macOS YouTube client built with SwiftUI, AppKit and AVFoundation. Video plays through `AVPlayer` with HLS adaptive streaming and native HDR, images are decoded and cached in-process, and the local library lives in SQLite. YouTube's web endpoints are called directly from Swift, using the same client strategy as the original Stream Tube app.
 
-The fork keeps the upstream Rust/GPUI desktop app and the Android project in the repository for reference. The macOS client lives in [`SwifTube/`](SwifTube) and [`SwifTubeTests/`](SwifTubeTests).
+SwifTube works fully local-first and anonymously. Signing in with a Google account is optional and adds the personal Home feed, subscriptions, likes, playlists and watch-history sync. A web view is only used for optional browser sign-in.
+
+The project started as a native macOS rewrite of [Stream Tube](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop). The upstream Rust/GPUI sources and supporting tooling remain in the repository for reference; the macOS client lives in [`SwifTube/`](SwifTube), its tests in [`SwifTubeTests/`](SwifTubeTests), and the Safari Web Extension in [`SwifTubeSafariExtension/`](SwifTubeSafariExtension).
 
 ---
 
@@ -45,12 +47,14 @@ The fork keeps the upstream Rust/GPUI desktop app and the Android project in the
 - **Channels** with banner, avatar, handle, subscriber/video counts, expandable description, every tab YouTube returns (Home, Videos, Shorts, Live, Shows, Courses, Playlists, Community…), sort chips (Latest, Popular, Oldest) and local Subscribe.
 - **Playlists** with header, description, playlist index, Play All, infinite continuation loading and per-video actions.
 - **Shorts** in a 9:16 vertical player with a real Shorts sequence from YouTube, looping, mute/fullscreen controls, channel panel, title, views, Save/Share/Download and “Watch in regular player”. Use the arrow keys, the on-card buttons or drag vertically to move between Shorts.
+- **Browser-style tabs**: each tab keeps its own navigation history, Forward stack and cached page title, with a hover-revealed tab strip beside the traffic lights. Open, close, cycle and jump between tabs with `⌘T`, `⌘W`, `⌃Tab` / `⇧⌃Tab` and `⌘1`–`⌘9`, or middle-click a video to open it in a new tab — focused immediately or unfocused in the background (Settings → General → Tabs). A single shared player follows you across tabs, minimizing into the mini player when you leave a video.
 
 ### Watch
 
 - **Native HDR playback** from YouTube's HLS manifests. SwifTube requests the visionOS client first, falls back to the iOS client, and finally to the Android client's progressive muxed stream. Adaptive bitrate, live streams and separate audio renditions are handled by `AVPlayer`. HDR10/HLG renditions (VP9.2, HEVC Main10 and hardware-decoded AV1) are kept alongside SDR, rendered in extended dynamic range through `AVPlayerLayer` on HDR displays, and automatically tone-mapped to SDR on standard displays. Auto prefers HDR when an HDR display is connected and the Mac can decode the codec; the **HDR playback** toggle in Settings → Player can disable that preference, and HDR qualities remain selectable manually. The macOS 27+ VP9 decoder is used when available; older systems fall back to AVC/HEVC/AV1 renditions.
 - **Quality menu** built from the HLS master playlist (up to 4K where offered), with separate SDR and HDR entries, an Auto mode (shown as `Auto · HDR` when HDR is active) and a preferred default quality in Settings.
-- **Player controls**: play/pause, ±10 s, scrub bar with buffered range, chapter markers, colored SponsorBlock markers and YouTube's **Most replayed** heat graph on hover/drag (toggle in Settings → Player), volume, speed (0.25×–2× via menu or `-`/`+`), captions, Picture in Picture, Theater mode, fullscreen, loop and more.
+- **Player controls & scrubber**: play/pause, ±10 s, a Liquid Glass control capsule and matching scrub rail with buffered range, chapters, colored SponsorBlock capsule segments and YouTube's **Most replayed** heat graph on hover/drag (toggle in Settings → Player). Volume, speed, captions, Picture in Picture, mini player, theater mode, fullscreen, loop and more live in the bar and its overflow menu. On macOS 26+ the player chrome and scrubber use Liquid Glass; older systems get a translucent fallback.
+- **Mini player**: leaving a playing or paused Watch page shrinks the video into a floating mini player in the bottom-right corner while you browse other tabs and pages. Minimize with the player button, `I`, scrolling up past the top of the Watch page, or pinching in on the full player. In the mini player, click the video to play/pause, use the hover controls to expand or close, or restore the full Watch page by clicking expand, scrolling down, or pinching out. Expanding returns you to the video, and browser Forward history is preserved through skipped Watch/Shorts routes.
 - **Captions** in a clean overlay with selectable tracks (including auto-generated tracks) and a preferred language setting.
 - **Chapters** from YouTube's player markers or timestamped description lines, with thumbnails and the active chapter highlighted.
 - **Up Next** with infinite related continuations and an Autoplay switch that continues through playlists or recommendations.
@@ -61,7 +65,7 @@ The fork keeps the upstream Rust/GPUI desktop app and the Android project in the
 - **DeArrow**: community titles and representative thumbnails from [dearrow.ajay.app](https://dearrow.ajay.app) replace clickbait across Home, Search, Up Next, channel tabs, playlists, history and the watch page. Answers are fetched lazily per card, cached for the session, and update the UI as they arrive; DeArrow frames fall back to YouTube's thumbnail when there is no image. On the watch page the creator's original title stays visible beneath a replaced title, and *Copy Title* copies the DeArrow title. Options in Settings → SponsorBlock & DeArrow: DeArrow titles, DeArrow thumbnails, show original title, cached-video count, Clear cache and a link to dearrow.ajay.app.
 - **Return YouTube Dislike**: likes, dislikes and rating in the metadata row.
 - **Picture in Picture, Now Playing and media keys** via `AVPictureInPictureController`, `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`. Optional **auto-PiP** floats playback into a PiP window when you switch desktop Spaces or leave the app, and docks it back into the window when you return to its desktop (even if SwifTube isn't the focused app) or refocus the app (Settings → Player: Off / Space switch / Focus loss / Both).
-- **Keyboard shortcuts** for playback, seeking, volume, speed, chapters/jumps, captions, theater, fullscreen and PiP.
+- **Keyboard shortcuts** for playback, seeking, volume, speed, jumps, captions, theater, fullscreen, PiP and the mini player.
 
 ### YouTube account (optional)
 
@@ -75,14 +79,14 @@ The fork keeps the upstream Rust/GPUI desktop app and the Android project in the
 ### Library & personal data
 
 - **Local subscriptions** built from each channel's YouTube RSS feed — no account needed. The subscription strip shows avatars; the feed is refreshed in parallel.
-- **History** grouped by day with progress bars, resume position, remove-one and clear-all.
+- **History** grouped into Today, Yesterday, This week and Earlier, with progress bars, resume position, remove-one and clear-all. Signed in, History can sync from your YouTube account and repairs older imported timestamps automatically.
 - **Favorites**, **Watch Later** and custom local playlists. The Save to Playlist sheet is reachable from every video's ⋯ menu and the player's more menu.
 - **Search history**, stored in the same SQLite database.
 - **Content filters**: hide Shorts, live streams, upcoming premieres, members-only videos, watched videos, view counts or comments, and block keywords across titles and channel names everywhere.
 - **Downloads** through yt-dlp with live progress, cancel, Reveal in Finder, open, trash, and a persistent Completed list. Without ffmpeg, SwifTube asks yt-dlp for single-file muxed streams (usually up to 360p). When ffmpeg is installed, adaptive high-resolution video and audio are merged automatically; the **Best (HDR)** quality merges an HDR video stream (AV1/HEVC/VP9 HDR when offered) with AAC audio, falling back to SDR when no HDR stream is available.
-- **Settings** for appearance (Dark/Light/System, seven accent colors, AMOLED true-black dark theme), branding (SwifTube or a YouTube look-alike in the sidebar, About page and window title), dock icon (SwifTube or YouTube's app-icon style, drawn in-app), start page, interface language, content region, playback defaults, captions, SponsorBlock categories, DeArrow/RYD, filters, privacy, yt-dlp and download folder.
+- **Settings** for appearance (Dark/Light/System, seven accent colors, AMOLED true-black dark theme, Liquid Glass controls where available), branding (SwifTube or a YouTube look-alike in the sidebar, About page and window title), dock icon (SwifTube or YouTube's app-icon style, drawn in-app), start page, interface language, content region, playback defaults, tabs, privacy, captions, SponsorBlock categories, DeArrow/RYD, filters, yt-dlp and download folder.
 - **Safari extension**: the embedded *SwifTube* Safari Web Extension sends YouTube links opened from Safari straight to SwifTube in a new window, leaving the current SwifTube window untouched. Clicked links on other websites are intercepted and opened in the app, and direct navigations to YouTube video, Shorts, live, playlist or channel pages are redirected there too. Enable it in Safari → Settings → Extensions and allow access on the websites you browse.
-- **Native macOS chrome**: hidden-title-bar windows, hover-revealed tabs and traffic lights outside Home in full screen (with both always visible on Home), full-height sidebar with sliding hover labels in icons-only mode, draggable top bar, menu-bar commands, URL scheme and a clean dark/light design.
+- **Native macOS chrome**: hidden-title-bar windows, hover-revealed browser tabs and traffic lights outside Home in full screen (with both always visible on Home), full-height sidebar with icons-only mode and sliding hover labels, soft scroll-edge fades, draggable top bar, menu-bar commands, URL scheme, and a clean dark/light design built with Liquid Glass on macOS 26+.
 
 ### Optional: install yt-dlp for downloads
 
@@ -150,12 +154,13 @@ For the embedded Safari extension, run the built app once, then allow ad-hoc bui
 | `M` | Mute |
 | `C` | Toggle captions |
 | `P` | Picture in Picture |
+| `I` | Minimize to the mini player |
 | `T` | Theater mode |
 | `F` | Fullscreen overlay |
 | `Esc` | Exit fullscreen |
 | `↑` / `↓` on Shorts | Previous/next Short |
 
-Menu shortcuts: `⌘F` focus search, `⌘[` / `⌘]` back/forward, `⌘,` Settings, `⌘R` reload, `⇧⌘H` Home, `⇧⌘S` Subscriptions.
+Menu shortcuts: `⌘T` new tab, `⌘W` close tab/window, `⌃Tab` / `⇧⌃Tab` next/previous tab, `⌘1`–`⌘9` show tab, `⌘F` focus search, `⌘[` / `⌘]` back/forward, `⌘,` Settings, `⌘R` reload, `⇧⌘H` Home, `⇧⌘S` Subscriptions, `⌥⌘S` toggle sidebar.
 
 ---
 
@@ -163,7 +168,7 @@ Menu shortcuts: `⌘F` focus search, `⌘[` / `⌘]` back/forward, `⌘,` Settin
 
 | Path | Purpose |
 | --- | --- |
-| `SwifTube/App/` | App entry point, window chrome, navigation stack, settings, theme, menu commands |
+| `SwifTube/App/` | App entry point, window chrome, browser tabs and navigation stack, window manager, settings, theme, menu commands |
 | `SwifTube/Models/` | Codable feed/library models, search-filter protobuf encoding, time helpers |
 | `SwifTube/Services/InnerTubeClient.swift` | Async anonymous Innertube client (search, browse, next, comments, Shorts, resolve URL, suggestions) |
 | `SwifTube/Services/InnerTubeParser.swift` | Schema-free parsing of YouTube renderers, lockups, TV tiles, channels, playlists, comments and chapters |
@@ -173,13 +178,15 @@ Menu shortcuts: `⌘F` focus search, `⌘[` / `⌘]` back/forward, `⌘,` Settin
 | `SwifTube/Services/JSONValue.swift` | Lightweight dynamic JSON tree and parser helpers |
 | `SwifTube/Services/StreamResolver.swift` | visionOS → iOS → Android player requests, HLS master parsing, caption/metadata extraction, stream cache |
 | `SwifTube/Services/Services.swift` | SponsorBlock, DeArrow, Return YouTube Dislike, channel RSS, bounded concurrent helpers |
+| `SwifTube/Services/ContentFilter.swift` | Shared title/channel/content filter matching |
 | `SwifTube/Services/LibraryStore.swift` | Observable SQLite-backed subscriptions, history, playlists, search history and download records |
 | `SwifTube/Services/DownloadManager.swift` | yt-dlp discovery/installation, process management, progress parsing, ffmpeg-aware format selection |
 | `SwifTube/Services/CaptionParser.swift` | WebVTT to overlay cues |
 | `SwifTube/Player/PlayerController.swift` | `AVPlayer` lifecycle, resume, SponsorBlock, captions, Now Playing, PiP, history |
-| `SwifTube/Player/PlayerSurface.swift` | `AVPlayerLayer` host, custom scrub bar, control bar, player chrome, skip banner |
-| `SwifTube/Views/` | SwiftUI screens: Home, Search, Watch, Comments, Channel, Playlist, Library, Shorts, Downloads, Settings |
-| `SwifTubeTests/` | Swift Testing unit tests for parsers, filter encoding, HLS parsing, captions, caching, filters and SQLite persistence |
+| `SwifTube/Player/PlayerSurface.swift` | `AVPlayerLayer` host, custom scrub bar, control bar, player chrome, mini player, skip banner |
+| `SwifTube/Views/Components/InputMonitors.swift` | Scroll, swipe, pull-to-refresh and mini-player gesture monitors |
+| `SwifTube/Views/` | SwiftUI screens: Home, Search, Watch, Comments, Channel, Playlist, Library, Shorts, Downloads, Settings, tabs and sidebar |
+| `SwifTubeTests/` | Swift Testing unit tests for parsers, filter encoding, HLS parsing, captions, caching, filters, tabs, gestures and SQLite persistence |
 | `SwifTubeSafariExtension/` | Safari Web Extension: content/background scripts that forward YouTube links, plus the native message handler that opens `swiftube://open` links |
 
 ### How playback works
@@ -217,14 +224,14 @@ swiftube://history
 swiftube://playlists
 swiftube://downloads
 swiftube://open?url=ENCODED_YOUTUBE_URL
-swiftube://settings?section=general|player|sponsorblock|filters|downloads|about
+swiftube://settings?section=general|appearance|player|sponsorblock|filters|downloads|about
 ```
 
 ---
 
 ## Scope and honest limitations
 
-SwifTube is a complete native viewing client, and it works fully **local-first and anonymous** without any account. Signing in with a Google account is optional. The following upstream Stream Tube features are **not** ported yet:
+SwifTube is a complete native viewing client, and it works fully **local-first and anonymous** without any account. Signing in with a Google account is optional. The following upstream Stream Tube features are **not** ported yet, or are intentionally limited:
 
 - Comment posting, comment likes, live chat and posting to the community tab
 - Playing age-restricted or bot-check videos through the signed-in TV client as your account (signed-in *reporting* and account data work; playback still uses the anonymous HLS clients)
@@ -232,7 +239,7 @@ SwifTube is a complete native viewing client, and it works fully **local-first a
 - Archived annotations and end-screen overlays
 - Cast over LAN
 - Music mode / Now Playing view for audio mixes
-- Multi-tab browsing with independent background playback
+- Simultaneous playback from multiple tabs in one window (tabs share a single player and mini player; separate windows opened from the Safari extension have their own player)
 - Import/export (NewPipe, FreeTube, OPML, YouTube CSV/Takeout)
 - In-app updater and tray/minimize-to-tray behavior (macOS menu bar extras are a future enhancement)
 
@@ -240,7 +247,7 @@ Downloads require an external yt-dlp binary and are therefore optional; high-res
 
 The optional YouTube branding and dock icon are programmatic look-alikes drawn inside the app — no Google assets are bundled, the installed app remains SwifTube, and this is for personal use only. SwifTube is not affiliated with YouTube or Google.
 
-The original upstream README (Windows, Linux and Android) is preserved at [`UPSTREAM_README.md`](UPSTREAM_README.md). Upstream sources remain in `src/`, `Android/`, `vendor/`, `third_party/`, etc. and are untouched by the macOS build.
+The original upstream README (Windows, Linux and Android) is preserved at [`UPSTREAM_README.md`](UPSTREAM_README.md). Upstream Rust/GPUI sources and tooling remain in `src/`, `vendor/`, `third_party/`, etc. and are untouched by the macOS build.
 
 ---
 
