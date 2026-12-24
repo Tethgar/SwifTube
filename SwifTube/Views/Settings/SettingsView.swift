@@ -516,6 +516,39 @@ struct SettingsView: View {
 
     // MARK: - Player
 
+    private func theaterDarknessRow(_ title: String, isWindowFullScreen: Bool) -> some View {
+        let percentage = Int((app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen) * 100).rounded())
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(percentage)% black when the pointer isn't over the page")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen) },
+                    set: { newValue in
+                        let clamped = min(max(newValue, 0), 1)
+                        var data = app.settings.data
+                        data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
+                        if clamped > 0.001 { data.theaterDimmingEnabled = true }
+                        app.settings.data = data
+                    }
+                ),
+                in: 0...1
+            )
+            .tint(theme.accent)
+            .frame(width: 190)
+            Image(systemName: "moon.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
+    }
+
     @ViewBuilder
     private var playerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -571,27 +604,9 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 11)
                 DividerLine()
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Theater mode darkness").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
-                        Text("\(Int((min(max(app.settings.data.theaterFadeDarkness, 0), 1) * 100).rounded()))% black when the pointer isn't over the page")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { min(max(app.settings.data.theaterFadeDarkness, 0), 1) },
-                            set: { app.settings.data.theaterFadeDarkness = min(max($0, 0), 1) }
-                        ),
-                        in: 0...1
-                    )
-                    .tint(theme.accent)
-                    .frame(width: 190)
-                    Image(systemName: "moon.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(theme.textSecondary)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 11)
+                theaterDarknessRow("Windowed theater darkness", isWindowFullScreen: false)
+                DividerLine()
+                theaterDarknessRow("Full-screen theater darkness", isWindowFullScreen: true)
             }
         }
 

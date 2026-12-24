@@ -3,6 +3,13 @@ import Foundation
 import Observation
 import SwiftUI
 
+extension Notification.Name {
+    /// Posted when the floating mini player takes over a playing Watch video,
+    /// so an active Dynamic Theater window restores its pre-shrunken frame
+    /// immediately instead of leaving the collapsed video height behind.
+    static let restoreDynamicTheaterWindow = Notification.Name("SwifTube.restoreDynamicTheaterWindow")
+}
+
 /// Sendable box for the willClose notification handled on the main queue.
 fileprivate struct WindowCloseNotificationBox: @unchecked Sendable {
     let note: Notification
@@ -561,6 +568,7 @@ final class AppState {
                 miniPlayerOriginTabID = activeTab?.id ?? activeTabID
                 pendingMiniPlayerTheater = wasWatchTheater
                 isMiniPlayerActive = true
+                NotificationCenter.default.post(name: .restoreDynamicTheaterWindow, object: nil)
             } else {
                 // A PiP session took over before the mini player could be
                 // presented; keep the floating video or stop instead of
@@ -654,6 +662,7 @@ final class AppState {
         isFullscreenPlayer = false
         miniPlayerOriginTabID = activeTab?.id ?? activeTabID
         isMiniPlayerActive = true
+        NotificationCenter.default.post(name: .restoreDynamicTheaterWindow, object: nil)
         if route.isWatchRoute || route.isShortsRoute {
             if let destination = activeTab?.miniPlayerLandingRoute {
                 playerWillLeave(destination)

@@ -305,7 +305,20 @@ struct SwifTubeCoreTests {
         #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 1) == 1)
         #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: -0.2) == 0)
         #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 1.8) == 1)
-        #expect(AppSettingsData().theaterFadeDarkness == 0.0)
+        let defaults = AppSettingsData()
+        #expect(!defaults.theaterDimmingEnabled)
+        #expect(!defaults.dynamicTheaterModeEnabled)
+        #expect(defaults.theaterFadeDarknessWindowed == 0.0)
+        #expect(defaults.theaterFadeDarknessFullScreen == 0.0)
+        var dimming = defaults
+        dimming.theaterDimmingEnabled = true
+        dimming.theaterFadeDarknessWindowed = 0.25
+        dimming.theaterFadeDarknessFullScreen = 0.75
+        #expect(dimming.effectiveTheaterFadeDarkness(isWindowFullScreen: false) == 0.25)
+        #expect(dimming.effectiveTheaterFadeDarkness(isWindowFullScreen: true) == 0.75)
+        dimming.theaterDimmingEnabled = false
+        #expect(dimming.effectiveTheaterFadeDarkness(isWindowFullScreen: false) == 0)
+        #expect(dimming.effectiveTheaterFadeDarkness(isWindowFullScreen: true) == 0)
     }
 
     // MARK: Shorts shelf metadata
@@ -351,13 +364,16 @@ struct SwifTubeCoreTests {
     }
 
     @Test func watchLayoutNarrowModeAndWindowMinimum() {
+        #expect(WatchSidebarLayout.narrowThreshold == 900)
         #expect(WatchSidebarLayout.isNarrow(contentWidth: 540))
         #expect(WatchSidebarLayout.isNarrow(contentWidth: 759))
-        #expect(!WatchSidebarLayout.isNarrow(contentWidth: 760))
+        #expect(WatchSidebarLayout.isNarrow(contentWidth: 899))
+        #expect(!WatchSidebarLayout.isNarrow(contentWidth: 900))
         #expect(WatchSidebarLayout.isCompact(contentWidth: 540))
         #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 540, isTheater: false))
         #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 759, isTheater: false))
-        #expect(!WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 760, isTheater: false))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 899, isTheater: false))
+        #expect(!WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 900, isTheater: false))
         #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 1440, isTheater: true))
         #expect(AppWindowMetrics.minWidth == 540)
 
@@ -368,6 +384,17 @@ struct SwifTubeCoreTests {
         #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: true, isFullScreenTheater: true, isNarrow: false) == 22)
         #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: false, isFullScreenTheater: false, isNarrow: true) == 0)
         #expect(AppWindowMetrics.minHeight == 360)
+    }
+
+    @Test func fnFRoutesToAppFullScreenNotVideoFullScreen() {
+        #expect(WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function]))
+        #expect(WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function, .capsLock]))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: []))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function, .command]))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function, .control]))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function, .option]))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 3, modifiers: [.function, .shift]))
+        #expect(!WindowFullScreenShortcut.isFnF(keyCode: 4, modifiers: [.function]))
     }
 
     @Test func fullScreenTheaterRoundsViewportCornersOverBlack() {
@@ -399,6 +426,49 @@ struct SwifTubeCoreTests {
         #expect(radius(true, false, false) == 0)
         #expect(!blackViewport(false, false, true, false))
         #expect(!blackViewport(false, false, false, false))
+    }
+
+    @Test func blackStageBackingAndCornerRadiusMatchVisualStages() {
+        let blackStage = AppWindowMetrics.usesBlackStageBacking
+        let radius = AppWindowMetrics.effectiveViewportCornerRadius
+
+        // Light windowed browsing keeps the light viewport and native rounded corner.
+        #expect(!blackStage(false, false, false, true, false))
+        #expect(radius(false, false, false, true, false) == AppWindowMetrics.viewportCornerRadius)
+
+        // Settled theater uses black corner backing and a square root clip so
+        // SwiftUI cannot draw a light antialias hairline around round corners.
+        #expect(blackStage(false, true, false, true, false))
+        #expect(radius(false, true, false, true, false) == 0)
+        #expect(blackStage(false, true, true, true, false))
+        #expect(radius(false, true, true, true, false) == 0)
+
+        // During the theater morph the theme background and rounded root clip stay.
+        #expect(!blackStage(false, true, true, false, false))
+        #expect(radius(false, true, true, false, false) == AppWindowMetrics.viewportCornerRadius)
+
+        // Fullscreen player and dark mode always use the black full-stage backing.
+        #expect(blackStage(false, false, false, false, true))
+        #expect(radius(false, false, false, false, true) == 0)
+        #expect(blackStage(true, false, false, true, false))
+        #expect(radius(true, true, true, true, false) == 0)
+    }
+
+    @Test func watchLayoutBreakpointsStayConsistentAtEdges() {
+        // Narrow/edge-to-edge switches exactly at the threshold in both modes.
+        #expect(!WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 900, isTheater: false))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 899.9, isTheater: false))
+        #expect(WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: 900, isTheater: true))
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 899, isTheater: false)
+                == WatchSidebarLayout.compactWidth)
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1199, isTheater: true)
+                == WatchSidebarLayout.compactWidth)
+        #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1200, isTheater: true)
+                == WatchSidebarLayout.theaterWidth)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: true, isFullScreenTheater: true,
+                                                    isNarrow: true) == 0)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: false, isFullScreenTheater: true,
+                                                    isNarrow: true) == 0)
     }
 
     @Test func softScrollEdgesOnlyFadeAtOverflowingEdges() {
@@ -2124,6 +2194,86 @@ struct BrandingSettingsTests {
         #expect(settings.data.dearrowShowOriginalTitle == true)
         #expect(settings.data.showHeatmap == true)
         #expect(settings.data.sponsorBlockActions == SponsorCategory.defaultActions)
+    }
+
+    @Test func legacyTheaterDarknessMigratesToBothModes() {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(Data(#"{"theaterFadeDarkness":0.4}"#.utf8), forKey: AppSettings.storageKey)
+        let settings = AppSettings(store: defaults)
+        #expect(abs(settings.data.theaterFadeDarknessWindowed - 0.4) < 0.0001)
+        #expect(abs(settings.data.theaterFadeDarknessFullScreen - 0.4) < 0.0001)
+        #expect(settings.data.theaterDimmingEnabled)
+
+        // New per-mode values take precedence over the legacy key.
+        defaults.set(Data(#"{"theaterFadeDarkness":0.4,"theaterFadeDarknessWindowed":0.2}"#.utf8),
+                     forKey: AppSettings.storageKey)
+        let partial = AppSettings(store: defaults)
+        #expect(abs(partial.data.theaterFadeDarknessWindowed - 0.2) < 0.0001)
+        #expect(abs(partial.data.theaterFadeDarknessFullScreen - 0.4) < 0.0001)
+    }
+
+    @Test @MainActor func theaterDimmingSettingsClampTargetModeAndPersistDynamicFlag() {
+        var data = AppSettingsData()
+        data.setTheaterFadeDarkness(0.25, isWindowFullScreen: false)
+        #expect(data.theaterFadeDarknessWindowed == 0.25)
+        #expect(data.theaterFadeDarknessFullScreen == 0)
+        data.setTheaterFadeDarkness(1.8, isWindowFullScreen: false)
+        #expect(data.theaterFadeDarkness(isWindowFullScreen: false) == 1)
+        #expect(data.theaterFadeDarknessFullScreen == 0)
+        data.setTheaterFadeDarkness(0.7, isWindowFullScreen: true)
+        #expect(data.theaterFadeDarknessWindowed == 1)
+        #expect(data.theaterFadeDarkness(isWindowFullScreen: true) == 0.7)
+        data.setTheaterFadeDarkness(-0.4, isWindowFullScreen: true)
+        #expect(data.theaterFadeDarkness(isWindowFullScreen: true) == 0)
+        #expect(data.theaterFadeDarknessWindowed == 1)
+
+        // Eye-button master toggle enables both features, never overrides a 0%
+        // preset, and turns both off regardless of the preset.
+        var master = AppSettingsData()
+        master.setTheaterFadeDarkness(0.35, isWindowFullScreen: false)
+        master.toggleTheaterMode(isWindowFullScreen: false)
+        #expect(master.dynamicTheaterModeEnabled)
+        #expect(master.theaterDimmingEnabled)
+        #expect(master.theaterFadeDarkness(isWindowFullScreen: false) == 0.35)
+        master.toggleTheaterMode(isWindowFullScreen: false)
+        #expect(!master.dynamicTheaterModeEnabled)
+        #expect(!master.theaterDimmingEnabled)
+
+        var zeroPreset = AppSettingsData()
+        zeroPreset.toggleTheaterMode(isWindowFullScreen: false)
+        #expect(zeroPreset.dynamicTheaterModeEnabled)
+        #expect(!zeroPreset.theaterDimmingEnabled)
+        #expect(zeroPreset.theaterFadeDarkness(isWindowFullScreen: false) == 0)
+
+        var fullScreenPreset = AppSettingsData()
+        fullScreenPreset.setTheaterFadeDarkness(0.25, isWindowFullScreen: false)
+        fullScreenPreset.setTheaterFadeDarkness(0, isWindowFullScreen: true)
+        fullScreenPreset.toggleTheaterMode(isWindowFullScreen: true)
+        #expect(fullScreenPreset.dynamicTheaterModeEnabled)
+        #expect(!fullScreenPreset.theaterDimmingEnabled)
+
+        var dimmingOnly = AppSettingsData()
+        dimmingOnly.theaterDimmingEnabled = true
+        dimmingOnly.toggleTheaterMode(isWindowFullScreen: false)
+        #expect(!dimmingOnly.dynamicTheaterModeEnabled)
+        #expect(!dimmingOnly.theaterDimmingEnabled)
+
+        // Persist the recent dynamic-theater flag and per-mode dimming values.
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let settings = AppSettings(store: defaults)
+        settings.data.dynamicTheaterModeEnabled = true
+        settings.data.theaterDimmingEnabled = true
+        settings.data.theaterFadeDarknessWindowed = 0.35
+        settings.data.theaterFadeDarknessFullScreen = 0.9
+        let relaunched = AppSettings(store: defaults)
+        #expect(relaunched.data.dynamicTheaterModeEnabled)
+        #expect(relaunched.data.theaterDimmingEnabled)
+        #expect(abs(relaunched.data.theaterFadeDarknessWindowed - 0.35) < 0.0001)
+        #expect(abs(relaunched.data.theaterFadeDarknessFullScreen - 0.9) < 0.0001)
+        #expect(abs(relaunched.data.effectiveTheaterFadeDarkness(isWindowFullScreen: false) - 0.35) < 0.0001)
+        #expect(abs(relaunched.data.effectiveTheaterFadeDarkness(isWindowFullScreen: true) - 0.9) < 0.0001)
     }
 
     @Test func corruptAndUnknownValuesFallBackToDefaults() {
@@ -3999,6 +4149,222 @@ struct PlayerTransitionModelTests {
         #expect(WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.5))
         #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.51))
         #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 99.9))
+    }
+
+    @Test func watchMiniPlayerPullRequiresLongerDrag() {
+        var tracker = WatchMiniPlayerPullGesture.makeTracker()
+        tracker.begin(at: 0)
+        let belowOldActivation = tracker.update(rawDistance: 5, at: 1.0)
+        #expect(!belowOldActivation)
+        let active = tracker.update(rawDistance: 6, at: 1.0)
+        #expect(active)
+
+        tracker.begin(at: 0)
+        let shortDrag = tracker.update(rawDistance: 72, at: 1.0)
+        #expect(shortDrag)
+        var release = tracker.end(at: 1.01)
+        #expect(!release.shouldCommit)
+
+        tracker.begin(at: 0)
+        let committedDrag = tracker.update(rawDistance: 120, at: 1.0)
+        #expect(committedDrag)
+        release = tracker.end(at: 1.01)
+        #expect(release.shouldCommit)
+
+        // A flick just below the release threshold stays canceled with the
+        // tightened projection horizon instead of committing on momentum.
+        var flick = WatchMiniPlayerPullGesture.makeTracker()
+        flick.begin(at: 1.0)
+        let flickStart = flick.update(rawDistance: 94.8, at: 1.0)
+        #expect(flickStart)
+        let flickEnd = flick.update(rawDistance: 105.6, at: 1.1)
+        #expect(flickEnd)
+        let flickRelease = flick.end(at: 1.11)
+        #expect(abs(flickRelease.projected - 0.494) < 0.001)
+        #expect(!flickRelease.shouldCommit)
+    }
+
+    @Test func dynamicTheaterGeometryShrinksToVideoBottomAndDetectsPage() {
+        let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+        let shrunk = DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: video)
+        #expect(DynamicTheaterGeometry.bottomPixelCrop == 1)
+        // The bottom sits one point into the video so the window border crops
+        // its bottom pixel; width, horizontal origin, and top remain unchanged.
+        #expect(shrunk == CGRect(x: 100, y: 138.5, width: 1000, height: 561.5))
+
+        // Pointer below the video inside the pre-shrunken window is over page.
+        #expect(DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: 500, y: 120), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        // Pointer over the video or outside the expanded window allows shrinking.
+        #expect(!DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: 500, y: 200), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: 50, y: 120), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        // Expansion only triggers near the video/window bottom edge, on
+        // either side of the boundary, while still respecting the expanded
+        // frame horizontally and not requiring a page point.
+        let boundary = video.minY
+        #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary - 18), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary + 18), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary - 30), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary + 40), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 50, y: boundary), expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: 500, y: boundary), expandedWindowFrame: expanded, videoScreenRect: .zero
+        ))
+
+        // Missing video geometry keeps the window expanded and safe.
+        #expect(DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: .zero) == expanded)
+        #expect(DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: 500, y: 120), expandedWindowFrame: expanded, videoScreenRect: .zero
+        ))
+
+        // A scrolled/cropped video is never eligible for dynamic shrinking.
+        #expect(DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: video, in: expanded
+        ))
+        // The intentional 1pt bottom crop keeps the collapsed frame valid.
+        #expect(DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: video, in: shrunk
+        ))
+        let scrolledUp = video.offsetBy(dx: 0, dy: 30)
+        #expect(!DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: scrolledUp, in: expanded
+        ))
+        #expect(DynamicTheaterTiming.shrinkDelay == 2.0)
+        #expect(DynamicTheaterTiming.unfocusedExpandDelay == 1.0)
+        #expect(DynamicTheaterTiming.expandDelay(isFocused: true) == 0)
+        #expect(DynamicTheaterTiming.expandDelay(isFocused: false) == 1.0)
+
+        // Another application's window covering the page region while the
+        // pointer is over it must not trigger expansion, but empty desktop
+        // space behind the shrunk window still allows expansion.
+        let onScreen: [DynamicTheaterGeometry.OnScreenWindow] = [
+            .init(windowNumber: 42, ownerPID: 100),
+            .init(windowNumber: 77, ownerPID: 100),
+            .init(windowNumber: 99, ownerPID: 200)
+        ]
+        #expect(!DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            topWindowNumber: 42, mainWindowNumber: 42, ownedWindowNumbers: [42],
+            ownPID: 100, onScreenWindows: onScreen
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            topWindowNumber: 77, mainWindowNumber: 42, ownedWindowNumbers: [42, 77],
+            ownPID: 100, onScreenWindows: onScreen
+        ))
+        #expect(DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            topWindowNumber: 99, mainWindowNumber: 42, ownedWindowNumbers: [42],
+            ownPID: 100, onScreenWindows: onScreen
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            topWindowNumber: 0, mainWindowNumber: 42, ownedWindowNumbers: [42],
+            ownPID: 100, onScreenWindows: onScreen
+        ))
+        // Desktop elements excluded from the on-screen list don't cover.
+        #expect(!DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            topWindowNumber: 500, mainWindowNumber: 42, ownedWindowNumbers: [42],
+            ownPID: 100, onScreenWindows: onScreen
+        ))
+
+        #expect(DynamicTheaterWindowPhase.shrunk.usesCollapsedCornerBacking)
+        #expect(!DynamicTheaterWindowPhase.shrinking.usesCollapsedCornerBacking)
+        #expect(!DynamicTheaterWindowPhase.expanding.usesCollapsedCornerBacking)
+        #expect(!DynamicTheaterWindowPhase.expanded.usesCollapsedCornerBacking)
+    }
+
+    @Test func dynamicTheaterGeometryEdgeSafetyAndCropHeadroom() {
+        let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+        let shrunk = DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: video)
+
+        // Only the bottom edge moves, and it stops exactly one point inside the video.
+        #expect(shrunk.minX == expanded.minX)
+        #expect(shrunk.width == expanded.width)
+        #expect(shrunk.maxY == expanded.maxY)
+        #expect(shrunk.minY == video.minY + DynamicTheaterGeometry.bottomPixelCrop)
+
+        // The intentional bottom crop has tolerance headroom, but a genuinely
+        // clipped bottom edge still disqualifies shrinking.
+        var atCropLimit = expanded
+        atCropLimit.origin.y = video.minY + 1.5 + DynamicTheaterGeometry.bottomPixelCrop
+        atCropLimit.size.height = expanded.maxY - atCropLimit.minY
+        #expect(DynamicTheaterGeometry.isVideoFullyVisible(videoScreenRect: video, in: atCropLimit))
+        var pastCropLimit = atCropLimit
+        pastCropLimit.origin.y += 0.1
+        pastCropLimit.size.height = expanded.maxY - pastCropLimit.minY
+        #expect(!DynamicTheaterGeometry.isVideoFullyVisible(videoScreenRect: video, in: pastCropLimit))
+
+        // Top, left, and right clipping are still rejected.
+        #expect(!DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: video.offsetBy(dx: 0, dy: 2), in: expanded
+        ))
+        #expect(!DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: video.offsetBy(dx: -2, dy: 0), in: expanded
+        ))
+        #expect(!DynamicTheaterGeometry.isVideoFullyVisible(
+            videoScreenRect: video.offsetBy(dx: 2, dy: 0), in: expanded
+        ))
+
+        // Degenerate layouts clamp to a safe positive height and keep width/top.
+        let degenerate = DynamicTheaterGeometry.shrunkWindowFrame(
+            from: CGRect(x: 10, y: 10, width: 300, height: 200),
+            videoScreenRect: CGRect(x: 10, y: 400, width: 300, height: 100)
+        )
+        #expect(degenerate.height == 1)
+        #expect(degenerate.minX == 10)
+        #expect(degenerate.width == 300)
+        #expect(degenerate.maxY == 210)
+
+        // Boundary hover band is tight around the video bottom and inside the
+        // pre-shrunken window horizontally.
+        let boundary = video.minY
+        #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: expanded.minX, y: boundary),
+            expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryExpansionTolerance),
+            expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
+            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryExpansionTolerance + 0.1),
+            expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(!DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: expanded.midX, y: boundary),
+            expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+        #expect(DynamicTheaterGeometry.isPointerOverPage(
+            CGPoint(x: expanded.midX, y: boundary - 0.1),
+            expandedWindowFrame: expanded, videoScreenRect: video
+        ))
+    }
+
+    @Test func homeRefreshIndicatorSitsBelowCategoryPills() {
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 0) == 46)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 0.5) == 46)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 1) == 46)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 1.5) == 11.5)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 36) == 46)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 42) == 52)
+        #expect(HomeView.refreshIndicatorOffset(chipBarHeight: -8) == 46)
     }
 
     @Test @MainActor func windowAccessorIgnoresTransientReparenting() async throws {

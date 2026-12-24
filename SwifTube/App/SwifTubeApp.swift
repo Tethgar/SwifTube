@@ -212,6 +212,44 @@ enum AppWindowMetrics {
         isDark || (isWindowFullScreen && isTheater && isTheaterSettled)
     }
 
+    /// Full-stage backing color rule used by RootView: black for dark mode,
+    /// settled theater (windowed or full screen), and the fullscreen player.
+    static func usesBlackStageBacking(isDark: Bool,
+                                      isTheater: Bool,
+                                      isWindowFullScreen: Bool,
+                                      isTheaterSettled: Bool,
+                                      isFullscreenPlayer: Bool) -> Bool {
+        isFullscreenPlayer
+            || (isTheater && isTheaterSettled)
+            || usesBlackViewportBackground(
+                isDark: isDark,
+                isTheater: isTheater,
+                isWindowFullScreen: isWindowFullScreen,
+                isTheaterSettled: isTheaterSettled
+            )
+    }
+
+    /// Effective root corner radius after suppressing the rounded clip on
+    /// black full-stage presentations to avoid SwiftUI's antialias fringe.
+    static func effectiveViewportCornerRadius(isDark: Bool,
+                                              isTheater: Bool,
+                                              isWindowFullScreen: Bool,
+                                              isTheaterSettled: Bool,
+                                              isFullscreenPlayer: Bool) -> CGFloat {
+        guard !usesBlackStageBacking(
+            isDark: isDark,
+            isTheater: isTheater,
+            isWindowFullScreen: isWindowFullScreen,
+            isTheaterSettled: isTheaterSettled,
+            isFullscreenPlayer: isFullscreenPlayer
+        ) else { return 0 }
+        return resolvedViewportCornerRadius(
+            isDark: isDark,
+            isTheater: isTheater,
+            isWindowFullScreen: isWindowFullScreen
+        )
+    }
+
     // MARK: Traffic-light alignment
 
     /// Width of the native titlebar controls container. The yellow
@@ -315,18 +353,31 @@ struct RootView: View {
         // has no white antialias rim around the video corners.
         let isFullScreenTheater = isWindowFullScreen && app.isWatchTheater
         let isTheaterSettled = app.playerPresentation.phase == .inline
-        let viewportBackground: Color = AppWindowMetrics.usesBlackViewportBackground(
+        // The fullscreen-player stage paints a black backdrop across the whole
+        // window; keep both the viewport backing and outside corner backing
+        // black so light mode can't leak a white rim around the rounded root
+        // clip corners.
+        let usesBlackViewport = AppWindowMetrics.usesBlackStageBacking(
             isDark: theme.isDark,
             isTheater: app.isWatchTheater,
             isWindowFullScreen: isWindowFullScreen,
-            isTheaterSettled: isTheaterSettled
-        ) ? .black : theme.background
-        let cornerRadius = AppWindowMetrics.resolvedViewportCornerRadius(
+            isTheaterSettled: isTheaterSettled,
+            isFullscreenPlayer: app.isFullscreenPlayer
+        )
+        let viewportBackground: Color = usesBlackViewport ? .black : theme.background
+        // SwiftUI's rounded clip leaves a light antialiased hairline where
+        // the clip edge meets black full-screen stage content. Full-screen
+        // theater/player stages already have rounded black player surfaces
+        // and black backing, so keep the root square there and avoid the
+        // curved clip edge entirely.
+        let cornerRadius = AppWindowMetrics.effectiveViewportCornerRadius(
             isDark: theme.isDark,
             isTheater: app.isWatchTheater,
-            isWindowFullScreen: isWindowFullScreen
+            isWindowFullScreen: isWindowFullScreen,
+            isTheaterSettled: isTheaterSettled,
+            isFullscreenPlayer: app.isFullscreenPlayer
         )
-        let cornerBacking: Color = theme.isDark || isWindowFullScreen ? .black : .white
+        let cornerBacking: Color = usesBlackViewport ? .black : .white
         let sidebarAnimation: Animation? = app.playerPresentation.isRestoringFromMini
             ? nil
             : .easeInOut(duration: 0.2)
@@ -337,7 +388,7 @@ struct RootView: View {
                         .transition(.move(edge: .leading).combined(with: .opacity))
                         .zIndex(2)
                 }
-                routeContent(isFullScreenTheater: isFullScreenTheater)
+                routeContent(isFullScreenTheater: isFullScreenTheater, isWindowFullScreen: isWindowFullScreen)
                     .environment(\.tabScrollTabID, app.activeTabID)
                     .id(app.activeTabID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -416,7 +467,8 @@ struct RootView: View {
                                        isDark: isDarkChrome,
                                        topBarHeight: topBarHeight,
                                        showsTitleBarControls: showsTitleBarControls,
-                                       showsTrafficLightBackdrop: showsTrafficLightBackdrop))
+                                       showsTrafficLightBackdrop: showsTrafficLightBackdrop,
+                                       blackWindowBacking: usesBlackViewport))
         .background(WindowAccessor { window in
             app.attachWindow(window)
             if let window {
@@ -506,6 +558,12 @@ struct RootView: View {
     /// the video is docked in the mini player outside Watch/Shorts (where no
     /// page-local key monitor is mounted).
     private func handleRootKey(_ event: NSEvent) -> Bool {
+        if WindowFullScreenShortcut.isFnF(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+            if event.isARepeat { return true }
+            guard !app.isSheetOrPanelKeyWindow() else { return false }
+            app.hostWindow?.toggleFullScreen(nil)
+            return true
+        }
         if handleTabShortcut(event) { return true }
         guard app.isMiniPlayerActive,
               !app.route.isWatchRoute,
@@ -527,7 +585,7 @@ struct RootView: View {
     }
 
     @ViewBuilder
-    private func routeContent(isFullScreenTheater: Bool) -> some View {
+    private func routeContent(isFullScreenTheater: Bool, isWindowFullScreen: Bool) -> some View {
         switch app.route {
         case .home:
             HomeView()
@@ -557,6 +615,7 @@ struct RootView: View {
                 playlistID: playlistID,
                 startAt: start,
                 isFullScreenTheater: isFullScreenTheater,
+                isWindowFullScreen: isWindowFullScreen,
                 initialTheater: app.pendingWatchInitialTheater
             )
         case .channel(let channelID):
@@ -623,6 +682,7 @@ struct WindowConfigurator: NSViewRepresentable {
     var topBarHeight: CGFloat = TopBarView.minimalChromeAnchorHeight
     var showsTitleBarControls = true
     var showsTrafficLightBackdrop = true
+    var blackWindowBacking = false
 
     func makeNSView(context: Context) -> NSView {
         let view = WindowConfiguratorView(
@@ -630,7 +690,8 @@ struct WindowConfigurator: NSViewRepresentable {
             isDark: isDark,
             topBarHeight: topBarHeight,
             showsTitleBarControls: showsTitleBarControls,
-            showsTrafficLightBackdrop: showsTrafficLightBackdrop
+            showsTrafficLightBackdrop: showsTrafficLightBackdrop,
+            blackWindowBacking: blackWindowBacking
         )
         DispatchQueue.main.async { view.configureWindow(animated: false) }
         return view
@@ -643,7 +704,8 @@ struct WindowConfigurator: NSViewRepresentable {
             isDark: isDark,
             topBarHeight: topBarHeight,
             showsTitleBarControls: showsTitleBarControls,
-            showsTrafficLightBackdrop: showsTrafficLightBackdrop
+            showsTrafficLightBackdrop: showsTrafficLightBackdrop,
+            blackWindowBacking: blackWindowBacking
         )
     }
 
@@ -653,6 +715,7 @@ struct WindowConfigurator: NSViewRepresentable {
         private var topBarHeight: CGFloat
         private var showsTitleBarControls: Bool
         private var showsTrafficLightBackdrop: Bool
+        private var blackWindowBacking: Bool
         private var appliedChromeVisibility: Bool?
         private var hideWorkItem: DispatchWorkItem?
         private var chromeAnimationGeneration = 0
@@ -660,12 +723,13 @@ struct WindowConfigurator: NSViewRepresentable {
         nonisolated(unsafe) private var layoutObservers: [NSObjectProtocol] = []
 
         init(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
-             showsTrafficLightBackdrop: Bool) {
+             showsTrafficLightBackdrop: Bool, blackWindowBacking: Bool) {
             self.title = title
             self.isDark = isDark
             self.topBarHeight = topBarHeight
             self.showsTitleBarControls = showsTitleBarControls
             self.showsTrafficLightBackdrop = showsTrafficLightBackdrop
+            self.blackWindowBacking = blackWindowBacking
             super.init(frame: .zero)
         }
 
@@ -682,12 +746,13 @@ struct WindowConfigurator: NSViewRepresentable {
         }
 
         func update(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
-                    showsTrafficLightBackdrop: Bool) {
+                    showsTrafficLightBackdrop: Bool, blackWindowBacking: Bool) {
             self.title = title
             self.isDark = isDark
             self.topBarHeight = topBarHeight
             self.showsTitleBarControls = showsTitleBarControls
             self.showsTrafficLightBackdrop = showsTrafficLightBackdrop
+            self.blackWindowBacking = blackWindowBacking
             configureWindow(animated: true)
         }
 
@@ -702,7 +767,10 @@ struct WindowConfigurator: NSViewRepresentable {
             // Keep native window chrome and the transparent title bar in step
             // with the app's color mode instead of the system appearance.
             window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-            window.backgroundColor = isDark ? .black : .white
+            // The window backing shows through the antialiased edge of the
+            // rounded root viewport clip. Use black for dark/full-screen stages
+            // so a light theme can't leak a white hairline at the corners.
+            window.backgroundColor = (isDark || blackWindowBacking) ? .black : .white
             window.tabbingMode = .disallowed
 
             let nativeChromeVisible = showsTitleBarControls && !window.styleMask.contains(.fullScreen)

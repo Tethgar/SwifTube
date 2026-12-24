@@ -3,7 +3,7 @@ import SwiftUI
 
 enum WatchSidebarLayout {
     static let compactThreshold: CGFloat = 1200
-    static let narrowThreshold: CGFloat = 760
+    static let narrowThreshold: CGFloat = 900
     static let compactWidth: CGFloat = 220
     static let regularWidth: CGFloat = 360
     static let theaterWidth: CGFloat = 370
@@ -498,6 +498,7 @@ struct WatchView: View {
     let playlistID: String?
     let startAt: Double?
     var isFullScreenTheater = false
+    var isWindowFullScreen = false
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
@@ -524,13 +525,16 @@ struct WatchView: View {
     @State private var isNarrowLayout = false
     @State private var theaterVideoFrame: CGRect = .zero
     @State private var pointerOverTheaterPage = false
+    @State private var dynamicTheaterWindowPhase: DynamicTheaterWindowPhase = .expanded
 
     init(videoID: String, playlistID: String?, startAt: Double?,
-         isFullScreenTheater: Bool = false, initialTheater: Bool = false) {
+         isFullScreenTheater: Bool = false, isWindowFullScreen: Bool = false,
+         initialTheater: Bool = false) {
         self.videoID = videoID
         self.playlistID = playlistID
         self.startAt = startAt
         self.isFullScreenTheater = isFullScreenTheater
+        self.isWindowFullScreen = isWindowFullScreen
         _isTheater = State(initialValue: initialTheater)
     }
 
@@ -560,16 +564,31 @@ struct WatchView: View {
         )
     }
 
+    private var usesEdgeToEdgeTheaterPresentation: Bool {
+        isTheater || isNarrowLayout
+    }
+
     private var monitorsTheaterPagePointer: Bool {
-        isTheater && !isNarrowLayout && !app.isFullscreenPlayer
+        usesEdgeToEdgeTheaterPresentation && !app.isFullscreenPlayer
     }
 
     private var theaterFadeDarkness: Double {
-        min(max(app.settings.data.theaterFadeDarkness, 0), 1)
+        app.settings.data.effectiveTheaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+    }
+
+    private var dynamicTheaterModeActive: Bool {
+        app.settings.data.dynamicTheaterModeEnabled
+            && usesEdgeToEdgeTheaterPresentation
+            && !isWindowFullScreen
+            && !app.isFullscreenPlayer
+            && !app.isMiniPlayerActive
+            && app.playerPresentation.phase == .inline
+            && theaterVideoFrame.width > 1
+            && theaterVideoFrame.height > 1
     }
 
     private var theaterPageFadeActive: Bool {
-        isTheater && !isNarrowLayout && !pointerOverTheaterPage
+        usesEdgeToEdgeTheaterPresentation && !pointerOverTheaterPage
             && theaterVideoFrame.width > 0.5 && theaterVideoFrame.height > 0.5
             && app.playerPresentation.phase == .inline
             && !app.isMiniPlayerActive
@@ -606,6 +625,8 @@ struct WatchView: View {
         if isFullScreenTheater {
             return .uniform(AppWindowMetrics.viewportCornerRadius)
         }
+        // Dynamic Theater keeps the video's rounded bottom corners throughout
+        // its shrink/expand phases.
         return .theater(bottomRadius: AppWindowMetrics.viewportCornerRadius)
     }
 
@@ -613,8 +634,10 @@ struct WatchView: View {
     /// backing behind the rounded root clip so the light page background can't
     /// bleed through the antialiased corners; during the morph the page keeps
     /// the theme background so the transparent shell doesn't flash black.
+    /// Dynamic Theater keeps the page on the theme background throughout.
     private var watchPageBackground: Color {
-        isFullScreenTheater && app.playerPresentation.phase == .inline ? .black : theme.background
+        if app.isFullscreenPlayer { return .black }
+        return isFullScreenTheater && app.playerPresentation.phase == .inline ? .black : theme.background
     }
 
     /// A fixed 16:9 sizing shell; the shared player surface portal and chrome
@@ -653,26 +676,18 @@ struct WatchView: View {
         }
     }
 
-    private var theaterPlayerClip: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: 0,
-            bottomLeadingRadius: AppWindowMetrics.viewportCornerRadius,
-            bottomTrailingRadius: AppWindowMetrics.viewportCornerRadius,
-            topTrailingRadius: 0,
-            style: .continuous
-        )
-    }
-
     /// In full-screen minimal-titlebar theater the root viewport is clipped with
     /// rounded corners. Give the player's rounded bottom corners their page-
     /// matching backing without painting an opaque shell behind the whole
     /// player, since the surface is hosted in the stage overlay while the
     /// normal-to-theater morph is in flight.
     private func theaterPlayer(showsTheaterButton: Bool = true) -> some View {
+        // The player surface's CALayer mask rounds the video corners. Avoid an
+        // additional SwiftUI clipShape here: its antialiased edge over the black
+        // Dynamic Theater backing leaves a bright hairline around the corners.
         playerSurface(corners: theaterCorners, showsTheaterButton: showsTheaterButton)
-            .clipShape(theaterPlayerClip)
             .background(alignment: .bottom) {
-                if isFullScreenTheater || isTheater {
+                if isFullScreenTheater || usesEdgeToEdgeTheaterPresentation {
                     ZStack(alignment: .bottom) {
                         // Full-screen theater settled backing stays black
                         // behind the video so the rounded root clip has no
@@ -681,8 +696,21 @@ struct WatchView: View {
                             Color.black
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
+                        // Dynamic Theater's collapsed window hides exposed
+                        // page-colored corner gaps. With theater dimming active
+                        // the edge-to-edge fade layer below already colors the
+                        // corners with the page's gradient, so only use opaque
+                        // backing when dimming is off.
+                        if !isFullScreenTheater,
+                           dynamicTheaterWindowPhase.usesCollapsedCornerBacking,
+                           theaterFadeDarkness <= 0.001 {
+                            Color.black
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                         // Keep the revealed corner backing matching the page
-                        // background in full-screen theater...
+                        // background behind the video's rounded bottom
+                        // corners, so they read as rounded against the page
+                        // (and let the dimming fade layer tint them in sync).
                         if isFullScreenTheater {
                             theme.background
                                 .frame(maxWidth: .infinity)
@@ -691,7 +719,7 @@ struct WatchView: View {
                         // ...but fade the backing black in sync with the page
                         // overlay so the video's rounded bottom corners are
                         // blacked out instead of leaking white page color.
-                        if isTheater {
+                        if usesEdgeToEdgeTheaterPresentation {
                             Color.black
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .opacity(TheaterPageFadeTiming.opacity(
@@ -744,7 +772,7 @@ struct WatchView: View {
                                         .onGeometryChange(for: CGRect.self) { proxy in
                                             proxy.frame(in: .named("watchTheaterPage"))
                                         } action: { _, frame in
-                                            let next = isTheater ? frame : .zero
+                                            let next = (isTheater || isNarrowLayout) ? frame : .zero
                                             if theaterVideoFrame != next {
                                                 theaterVideoFrame = next
                                             }
@@ -902,6 +930,17 @@ struct WatchView: View {
             )
         )
         .background(
+            DynamicTheaterWindowMonitor(
+                isEnabled: dynamicTheaterModeActive,
+                videoFrame: theaterVideoFrame,
+                onPhaseChange: { phase in
+                    if dynamicTheaterWindowPhase != phase {
+                        dynamicTheaterWindowPhase = phase
+                    }
+                }
+            )
+        )
+        .background(
             KeyMonitorView { event in
                 guard !app.isFullscreenPlayer, app.route.isWatchRoute else { return false }
                 if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView || responder is NSTextField { return false }
@@ -921,6 +960,13 @@ struct WatchView: View {
     @ViewBuilder
     private func narrowWatchContent(compactSidebar: Bool) -> some View {
         theaterPlayer(showsTheaterButton: false)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named("watchTheaterPage"))
+            } action: { _, frame in
+                if theaterVideoFrame != frame {
+                    theaterVideoFrame = frame
+                }
+            }
 
         VStack(alignment: .leading, spacing: 18) {
             detailsColumn(includeComments: false)
@@ -987,7 +1033,8 @@ struct WatchView: View {
 
             metadataRow
             channelRow
-            WatchActionRow(player: player, likeState: $likeState, likeBusy: $likeBusy) { kind, videoID in
+            WatchActionRow(player: player, isWindowFullScreen: isWindowFullScreen,
+                           likeState: $likeState, likeBusy: $likeBusy) { kind, videoID in
                 toggleLike(kind, videoID: videoID)
             }
 
@@ -1623,6 +1670,7 @@ private struct WatchActionRow: View {
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     let player: PlayerController
+    let isWindowFullScreen: Bool
     @Binding var likeState: LikeKind?
     @Binding var likeBusy: Bool
     let onToggleLike: (LikeKind, String) -> Void
@@ -1688,6 +1736,8 @@ private struct WatchActionRow: View {
                     DownloadMenuButton(video: video) {
                         actionLabel(symbol: "arrow.down.circle", text: "Download", prominent: false)
                     }
+
+                    TheaterDimmingButton(isWindowFullScreen: isWindowFullScreen)
                 }
                 Spacer(minLength: 0)
                 if player.isLive {
@@ -1728,6 +1778,120 @@ private struct WatchActionRow: View {
                     )
                 }
             }
+        }
+    }
+}
+
+private struct TheaterDimmingButton: View {
+    let isWindowFullScreen: Bool
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var showingStrength = false
+
+    private var isEnabled: Bool {
+        app.settings.data.dynamicTheaterModeEnabled || app.settings.data.theaterDimmingEnabled
+    }
+
+    private var activeDarkness: Double {
+        app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+    }
+
+    private var darknessBinding: Binding<Double> {
+        Binding(
+            get: { activeDarkness },
+            set: { newValue in
+                let clamped = min(max(newValue, 0), 1)
+                var data = app.settings.data
+                data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
+                if clamped > 0.001 { data.theaterDimmingEnabled = true }
+                app.settings.data = data
+            }
+        )
+    }
+
+    private var dynamicTheaterModeBinding: Binding<Bool> {
+        Binding(
+            get: { app.settings.data.dynamicTheaterModeEnabled },
+            set: { newValue in
+                var data = app.settings.data
+                data.dynamicTheaterModeEnabled = newValue
+                app.settings.data = data
+            }
+        )
+    }
+
+    private func toggleTheaterMode() {
+        var data = app.settings.data
+        data.toggleTheaterMode(isWindowFullScreen: isWindowFullScreen)
+        app.settings.data = data
+    }
+
+    var body: some View {
+        Button(action: toggleTheaterMode) {
+            Image(systemName: "eye")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(isEnabled ? theme.accent : theme.textPrimary)
+                .frame(width: 34, height: 34)
+                .glassSurface(
+                    in: Circle(),
+                    interactive: true,
+                    fallbackFill: theme.chip,
+                    fallbackStroke: theme.hairline
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(isEnabled
+              ? "Theater mode on — click to turn off, right-click to adjust \(isWindowFullScreen ? "full-screen" : "windowed") strength"
+              : "Theater mode off — click to enable dimming and Dynamic Theater Mode, right-click to adjust strength")
+        .accessibilityLabel("Theater mode")
+        .accessibilityValue(isEnabled ? "On" : "Off")
+        .onRightClick { showingStrength = true }
+        .popover(isPresented: $showingStrength, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 7) {
+                    Image(systemName: "eye")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                    Text("Theater dimming")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 8)
+                    Text("\(Int((activeDarkness * 100).rounded()))%")
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Text(isWindowFullScreen ? "Full-screen strength" : "Windowed strength")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                Slider(value: darknessBinding, in: 0...1)
+                    .tint(theme.accent)
+                    .frame(width: 208)
+                Divider()
+                Toggle(isOn: dynamicTheaterModeBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dynamic Theater Mode")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text(isWindowFullScreen
+                             ? "Windowed mode only"
+                             : "Shrink the window to the video when the pointer leaves the page")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(theme.accent)
+            }
+            .padding(12)
+            .frame(width: 232)
+            .environment(app)
+            .environment(\.theme, theme)
+            .tint(theme.accent)
+            .preferredColorScheme(app.settings.resolvedColorScheme)
         }
     }
 }
@@ -1913,6 +2077,7 @@ func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
         if event.isARepeat { return true }
         player.toggleMute()
     case "f":
+        if event.modifierFlags.contains(.function) { return false }
         if event.isARepeat { return true }
         app.isFullscreenPlayer.toggle()
     case "c":

@@ -497,6 +497,80 @@ extension View {
     func onMiddleClick(perform action: @escaping @MainActor () -> Void) -> some View {
         background(MiddleClickMonitor(action: action))
     }
+
+    /// Invokes `action` when the secondary mouse button is clicked inside this
+    /// view, without triggering the left-click button action.
+    func onRightClick(perform action: @escaping @MainActor () -> Void) -> some View {
+        background(RightClickMonitor(action: action))
+    }
+}
+
+/// Reports a right mouse button press inside the attached view. The monitor
+/// view ignores hit testing so left clicks continue to reach the control.
+struct RightClickMonitor: NSViewRepresentable {
+    let action: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        context.coordinator.action = action
+    }
+
+    static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class MonitorView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    final class Coordinator: @unchecked Sendable {
+        var action: @MainActor () -> Void
+        private weak var view: MonitorView?
+        private var monitor: Any?
+
+        init(action: @escaping @MainActor () -> Void) {
+            self.action = action
+        }
+
+        func attach(to view: MonitorView) {
+            self.view = view
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
+                guard let self else { return event }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
+            }
+        }
+
+        func detach() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        @MainActor
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard let view, let window = view.window,
+                  event.window === window else { return event }
+            let location = view.convert(event.locationInWindow, from: nil)
+            guard view.bounds.contains(location) else { return event }
+            action()
+            return nil
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
 }
 
 
@@ -818,6 +892,25 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
     }
 }
 
+/// Tuning for the Watch page's pull-down-to-minimize gesture. A longer travel
+/// and higher commit threshold make the page wait for a deliberate drag and
+/// keep the surface's shrink animation slower during the gesture.
+enum WatchMiniPlayerPullGesture {
+    static let fullTravel: CGFloat = 240
+    static let activationDistance: CGFloat = 6
+    static let commitThreshold: CGFloat = 0.5
+    static let projectionHorizon: TimeInterval = 0.12
+
+    static func makeTracker() -> PlayerGestureTracker {
+        PlayerGestureTracker(
+            fullTravel: fullTravel,
+            activationDistance: activationDistance,
+            commitThreshold: commitThreshold,
+            projectionHorizon: projectionHorizon
+        )
+    }
+}
+
 /// Watches vertical scroll gestures on the watch page. A gesture that begins
 /// at the top and continues past it drives an interactive minimize of the
 /// video into the mini player. Eligibility (inside + at top) is latched at
@@ -878,11 +971,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
         var onEnd: @MainActor (PlayerGestureRelease) -> Void
         var onCancel: @MainActor () -> Void
 
-        private var tracker = PlayerGestureTracker(
-            fullTravel: 160,
-            activationDistance: 4,
-            commitThreshold: 0.45
-        )
+        private var tracker = WatchMiniPlayerPullGesture.makeTracker()
         private var rawDistance: CGFloat = 0
         private var eligible = false
         private var didBeginTransition = false
@@ -1281,6 +1370,566 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
         }
     }
+}
+
+/// Drives Dynamic Theater Mode in windowed theater presentations: when the
+/// pointer is outside the details/page area (including while hovering the
+/// video), the window's bottom edge animates up to the video viewport bottom;
+/// placing the pointer near that bottom boundary restores the original frame.
+/// Runs whether or not the app is focused so the window can still collapse
+/// while unfocused; pauses only for attached sheets and full-screen
+/// transitions.
+struct DynamicTheaterWindowMonitor: NSViewRepresentable {
+    let isEnabled: Bool
+    let videoFrame: CGRect
+    let onPhaseChange: @MainActor (DynamicTheaterWindowPhase) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPhaseChange: onPhaseChange)
+    }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        context.coordinator.update(
+            isEnabled: isEnabled,
+            videoFrame: videoFrame,
+            onPhaseChange: onPhaseChange
+        )
+    }
+
+    static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class MonitorView: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    final class Coordinator: @unchecked Sendable {
+        private weak var view: MonitorView?
+        private weak var trackedWindow: NSWindow?
+        private var isEnabled = false
+        private var videoFrame: CGRect = .zero
+        private var onPhaseChange: @MainActor (DynamicTheaterWindowPhase) -> Void
+        private var timer: Timer?
+        private var isShrunk = false
+        private var expandedFrame: CGRect?
+        private var shrunkTargetFrame: CGRect?
+        private var savedMinSize: NSSize?
+        private var originalAutosaveName: String?
+        private var lastObservedWindowFrame: CGRect?
+        private var shrinkEligibleSince: CFTimeInterval?
+        private var expandEligibleSince: CFTimeInterval?
+        private var awaitingShrinkSettle = false
+        private var awaitingExpandSettle = false
+        private var expandFrameGeneration = 0
+        private var pendingFullScreenRestoreFrame: CGRect?
+        private var pendingFullScreenAutosaveName: String?
+        private var frameSettleDeadline: CFTimeInterval = 0
+        private var suppressUntil: CFTimeInterval = 0
+        private var lastNotifiedPhase: DynamicTheaterWindowPhase = .expanded
+        private var windowObservers: [NSObjectProtocol] = []
+
+        init(onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
+            self.onPhaseChange = onPhaseChange
+        }
+
+        deinit {
+            timer?.invalidate()
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        @MainActor
+        func attach(to view: MonitorView) {
+            self.view = view
+            if let window = view.window { trackedWindow = window }
+            let center = NotificationCenter.default
+            let windowNames: [Notification.Name] = [
+                NSWindow.willEnterFullScreenNotification,
+                NSWindow.didExitFullScreenNotification,
+                NSWindow.willCloseNotification,
+                NSWindow.willMiniaturizeNotification
+            ]
+            for name in windowNames {
+                windowObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    let box = MainThreadNotificationBox(note: note)
+                    MainActor.assumeIsolated {
+                        guard let self, let window = self.targetWindow,
+                              (box.note.object as? NSWindow) === window else { return }
+                        if name == NSWindow.willEnterFullScreenNotification {
+                            self.capturePreFullScreenFrameIfNeeded(window: window)
+                            self.suppressUntil = CACurrentMediaTime() + 1.5
+                            self.restoreIfNeeded(animated: false)
+                        } else if name == NSWindow.didExitFullScreenNotification {
+                            self.restorePreFullScreenFrameIfNeeded(window: window)
+                        } else {
+                            self.pendingFullScreenRestoreFrame = nil
+                            self.pendingFullScreenAutosaveName = nil
+                            self.restoreIfNeeded(animated: false)
+                        }
+                    }
+                })
+            }
+            windowObservers.append(center.addObserver(
+                forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.restoreIfNeeded(animated: false)
+                }
+            })
+            windowObservers.append(center.addObserver(
+                forName: Notification.Name.restoreDynamicTheaterWindow, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.restoreIfNeeded(animated: false)
+                }
+            })
+        }
+
+        @MainActor
+        func detach() {
+            stopTimer()
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+            pendingFullScreenRestoreFrame = nil
+            pendingFullScreenAutosaveName = nil
+            restoreIfNeeded(animated: false)
+        }
+
+        @MainActor
+        func update(isEnabled: Bool, videoFrame: CGRect, onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
+            let wasEnabled = self.isEnabled
+            self.isEnabled = isEnabled
+            self.videoFrame = videoFrame
+            self.onPhaseChange = onPhaseChange
+            if let window = view?.window ?? trackedWindow { trackedWindow = window }
+            if !isEnabled {
+                stopTimer()
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                restoreIfNeeded(animated: false)
+            } else if !wasEnabled {
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                startTimerIfNeeded()
+            }
+        }
+
+        @MainActor
+        private var targetWindow: NSWindow? {
+            view?.window ?? trackedWindow
+        }
+
+        @MainActor
+        private func startTimerIfNeeded() {
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.tick()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+
+        @MainActor
+        private func stopTimer() {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        @MainActor
+        private func tick() {
+            guard isEnabled else { restoreIfNeeded(animated: false); return }
+            guard let window = targetWindow else { return }
+            trackedWindow = window
+            let now = CACurrentMediaTime()
+            guard window.attachedSheet == nil,
+                  now >= suppressUntil,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  !window.styleMask.contains(.fullScreen) else {
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                restoreIfNeeded(animated: false)
+                return
+            }
+            guard let view else { return }
+            guard let videoScreenRect = videoScreenRect(from: view, window: window) else {
+                restoreIfNeeded(animated: false)
+                return
+            }
+
+            if awaitingShrinkSettle {
+                let settled = shrunkTargetFrame.map { isFrame(window.frame, near: $0) } ?? true
+                if settled || now >= frameSettleDeadline {
+                    awaitingShrinkSettle = false
+                    lastObservedWindowFrame = window.frame
+                    notifyPhase(.shrunk)
+                } else {
+                    lastObservedWindowFrame = window.frame
+                    return
+                }
+            }
+            if awaitingExpandSettle {
+                let settled = expandedFrame.map { isFrame(window.frame, near: $0) } ?? true
+                if settled || now >= frameSettleDeadline {
+                    awaitingExpandSettle = false
+                    restoreAutosaveNameIfNeeded(window: window, save: true)
+                    expandedFrame = window.frame
+                    notifyPhase(.expanded)
+                } else {
+                    return
+                }
+            }
+
+            if !isShrunk, !awaitingShrinkSettle, !awaitingExpandSettle {
+                // Keep the pre-shrunken frame fresh while expanded so moving
+                // the window updates both page hit-testing and any later
+                // restore, and so a steady expanded cache never triggers a
+                // frame write during restore.
+                expandedFrame = window.frame
+            }
+            if isShrunk {
+                trackWindowMoveIfNeeded(window: window)
+            }
+
+            let expanded = expandedFrame ?? window.frame
+            let fullyVisible = DynamicTheaterGeometry.isVideoFullyVisible(
+                videoScreenRect: videoScreenRect,
+                in: window.frame
+            )
+            guard fullyVisible else {
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                if isShrunk {
+                    expand(window: window, animated: true)
+                } else {
+                    expandedFrame = window.frame
+                }
+                return
+            }
+
+            let pointer = NSEvent.mouseLocation
+            let geometryOverPage = DynamicTheaterGeometry.isPointerOverPage(
+                pointer,
+                expandedWindowFrame: expanded,
+                videoScreenRect: videoScreenRect
+            )
+            let geometryNearBottomBoundary = DynamicTheaterGeometry.isPointerNearBottomBoundary(
+                pointer,
+                expandedWindowFrame: expanded,
+                videoScreenRect: videoScreenRect
+            )
+            let pointerCovered = (geometryOverPage || geometryNearBottomBoundary)
+                && isPointerCoveredByForeignWindow(pointer, mainWindow: window)
+            let overPage = geometryOverPage && !pointerCovered
+            let nearBottomBoundary = geometryNearBottomBoundary && !pointerCovered
+
+            if isShrunk {
+                guard nearBottomBoundary else {
+                    expandEligibleSince = nil
+                    return
+                }
+                let isFocused = NSApp.isActive && window.isKeyWindow
+                let requiredDelay = DynamicTheaterTiming.expandDelay(isFocused: isFocused)
+                if requiredDelay > 0 {
+                    if expandEligibleSince == nil { expandEligibleSince = now }
+                    guard let started = expandEligibleSince,
+                          now - started >= requiredDelay else { return }
+                }
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                expand(window: window, animated: true)
+            } else if overPage || nearBottomBoundary {
+                shrinkEligibleSince = nil
+                expandEligibleSince = nil
+                expandedFrame = window.frame
+            } else {
+                expandEligibleSince = nil
+                if shrinkEligibleSince == nil { shrinkEligibleSince = now }
+                guard let started = shrinkEligibleSince,
+                      now - started >= DynamicTheaterTiming.shrinkDelay else { return }
+                let target = DynamicTheaterGeometry.shrunkWindowFrame(
+                    from: window.frame,
+                    videoScreenRect: videoScreenRect
+                )
+                guard target.height >= 80, target.height < window.frame.height - 1 else { return }
+                shrink(window: window, to: target, animated: true)
+            }
+        }
+
+        @MainActor
+        private func isPointerCoveredByForeignWindow(_ pointer: CGPoint,
+                                                     mainWindow: NSWindow) -> Bool {
+            let topWindowNumber = NSWindow.windowNumber(
+                at: pointer,
+                belowWindowWithWindowNumber: 0
+            )
+            let ownedWindowNumbers = Set(NSApp.windows.map(\.windowNumber))
+            guard topWindowNumber > 0,
+                  topWindowNumber != mainWindow.windowNumber,
+                  !ownedWindowNumbers.contains(topWindowNumber) else {
+                return false
+            }
+            let list = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements],
+                kCGNullWindowID
+            ) as? [[String: Any]] ?? []
+            let onScreenWindows: [DynamicTheaterGeometry.OnScreenWindow] = list.compactMap { info in
+                guard let number = info[kCGWindowNumber as String] as? Int,
+                      let pid = info[kCGWindowOwnerPID as String] as? Int else { return nil }
+                return DynamicTheaterGeometry.OnScreenWindow(
+                    windowNumber: number,
+                    ownerPID: Int32(pid)
+                )
+            }
+            return DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+                topWindowNumber: topWindowNumber,
+                mainWindowNumber: mainWindow.windowNumber,
+                ownedWindowNumbers: ownedWindowNumbers,
+                ownPID: ProcessInfo.processInfo.processIdentifier,
+                onScreenWindows: onScreenWindows
+            )
+        }
+
+        @MainActor
+        private func isFrame(_ frame: CGRect, near target: CGRect, tolerance: CGFloat = 1.5) -> Bool {
+            abs(frame.minX - target.minX) <= tolerance
+                && abs(frame.minY - target.minY) <= tolerance
+                && abs(frame.width - target.width) <= tolerance
+                && abs(frame.height - target.height) <= tolerance
+        }
+
+        @MainActor
+        private func videoScreenRect(from view: MonitorView, window: NSWindow) -> CGRect? {
+            guard videoFrame.width > 1, videoFrame.height > 1 else { return nil }
+            let rectInWindow = view.convert(videoFrame, to: nil)
+            let rectInScreen = window.convertToScreen(rectInWindow)
+            guard rectInScreen.width > 1, rectInScreen.height > 1 else { return nil }
+            return rectInScreen
+        }
+
+        @MainActor
+        private func trackWindowMoveIfNeeded(window: NSWindow) {
+            let current = window.frame
+            defer { lastObservedWindowFrame = current }
+            guard let last = lastObservedWindowFrame,
+                  let expanded = expandedFrame,
+                  let target = shrunkTargetFrame else { return }
+            let dx = current.minX - last.minX
+            // Track the top edge rather than the bottom edge: Dynamic
+            // Theater's own shrink/expand animations move the bottom edge
+            // while keeping the top anchored, so top-edge deltas are user
+            // moves only.
+            let dy = current.maxY - last.maxY
+            guard abs(dx) > 0.01 || abs(dy) > 0.01 else { return }
+            expandedFrame = expanded.offsetBy(dx: dx, dy: dy)
+            shrunkTargetFrame = target.offsetBy(dx: dx, dy: dy)
+        }
+
+        @MainActor
+        private func shrink(window: NSWindow, to target: CGRect, animated: Bool) {
+            expandedFrame = window.frame
+            if originalAutosaveName == nil {
+                let name = window.frameAutosaveName
+                if !name.isEmpty {
+                    originalAutosaveName = name
+                    window.setFrameAutosaveName("")
+                }
+            }
+            if target.height < window.minSize.height {
+                if savedMinSize == nil { savedMinSize = window.minSize }
+                window.minSize = NSSize(width: window.minSize.width, height: max(1, target.height))
+            }
+            isShrunk = true
+            shrunkTargetFrame = target
+            lastObservedWindowFrame = window.frame
+            shrinkEligibleSince = nil
+            expandEligibleSince = nil
+            awaitingShrinkSettle = animated
+            awaitingExpandSettle = false
+            expandFrameGeneration += 1
+            frameSettleDeadline = CACurrentMediaTime() + 1.0
+            window.setFrame(target, display: true, animate: animated)
+            notifyPhase(animated ? .shrinking : .shrunk)
+        }
+
+        @MainActor
+        private func expand(window: NSWindow, animated: Bool) {
+            guard let expanded = expandedFrame else {
+                isShrunk = false
+                awaitingShrinkSettle = false
+                awaitingExpandSettle = false
+                shrunkTargetFrame = nil
+                shrinkEligibleSince = nil
+                expandMinSizeIfNeeded(window: window)
+                restoreAutosaveNameIfNeeded(window: window, save: true)
+                notifyPhase(.expanded)
+                return
+            }
+            isShrunk = false
+            shrunkTargetFrame = nil
+            lastObservedWindowFrame = nil
+            shrinkEligibleSince = nil
+            expandEligibleSince = nil
+            awaitingShrinkSettle = false
+            expandMinSizeIfNeeded(window: window)
+            if animated {
+                awaitingExpandSettle = true
+                expandFrameGeneration += 1
+                let generation = expandFrameGeneration
+                frameSettleDeadline = CACurrentMediaTime() + 1.0
+                // Let SwiftUI apply the expanding phase (which removes the
+                // collapsed corner backing and restores rounded corners)
+                // before the window frame starts animating.
+                notifyPhase(.expanding)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              self.awaitingExpandSettle,
+                              self.expandFrameGeneration == generation else { return }
+                        self.targetWindow?.setFrame(expanded, display: true, animate: true)
+                    }
+                }
+            } else {
+                awaitingExpandSettle = false
+                expandFrameGeneration += 1
+                window.setFrame(expanded, display: true, animate: false)
+                restoreAutosaveNameIfNeeded(window: window, save: true)
+                expandedFrame = window.frame
+                notifyPhase(.expanded)
+            }
+        }
+
+        @MainActor
+        private func expandMinSizeIfNeeded(window: NSWindow) {
+            if let savedMinSize {
+                window.minSize = savedMinSize
+                self.savedMinSize = nil
+            }
+        }
+
+        @MainActor
+        private func restoreAutosaveNameIfNeeded(window: NSWindow, save: Bool) {
+            guard let name = originalAutosaveName, !name.isEmpty else { return }
+            if save {
+                // Persist the current, possibly recently moved frame BEFORE
+                // reattaching the autosave name. AppKit immediately restores
+                // the stored frame inside setFrameAutosaveName(_:); without
+                // this ordering the window snaps back to its pre-move origin.
+                window.saveFrame(usingName: name)
+            }
+            window.setFrameAutosaveName(name)
+            if save { window.saveFrame(usingName: name) }
+            originalAutosaveName = nil
+        }
+
+        @MainActor
+        private func capturePreFullScreenFrameIfNeeded(window: NSWindow) {
+            guard isShrunk || awaitingShrinkSettle || awaitingExpandSettle
+                || originalAutosaveName != nil else { return }
+            if isShrunk, !awaitingShrinkSettle {
+                trackWindowMoveIfNeeded(window: window)
+            }
+            guard let expanded = expandedFrame else { return }
+            pendingFullScreenRestoreFrame = expanded
+            let name = originalAutosaveName ?? window.frameAutosaveName
+            pendingFullScreenAutosaveName = name.isEmpty ? nil : name
+        }
+
+        @MainActor
+        private func restorePreFullScreenFrameIfNeeded(window: NSWindow) {
+            guard let frame = pendingFullScreenRestoreFrame else { return }
+            let name = pendingFullScreenAutosaveName
+            pendingFullScreenRestoreFrame = nil
+            pendingFullScreenAutosaveName = nil
+            // AppKit can restore the frame captured at full-screen entry,
+            // which may be the Dynamic Theater collapsed viewport height.
+            // Re-apply the pre-shrunken frame captured before the transition.
+            window.setFrame(frame, display: true, animate: false)
+            if let name, !name.isEmpty {
+                window.saveFrame(usingName: name)
+            }
+            expandedFrame = window.frame
+            lastObservedWindowFrame = nil
+        }
+
+        @MainActor
+        private func restoreIfNeeded(animated: Bool) {
+            shrinkEligibleSince = nil
+            expandEligibleSince = nil
+            expandFrameGeneration += 1
+            guard let window = targetWindow else {
+                // A dead window cannot keep any state; clear without touching it.
+                isShrunk = false
+                expandedFrame = nil
+                shrunkTargetFrame = nil
+                savedMinSize = nil
+                originalAutosaveName = nil
+                awaitingShrinkSettle = false
+                awaitingExpandSettle = false
+                notifyPhase(.expanded)
+                return
+            }
+            trackedWindow = window
+            // Only track settled collapsed frames here. Mid-shrink frame
+            // deltas are animation progress, not user movement, and must not
+            // be folded into expandedFrame during a quit/full-screen restore.
+            if isShrunk, !awaitingShrinkSettle {
+                trackWindowMoveIfNeeded(window: window)
+            }
+            let hadSuspendedState = isShrunk || awaitingShrinkSettle || awaitingExpandSettle
+                || originalAutosaveName != nil
+            if hadSuspendedState, let expanded = expandedFrame {
+                isShrunk = false
+                shrunkTargetFrame = nil
+                lastObservedWindowFrame = nil
+                awaitingShrinkSettle = false
+                awaitingExpandSettle = false
+                expandMinSizeIfNeeded(window: window)
+                window.setFrame(expanded, display: true, animate: false)
+                restoreAutosaveNameIfNeeded(window: window, save: true)
+                expandedFrame = nil
+            } else if hadSuspendedState {
+                isShrunk = false
+                shrunkTargetFrame = nil
+                lastObservedWindowFrame = nil
+                awaitingShrinkSettle = false
+                awaitingExpandSettle = false
+                expandMinSizeIfNeeded(window: window)
+                restoreAutosaveNameIfNeeded(window: window, save: true)
+                expandedFrame = nil
+            }
+            notifyPhase(.expanded)
+        }
+
+        private func notifyPhase(_ phase: DynamicTheaterWindowPhase) {
+            guard lastNotifiedPhase != phase else { return }
+            lastNotifiedPhase = phase
+            let callback = onPhaseChange
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    callback(phase)
+                }
+            }
+        }
+    }
+}
+
+/// Sendable box for Notifications delivered on the main queue.
+fileprivate struct MainThreadNotificationBox: @unchecked Sendable {
+    let note: Notification
 }
 
 /// Box for NSEvents delivered synchronously on the main thread by an event

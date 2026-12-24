@@ -88,8 +88,51 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var autoPiP: AutoPiPMode = .both
     var defaultSpeed: Double = 1.0
     var volume: Double = 0.8
-    /// How dark the non-video page fades in theater mode, from 0 (off) to 1 (black).
-    var theaterFadeDarkness: Double = 0.0
+    /// Whether theater-mode page dimming is enabled (the eye toggle on Watch).
+    var theaterDimmingEnabled: Bool = false
+    /// Shrinks windowed theater down to the video viewport while the pointer
+    /// is outside the details/page area, restoring the original frame on hover.
+    var dynamicTheaterModeEnabled: Bool = false
+    /// How dark the non-video page fades in windowed theater, from 0 to 1.
+    var theaterFadeDarknessWindowed: Double = 0.0
+    /// How dark the non-video page fades in full-screen theater, from 0 to 1.
+    var theaterFadeDarknessFullScreen: Double = 0.0
+
+    func theaterFadeDarkness(isWindowFullScreen: Bool) -> Double {
+        let value = isWindowFullScreen ? theaterFadeDarknessFullScreen : theaterFadeDarknessWindowed
+        return min(max(value, 0), 1)
+    }
+
+    mutating func setTheaterFadeDarkness(_ value: Double, isWindowFullScreen: Bool) {
+        let clamped = min(max(value, 0), 1)
+        if isWindowFullScreen {
+            theaterFadeDarknessFullScreen = clamped
+        } else {
+            theaterFadeDarknessWindowed = clamped
+        }
+    }
+
+    /// Effective dimming opacity for the current window mode, respecting the
+    /// master theater-dimming toggle.
+    func effectiveTheaterFadeDarkness(isWindowFullScreen: Bool) -> Double {
+        guard theaterDimmingEnabled else { return 0 }
+        return theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+    }
+
+    /// Master eye-button toggle: enables/disables Dynamic Theater Mode together
+    /// with theater dimming. Enabling never overrides a 0% darkness preset;
+    /// dimming is only switched on when the active mode's preset is nonzero.
+    mutating func toggleTheaterMode(isWindowFullScreen: Bool) {
+        let enabling = !(dynamicTheaterModeEnabled || theaterDimmingEnabled)
+        dynamicTheaterModeEnabled = enabling
+        if enabling {
+            if theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen) > 0.001 {
+                theaterDimmingEnabled = true
+            }
+        } else {
+            theaterDimmingEnabled = false
+        }
+    }
     var captionsEnabled: Bool = false
     var captionLanguage: String = "en"
     var showHeatmap: Bool = true
@@ -168,8 +211,26 @@ final class AppSettings {
             return try JSONDecoder().decode(AppSettingsData.self, from: raw)
         }
         let defaults = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(AppSettingsData()))) as? [String: Any] ?? [:]
+        let hadWindowedDarkness = object["theaterFadeDarknessWindowed"] != nil
+            && !(object["theaterFadeDarknessWindowed"] is NSNull)
+        let hadFullScreenDarkness = object["theaterFadeDarknessFullScreen"] != nil
+            && !(object["theaterFadeDarknessFullScreen"] is NSNull)
+        let hadDimmingEnabled = object["theaterDimmingEnabled"] != nil
+            && !(object["theaterDimmingEnabled"] is NSNull)
+        let legacyDarkness = (object["theaterFadeDarkness"] as? NSNumber)?.doubleValue
         for (key, value) in defaults where object[key] == nil || object[key] is NSNull {
             object[key] = value
+        }
+        if let legacyDarkness {
+            if !hadWindowedDarkness {
+                object["theaterFadeDarknessWindowed"] = legacyDarkness
+            }
+            if !hadFullScreenDarkness {
+                object["theaterFadeDarknessFullScreen"] = legacyDarkness
+            }
+            if !hadDimmingEnabled, legacyDarkness > 0.0001 {
+                object["theaterDimmingEnabled"] = true
+            }
         }
         let merged = try JSONSerialization.data(withJSONObject: object)
         return try JSONDecoder().decode(AppSettingsData.self, from: merged)

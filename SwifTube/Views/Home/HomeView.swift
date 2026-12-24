@@ -125,9 +125,20 @@ struct HomeView: View {
     /// Keeps the filter pills below the floating/invisible title bar while
     /// letting scrolled feed content pass underneath the transparent chrome.
     nonisolated static let topPadding: CGFloat = TopBarView.minimalContentTopInset
+    nonisolated static let defaultChipBarHeight: CGFloat = 36
+
+    /// Offset for the pull-to-refresh pill below the measured category bar.
+    /// Attached to the bar itself so it stays below the pills while the feed
+    /// bounces during the pull gesture.
+    nonisolated static func refreshIndicatorOffset(chipBarHeight: CGFloat) -> CGFloat {
+        // Ignore sub-pixel/unmeasured heights so the pill cannot jump near the
+        // top edge before the chip bar has a real layout height.
+        (chipBarHeight > 1 ? chipBarHeight : defaultChipBarHeight) + 10
+    }
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
+    @State private var chipBarHeight: CGFloat = HomeView.defaultChipBarHeight
     @State private var selectedChip = 0
     @State private var chips: [FeedChip] = []
     @State private var items: [FeedItem] = []
@@ -189,6 +200,10 @@ struct HomeView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 20) {
                 chipBar
+                    // The refresh pill overlays downward past the chip bar;
+                    // keep the bar above the video grid so previews/thumbnails
+                    // never draw over the indicator.
+                    .zIndex(1)
                 content
             }
             .padding(.horizontal, 26)
@@ -206,32 +221,6 @@ struct HomeView: View {
             EndlessScroll.metrics(geometry)
         } action: { _, metrics in
             handleScrollMetrics(metrics)
-        }
-        .overlay(alignment: .top) {
-            if pullProgress > 0 || refreshingRecommendations {
-                HStack(spacing: 8) {
-                    if refreshingRecommendations {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(theme.accent)
-                    } else {
-                        Image(systemName: pullProgress >= 1 ? "arrow.up.circle.fill" : "arrow.down.circle")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(theme.accent)
-                    }
-                    Text(refreshingRecommendations ? "Refreshing…" : (pullProgress >= 1 ? "Release to refresh" : "Pull to refresh"))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(theme.elevated, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
-                .padding(.top, 8)
-                .opacity(refreshingRecommendations ? 1 : min(1, max(0.25, pullProgress)))
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
         }
         .background(
             HomePullToRefreshMonitor(
@@ -268,6 +257,95 @@ struct HomeView: View {
             .padding(.vertical, 2)
         }
         .softHorizontalScrollEdges()
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { _, height in
+            if height > 1, abs(chipBarHeight - height) > 0.5 {
+                chipBarHeight = height
+            }
+        }
+        .overlay(alignment: .top) {
+            if showsRefreshIndicator {
+                refreshIndicator
+                    .offset(y: Self.refreshIndicatorOffset(chipBarHeight: chipBarHeight))
+                    .transition(
+                        .asymmetric(
+                            insertion: .offset(y: -12)
+                                .combined(with: .scale(scale: 0.72, anchor: .top))
+                                .combined(with: .opacity),
+                            removal: .offset(y: -8)
+                                .combined(with: .scale(scale: 0.82, anchor: .top))
+                                .combined(with: .opacity)
+                        )
+                    )
+            }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.56, blendDuration: 0.12),
+                   value: showsRefreshIndicator)
+    }
+
+    private var showsRefreshIndicator: Bool {
+        pullProgress > 0 || refreshingRecommendations
+    }
+
+    private var refreshReadyToRelease: Bool {
+        !refreshingRecommendations && pullProgress >= 1
+    }
+
+    private var refreshIndicatorScale: CGFloat {
+        if refreshingRecommendations { return 1 }
+        let progress = min(max(pullProgress, 0), 1)
+        return 0.86 + 0.14 * progress + (progress >= 1 ? 0.04 : 0)
+    }
+
+    private var refreshIndicator: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                if refreshingRecommendations {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(theme.accent)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                } else {
+                    Image(systemName: pullProgress >= 1 ? "arrow.up.circle.fill" : "arrow.down.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .scaleEffect(refreshReadyToRelease ? 1.18 : 1)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                }
+            }
+            .frame(width: 16, height: 16)
+            .animation(.spring(response: 0.26, dampingFraction: 0.45), value: refreshReadyToRelease)
+            .animation(.spring(response: 0.26, dampingFraction: 0.45), value: refreshingRecommendations)
+
+            // Lay out every state's label simultaneously so the capsule keeps
+            // one stable width while switching between Pull, Release, and
+            // Refreshing instead of jumping as the text changes.
+            ZStack {
+                Text("Pull to refresh")
+                    .opacity(!refreshingRecommendations && pullProgress < 1 ? 1 : 0)
+                Text("Release to refresh")
+                    .opacity(refreshReadyToRelease ? 1 : 0)
+                Text("Refreshing…")
+                    .opacity(refreshingRecommendations ? 1 : 0)
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(theme.textPrimary)
+            .fixedSize(horizontal: true, vertical: false)
+            .animation(.easeInOut(duration: 0.16), value: refreshReadyToRelease)
+            .animation(.easeInOut(duration: 0.16), value: refreshingRecommendations)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(theme.elevated, in: Capsule())
+        .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+        .scaleEffect(refreshIndicatorScale)
+        .opacity(refreshingRecommendations ? 1 : min(1, max(0.25, pullProgress)))
+        .allowsHitTesting(false)
+        .animation(.spring(response: 0.34, dampingFraction: 0.52, blendDuration: 0.08),
+                   value: refreshReadyToRelease)
+        .animation(.spring(response: 0.34, dampingFraction: 0.52, blendDuration: 0.08),
+                   value: refreshingRecommendations)
     }
 
     @ViewBuilder

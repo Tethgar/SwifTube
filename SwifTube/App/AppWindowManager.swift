@@ -183,6 +183,146 @@ enum WindowContentViewContainer {
     }
 }
 
+/// Routes the hardware Fn+F shortcut to native window full screen instead of
+/// the Watch page's video-fullscreen shortcut.
+enum WindowFullScreenShortcut {
+    static func isFnF(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard keyCode == 3 else { return false }
+        let disallowed: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+        return modifiers.contains(.function)
+            && modifiers.intersection(disallowed).isEmpty
+    }
+}
+
+/// Pure geometry for Dynamic Theater Mode, expressed in screen coordinates
+/// (AppKit's bottom-left origin).
+enum DynamicTheaterGeometry {
+    /// Extra distance the collapsed window bottom extends into the video so
+    /// the window border crops the bottom pixel instead of sitting exactly on
+    /// the video edge, avoiding an antialiasing/alignment seam.
+    static let bottomPixelCrop: CGFloat = 1
+
+    /// Same width, horizontal position, and top edge as the expanded frame,
+    /// with the bottom moved just past the video viewport's bottom edge by
+    /// one pixel. The video's own frame/layout is left untouched; only the
+    /// window border crops that bottom pixel.
+    static func shrunkWindowFrame(from expandedFrame: CGRect,
+                                  videoScreenRect: CGRect) -> CGRect {
+        guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return expandedFrame }
+        let croppedBottom = videoScreenRect.minY + bottomPixelCrop
+        let targetHeight = min(expandedFrame.height,
+                               max(1, expandedFrame.maxY - croppedBottom))
+        return CGRect(
+            x: expandedFrame.minX,
+            y: expandedFrame.maxY - targetHeight,
+            width: expandedFrame.width,
+            height: targetHeight
+        )
+    }
+
+    /// Vertical distance from the collapsed window/video bottom edge that
+    /// acts as the only expansion trigger while Dynamic Theater is contracted.
+    static let bottomBoundaryExpansionTolerance: CGFloat = 24
+
+    /// The pointer counts as over the page only inside the pre-shrunken window
+    /// and below the video viewport. This keeps an already expanded window
+    /// open while the pointer is on its details/Up Next area.
+    static func isPointerOverPage(_ point: CGPoint,
+                                  expandedWindowFrame: CGRect,
+                                  videoScreenRect: CGRect) -> Bool {
+        guard expandedWindowFrame.contains(point) else { return false }
+        guard videoScreenRect.width > 1, videoScreenRect.height > 1 else {
+            return true
+        }
+        return point.y < videoScreenRect.minY
+    }
+
+    /// A contracted Dynamic Theater window expands only when the pointer is
+    /// placed near the video viewport bottom, which is also the collapsed
+    /// window's bottom boundary. The pre-shrunken frame is used for horizontal
+    /// containment because the page area below the shrunk window is outside
+    /// its current frame.
+    static func isPointerNearBottomBoundary(
+        _ point: CGPoint,
+        expandedWindowFrame: CGRect,
+        videoScreenRect: CGRect,
+        tolerance: CGFloat = bottomBoundaryExpansionTolerance
+    ) -> Bool {
+        guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return false }
+        guard expandedWindowFrame.contains(point) else { return false }
+        return abs(point.y - videoScreenRect.minY) <= max(0, tolerance)
+    }
+
+    /// Dynamic Theater must not shrink when scrolling or layout has already
+    /// cropped part of the video viewport; only shrink the window around a
+    /// fully visible video rect.
+    static func isVideoFullyVisible(videoScreenRect: CGRect,
+                                    in windowFrame: CGRect,
+                                    tolerance: CGFloat = 1.5) -> Bool {
+        guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return false }
+        // The collapsed window intentionally crops the video bottom by
+        // bottomPixelCrop, so allow that plus the alignment tolerance there.
+        return videoScreenRect.minX >= windowFrame.minX - tolerance
+            && videoScreenRect.maxX <= windowFrame.maxX + tolerance
+            && videoScreenRect.minY >= windowFrame.minY - tolerance - bottomPixelCrop
+            && videoScreenRect.maxY <= windowFrame.maxY + tolerance
+    }
+
+    struct OnScreenWindow: Equatable {
+        let windowNumber: Int
+        let ownerPID: Int32
+    }
+
+    /// A shrunk window sits above the page region, so the pointer there hits
+    /// the desktop or whatever window is behind/covering it. Treat the page as
+    /// hoverable unless the topmost window at the pointer is a foreign
+    /// application window: desktop/background elements are excluded from the
+    /// on-screen list and do not block expansion, while another app's window
+    /// covering the expansion zone keeps Dynamic Theater contracted.
+    static func isPointerCoveredByForeignWindow(topWindowNumber: Int,
+                                                mainWindowNumber: Int,
+                                                ownedWindowNumbers: Set<Int>,
+                                                ownPID: Int32,
+                                                onScreenWindows: [OnScreenWindow]) -> Bool {
+        guard topWindowNumber > 0 else { return false }
+        if topWindowNumber == mainWindowNumber || ownedWindowNumbers.contains(topWindowNumber) {
+            return false
+        }
+        guard let hit = onScreenWindows.first(where: { $0.windowNumber == topWindowNumber }) else {
+            return false
+        }
+        return hit.ownerPID != ownPID
+    }
+}
+
+enum DynamicTheaterTiming {
+    /// Keep the expanded window in place for two seconds after the pointer
+    /// leaves the page before shrinking again.
+    static let shrinkDelay: CFTimeInterval = 2.0
+    /// Require the pointer to rest near the bottom boundary for one second
+    /// before expanding while the window is unfocused.
+    static let unfocusedExpandDelay: CFTimeInterval = 1.0
+
+    static func expandDelay(isFocused: Bool) -> CFTimeInterval {
+        isFocused ? 0 : unfocusedExpandDelay
+    }
+}
+
+enum DynamicTheaterWindowPhase: Equatable {
+    case expanded
+    case shrinking
+    case shrunk
+    case expanding
+
+    /// The collapsed window needs backing behind the video's rounded bottom
+    /// corners so the page background can't show as light wedges at the window
+    /// edge. Once expansion starts the backing is removed before the frame
+    /// animation, keeping the corners rounded without black triangles.
+    var usesCollapsedCornerBacking: Bool {
+        self == .shrunk
+    }
+}
+
 /// Reports the NSWindow hosting a SwiftUI view so per-window state can bind to
 /// it (player tracking, PiP restore and menu-command routing).
 struct WindowAccessor: NSViewRepresentable {
