@@ -126,7 +126,8 @@ struct SwifTubeCoreTests {
     // MARK: Minimal chrome layout
 
     @Test func minimalChromeIsAlwaysUsed() {
-        #expect(!AppSettingsData().sidebarIconsOnly)
+        #expect(AppSettingsData().sidebarIconsOnly)
+        #expect(AppSettingsData().accentHex == 0x3B82F6)
         #expect(TopBarView.compactHeight == 36)
         #expect(TopBarView.minimalChromeAnchorHeight == 42)
         #expect(TopBarView.minimalContentTopInset == TabStripVisibility.height + TabStripVisibility.topPadding)
@@ -468,12 +469,15 @@ struct SwifTubeCoreTests {
 
     @Test func sidebarIconsOnlyNarrowsSidebar() {
         let data = AppSettingsData()
-        #expect(SidebarLayout.width(for: data) == SidebarLayout.minimalWidth)
-        var iconsOnly = data
-        iconsOnly.sidebarIconsOnly = true
-        #expect(SidebarLayout.width(for: iconsOnly) == SidebarLayout.iconsOnlyWidth)
+        #expect(data.sidebarIconsOnly)
+        #expect(SidebarLayout.width(for: data) == SidebarLayout.iconsOnlyWidth)
+        var expanded = data
+        expanded.sidebarIconsOnly = false
+        #expect(SidebarLayout.width(for: expanded) == SidebarLayout.minimalWidth)
         #expect(SidebarLayout.iconsOnlyWidth == 80)
         #expect(SidebarLayout.iconButtonSize == 40)
+        // First icon row center lines up with the Home chip bar center.
+        #expect(SidebarLayout.rowsTop + SidebarLayout.iconButtonSize / 2 == HomeView.topPadding + 18)
 
         // Icons-only rows center their icon column beneath the yellow traffic
         // light (and under the custom full-screen one).

@@ -123,7 +123,7 @@ enum SubscriptionFeedService {
 struct HomeView: View {
     /// Keeps the filter pills below the floating/invisible title bar while
     /// letting scrolled feed content pass underneath the transparent chrome.
-    static let topPadding: CGFloat = TopBarView.minimalContentTopInset
+    nonisolated static let topPadding: CGFloat = TopBarView.minimalContentTopInset
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme

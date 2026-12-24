@@ -21,7 +21,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
               Self.isYouTubeURL(target),
               let deepLink = Self.swiftubeDeepLink(for: target),
               let hostApp = Self.hostApplicationURL() else {
-            complete(context, opened: false)
+            Self.complete(context, opened: false)
             return
         }
 
@@ -38,18 +38,20 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
 
         logger.info("Opening YouTube link in SwifTube: \(deepLink.absoluteString, privacy: .public)")
+        let logger = self.logger
+        let contextBox = ExtensionContextBox(context: context)
         NSWorkspace.shared.open([deepLink], withApplicationAt: hostApp, configuration: configuration) { _, error in
             if let error {
-                self.logger.error("Failed to open SwifTube: \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed to open SwifTube: \(error.localizedDescription, privacy: .public)")
             }
             let opened = error == nil
             DispatchQueue.main.async {
-                self.complete(context, opened: opened)
+                Self.complete(contextBox.context, opened: opened)
             }
         }
     }
 
-    private func complete(_ context: NSExtensionContext, opened: Bool) {
+    nonisolated private static func complete(_ context: NSExtensionContext, opened: Bool) {
         let response = NSExtensionItem()
         response.userInfo = [SFExtensionMessageKey: ["ok": opened]]
         context.completeRequest(returningItems: [response], completionHandler: nil)
@@ -86,4 +88,10 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         components.queryItems = [URLQueryItem(name: "url", value: target.absoluteString)]
         return components.url
     }
+}
+
+/// Box for the extension context, used once on the main thread after the
+/// workspace-open completion fires.
+fileprivate struct ExtensionContextBox: @unchecked Sendable {
+    let context: NSExtensionContext
 }

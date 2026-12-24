@@ -450,7 +450,7 @@ struct OutsideClickMonitor: NSViewRepresentable {
     final class MonitorView: NSView {
         var onOutsideClick: (() -> Void)?
         var extraBottomInset: CGFloat = 0
-        private var monitor: Any?
+        nonisolated(unsafe) private var monitor: Any?
         private var active = false
 
         func setActive(_ newValue: Bool) {
@@ -540,7 +540,9 @@ final class SearchMenuController: NSObject, NSMenuDelegate, NSSearchFieldDelegat
     func menuDidOpen(_ menu: NSMenu) {
         focusSearchField()
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            self?.focusSearchField()
+            MainActor.assumeIsolated {
+                self?.focusSearchField()
+            }
         }
     }
 

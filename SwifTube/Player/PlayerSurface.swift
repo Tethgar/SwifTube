@@ -162,13 +162,13 @@ struct PlayerScrubBar: View {
     @State private var tooltipWidth: CGFloat = 0
     @State private var hovering = false
 
-    static func chapter(at time: Double, in chapters: [Chapter]) -> Chapter? {
+    nonisolated static func chapter(at time: Double, in chapters: [Chapter]) -> Chapter? {
         chapters
             .filter { $0.start <= time }
             .max { $0.start < $1.start }
     }
 
-    static func shouldShowHeatmap(
+    nonisolated static func shouldShowHeatmap(
         isActive: Bool,
         isEnabled: Bool,
         duration: Double,
@@ -180,7 +180,7 @@ struct PlayerScrubBar: View {
     /// Smooths YouTube's per-bucket intensity scores into normalized points
     /// spanning the full scrub bar (x and y in 0...1), matching the upstream
     /// Stream Tube graph.
-    static func smoothHeatmapPoints(_ markers: [HeatMarker], duration: Double) -> [CGPoint] {
+    nonisolated static func smoothHeatmapPoints(_ markers: [HeatMarker], duration: Double) -> [CGPoint] {
         guard duration > 0, !markers.isEmpty else { return [] }
         var raw: [CGPoint] = markers.map { marker in
             let center = marker.start + marker.duration * 0.5
@@ -218,7 +218,7 @@ struct PlayerScrubBar: View {
 
     /// Builds the filled area and top stroke of the "Most replayed" graph in
     /// the given canvas size.
-    static func heatmapPaths(points: [CGPoint], size: CGSize) -> (fill: Path, stroke: Path)? {
+    nonisolated static func heatmapPaths(points: [CGPoint], size: CGSize) -> (fill: Path, stroke: Path)? {
         guard points.count >= 2, size.width > 1, size.height > 1 else { return nil }
         let screen = points.map { point in
             CGPoint(
@@ -1202,11 +1202,11 @@ struct PointerActivityMonitor: NSViewRepresentable {
         }
 
         deinit {
-            restore()
+            MainActor.assumeIsolated { restore() }
         }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var parent: PointerActivityMonitor
         private weak var view: MonitorView?
         private var monitor: Any?
@@ -1228,6 +1228,7 @@ struct PointerActivityMonitor: NSViewRepresentable {
             }
         }
 
+        @MainActor
         func attach(to view: MonitorView) {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(
@@ -1236,7 +1237,9 @@ struct PointerActivityMonitor: NSViewRepresentable {
                     .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown,
                 ]
             ) { [weak self] event in
-                self?.handle(event)
+                MainActor.assumeIsolated {
+                    self?.handle(event)
+                }
                 return event
             }
             view.onWindowAvailable = { [weak self] in
@@ -1277,6 +1280,7 @@ struct PointerActivityMonitor: NSViewRepresentable {
             monitor = nil
         }
 
+        @MainActor
         private func handle(_ event: NSEvent) {
             guard let view, let window = view.window, event.window === window else { return }
             let point = view.convert(event.locationInWindow, from: nil)

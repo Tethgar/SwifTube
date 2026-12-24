@@ -333,7 +333,7 @@ private struct TabScrollKeeper: NSViewRepresentable {
         private weak var scrollView: NSScrollView?
         private weak var clipView: NSClipView?
         private weak var documentView: NSView?
-        private var observers: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
         private var key: TabScrollKey?
         private weak var memory: TabScrollMemory?
 

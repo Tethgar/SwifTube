@@ -1351,7 +1351,11 @@ final class PlayerController {
         // Keep a direct reference to the player window: NSApp.mainWindow/keyWindow
         // are nil while the app is inactive, which hides the real Space state.
         autoPiPObservers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
-            guard let window = note.object as? NSWindow, !(window is NSPanel), window.level == .normal else { return }
+            guard let window = note.object as? NSWindow else { return }
+            let isNormalLevel = MainActor.assumeIsolated {
+                !(window is NSPanel) && window.level == .normal
+            }
+            guard isNormalLevel else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let host = self.hostWindow, window !== host { return }

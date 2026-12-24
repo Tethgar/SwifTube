@@ -90,7 +90,7 @@ final class StreamResolver: @unchecked Sendable {
         self.region = region
     }
 
-    struct PlayerClient {
+    struct PlayerClient: @unchecked Sendable {
         var label: String
         var source: String
         var clientName: String

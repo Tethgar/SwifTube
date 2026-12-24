@@ -3,6 +3,11 @@ import Foundation
 import Observation
 import SwiftUI
 
+/// Sendable box for the willClose notification handled on the main queue.
+fileprivate struct WindowCloseNotificationBox: @unchecked Sendable {
+    let note: Notification
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case general, appearance, player, sponsorblock, filters, downloads, about
 
@@ -152,6 +157,7 @@ final class AppState {
 
     @ObservationIgnored weak var hostWindow: NSWindow?
     @ObservationIgnored private var windowCloseObserver: NSObjectProtocol?
+    @ObservationIgnored private let isPrimaryWindow: Bool
     @ObservationIgnored private static weak var primaryWindowState: AppState?
     @ObservationIgnored private static var windowStates: [ObjectIdentifier: WeakWindowState] = [:]
     @ObservationIgnored private static var lastIncomingURL: URL?
@@ -226,6 +232,7 @@ final class AppState {
         let library = services.library
         self.settings = settings
         self.library = library
+        self.isPrimaryWindow = isPrimaryWindow
         self.client = InnerTubeClient.shared
         self.player = PlayerController(settings: settings, library: library)
         self.downloads = services.downloads
@@ -297,14 +304,23 @@ final class AppState {
             object: window,
             queue: .main
         ) { [weak self] note in
-            // Notification is delivered on the main queue; tear down
-            // synchronously so a closing window can't disappear before the
-            // player/observer cleanup runs.
+            let box = WindowCloseNotificationBox(note: note)
             MainActor.assumeIsolated {
+                let closingNumber = (box.note.object as? NSWindow)?.windowNumber
                 guard let self,
-                      let closing = note.object as? NSWindow,
-                      self.hostWindow === closing else { return }
-                self.windowWillClose()
+                      let host = self.hostWindow,
+                      host.windowNumber == closingNumber else { return }
+                // Reopening the app through a URL can post a transient
+                // willClose notification while the same window stays on
+                // screen. Only clean up if the window is still gone once the
+                // current event finishes; otherwise leave the shared player
+                // and window binding intact.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let closing = self.hostWindow,
+                          closing.windowNumber == closingNumber,
+                          !closing.isVisible else { return }
+                    self.windowWillClose()
+                }
             }
         }
         consumePendingSearchFocus(for: window)
@@ -357,8 +373,11 @@ final class AppState {
         windowStates[ObjectIdentifier(window)]?.value
     }
 
-    /// Called when a secondary window closes: stop its player and release the
-    /// observer it owns without touching the primary window.
+    /// Called when a window closes or detaches. The primary window shares the
+    /// app-lifetime player: stop playback but keep its AVPlayer time and status
+    /// observers installed so reopening the window keeps playback UI and
+    /// history ticking. Secondary windows own a disposable player and release
+    /// its observers on close.
     func windowWillClose() {
         if let window = hostWindow {
             Self.windowStates.removeValue(forKey: ObjectIdentifier(window))
@@ -369,7 +388,11 @@ final class AppState {
         }
         hostWindow = nil
         playerPresentation.windowWillClose()
-        player.tearDown()
+        if isPrimaryWindow {
+            player.stop()
+        } else {
+            player.tearDown()
+        }
         SearchOverlayScrollGate.reset()
         isRestoringMiniPlayer = false
         localPlaylistQueue = nil

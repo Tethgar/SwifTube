@@ -2,13 +2,18 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+/// Sendable box for Notifications already serialized onto the main queue.
+fileprivate struct MainQueueNotificationBox: @unchecked Sendable {
+    let note: Notification
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) lazy var appState = AppState()
     private var instanceLock: SingleInstanceLock?
     private var searchMenuController: SearchMenuController?
-    private var menuObservers: [NSObjectProtocol] = []
-    private var reinstallWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var menuObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var reinstallWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -57,8 +62,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         for name in names {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let box = MainQueueNotificationBox(note: note)
                 DispatchQueue.main.async {
-                    self?.handleMainMenuChange(note)
+                    MainActor.assumeIsolated {
+                        self?.handleMainMenuChange(box.note)
+                    }
                 }
             }
             menuObservers.append(token)
@@ -629,7 +637,7 @@ struct WindowConfigurator: NSViewRepresentable {
         private var hideWorkItem: DispatchWorkItem?
         private var chromeAnimationGeneration = 0
         private weak var capsuleView: TitlebarCapsuleView?
-        private var layoutObservers: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var layoutObservers: [NSObjectProtocol] = []
 
         init(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
              showsTrafficLightBackdrop: Bool) {
@@ -742,19 +750,21 @@ struct WindowConfigurator: NSViewRepresentable {
             ]
             for name in names {
                 let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    self?.positionTitlebarControls()
-                    self?.reassertChromeVisibility()
-                    DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
                         self?.positionTitlebarControls()
                         self?.reassertChromeVisibility()
-                    }
-                    if name == NSWindow.didExitFullScreenNotification || name == NSWindow.didEnterFullScreenNotification {
-                        // AppKit finishes moving the titlebar controls between
-                        // windows slightly after the transition notification;
-                        // re-check once the animation has settled.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        DispatchQueue.main.async { [weak self] in
                             self?.positionTitlebarControls()
                             self?.reassertChromeVisibility()
+                        }
+                        if name == NSWindow.didExitFullScreenNotification || name == NSWindow.didEnterFullScreenNotification {
+                            // AppKit finishes moving the titlebar controls between
+                            // windows slightly after the transition notification;
+                            // re-check once the animation has settled.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                                self?.positionTitlebarControls()
+                                self?.reassertChromeVisibility()
+                            }
                         }
                     }
                 }
@@ -929,7 +939,7 @@ struct WindowConfigurator: NSViewRepresentable {
 struct TopAreaHoverMonitor: NSViewRepresentable {
     /// Grace period for the pointer to move from the top strip down onto a
     /// search suggestion or other revealed chrome before it hides again.
-    static let hideDelay: TimeInterval = 0.35
+    nonisolated static let hideDelay: TimeInterval = 0.35
 
     let restBand: CGFloat
     let revealedBand: CGFloat
@@ -941,7 +951,9 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
         view.onExit = { [weak coordinator = context.coordinator] in
-            coordinator?.pointerExited()
+            MainActor.assumeIsolated {
+                coordinator?.pointerExited()
+            }
         }
         context.coordinator.attach(to: view)
         return view
@@ -1000,11 +1012,12 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator {
         var parent: TopAreaHoverMonitor
         private var isRevealed = false
         private weak var view: MonitorView?
-        private var monitor: Any?
+        nonisolated(unsafe) private var monitor: Any?
         private var hideWorkItem: DispatchWorkItem?
 
         init(parent: TopAreaHoverMonitor) {
@@ -1016,7 +1029,9 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             ) { [weak self] event in
-                self?.handle(event)
+                MainActor.assumeIsolated {
+                    self?.handle(event)
+                }
                 return event
             }
         }
@@ -1109,7 +1124,9 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
             guard isRevealed || parent.hovering else { return }
             guard hideWorkItem == nil else { return }
             let work = DispatchWorkItem { [weak self] in
-                self?.hideAfterDelay()
+                MainActor.assumeIsolated {
+                    self?.hideAfterDelay()
+                }
             }
             hideWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + TopAreaHoverMonitor.hideDelay, execute: work)

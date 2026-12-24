@@ -127,7 +127,7 @@ final class AccountManager {
     @ObservationIgnored private var webSignatureTimestampCache: (value: Int, fetchedAt: Date)?
     /// Test hook for the history-import pager; production requests use
     /// `authorizedCall("browse", ...)`.
-    @ObservationIgnored var historyPageFetcher: (([String: Any]) async throws -> JSONValue)?
+    @ObservationIgnored var historyPageFetcher: (@MainActor ([String: Any]) async throws -> JSONValue)?
     private let client = InnerTubeClient.shared
 
     private enum StoredCredential: Codable, Equatable {
@@ -517,19 +517,19 @@ final class AccountManager {
         return nil
     }
 
-    private func tvContext() -> [String: Any] {
-        ["client": ["clientName": "TVHTML5", "clientVersion": AccountParsing.tvVersion, "hl": client.language, "gl": client.region]]
+    private nonisolated static func tvContext(language: String, region: String) -> [String: Any] {
+        ["client": ["clientName": "TVHTML5", "clientVersion": AccountParsing.tvVersion, "hl": language, "gl": region]]
     }
 
     /// Authorized call to the TV Innertube client for the active account.
-    func tvCall(_ endpoint: String, body: [String: Any]) async throws -> JSONValue {
+    func tvCall(_ endpoint: String, body: sending [String: Any]) async throws -> JSONValue {
         guard let token = await accessToken() else { throw APIError.message("Not signed in.") }
         return try await tvCall(endpoint, body: body, token: token)
     }
 
-    private func tvCall(_ endpoint: String, body: [String: Any], token: String) async throws -> JSONValue {
-        var payload = body
-        payload["context"] = tvContext()
+    private func tvCall(_ endpoint: String, body: sending [String: Any], token: String) async throws -> JSONValue {
+        let context = Self.tvContext(language: client.language, region: client.region)
+        let payload = Self.mergeContext(body, context: context)
         let headers = [
             "User-Agent": AccountParsing.tvUserAgent,
             "Authorization": "Bearer \(token)",
@@ -540,17 +540,26 @@ final class AccountManager {
         return try await client.post(endpoint: endpoint, payload: payload, headers: headers)
     }
 
+    /// Builds the TV request payload outside the caller's isolation domain, so
+    /// the `sending` body is consumed here instead of being mutated on the
+    /// main actor before crossing into the network layer.
+    private nonisolated static func mergeContext(_ body: sending [String: Any], context: [String: Any]) -> [String: Any] {
+        var payload = body
+        payload["context"] = context
+        return payload
+    }
+
     /// Authorized call to the web Innertube client using the browser session's cookies.
     /// Uses the cookie-isolated session so browser accounts never leak cookies
     /// into the anonymous client or each other.
-    private func webCall(_ endpoint: String, body: [String: Any], cookies: [String: String]) async throws -> JSONValue {
+    private func webCall(_ endpoint: String, body: sending [String: Any], cookies: [String: String]) async throws -> JSONValue {
         try await client.call(endpoint, body: body, headers: AccountParsing.webAuthHeaders(cookies: cookies),
                               session: networkSession)
     }
 
     /// Calls `endpoint` with whichever credential is active: the TV OAuth
     /// bearer or the browser session cookies.
-    private func authorizedCall(_ endpoint: String, body: [String: Any]) async throws -> JSONValue {
+    private func authorizedCall(_ endpoint: String, body: sending [String: Any]) async throws -> JSONValue {
         guard let credential = activeStored else { throw APIError.message("Not signed in.") }
         switch credential {
         case .tv:

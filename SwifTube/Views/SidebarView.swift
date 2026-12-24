@@ -3,6 +3,10 @@ import SwiftUI
 enum SidebarLayout {
     static let iconsOnlyWidth: CGFloat = 80
     static let iconButtonSize: CGFloat = 40
+    /// Top of the scrollable row stack. Putting the 40pt first icon row's
+    /// center at 62pt matches the Home category pills (44pt content inset +
+    /// 36pt chip bar) so the Home icon and the chip labels share a center line.
+    static let rowsTop: CGFloat = 42
     static let iconsOnlyHorizontalPadding: CGFloat = 10
     static let iconsOnlyRowWidth = iconsOnlyWidth - iconsOnlyHorizontalPadding * 2
     static let minimalWidth: CGFloat = 204
@@ -30,7 +34,7 @@ private struct SidebarHoverLabelState: Equatable {
 }
 
 private struct SidebarHoverLabelPreferenceKey: PreferenceKey {
-    static var defaultValue: SidebarHoverLabelState?
+    static let defaultValue: SidebarHoverLabelState? = nil
 
     static func reduce(value: inout SidebarHoverLabelState?, nextValue: () -> SidebarHoverLabelState?) {
         value = nextValue() ?? value
@@ -67,7 +71,7 @@ struct SidebarView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Sits beside the titlebar traffic lights, aligned with the Home
             // category pills below the always-visible tab strip.
-            Color.clear.frame(height: 40)
+            Color.clear.frame(height: SidebarLayout.rowsTop)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 3) {

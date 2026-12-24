@@ -65,7 +65,7 @@ enum AutoPiPMode: String, Codable, CaseIterable, Identifiable, Sendable {
 struct AppSettingsData: Codable, Equatable, Sendable {
     // Appearance
     var themeMode: ThemeMode = .dark
-    var accentHex: UInt32 = 0xFF1744
+    var accentHex: UInt32 = 0x3B82F6
     var brandingMode: BrandingMode = .swiftube
     var appIcon: AppIconChoice = .swiftube
     var startPage: String = "home"
@@ -76,7 +76,7 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var middleClickTabOpening: MiddleClickTabOpening = .focused
 
     // Sidebar
-    var sidebarIconsOnly: Bool = false
+    var sidebarIconsOnly: Bool = true
 
     // Playback
     var defaultQualityHeight: Int = 0

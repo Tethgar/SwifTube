@@ -318,7 +318,7 @@ private struct TheaterPagePointerMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var parent: TheaterPagePointerMonitor
         private weak var view: MonitorView?
         private var timer: Timer?
@@ -383,6 +383,7 @@ private struct TheaterPagePointerMonitor: NSViewRepresentable {
             }
         }
 
+        @MainActor
         private func evaluate() {
             guard parent.isEnabled,
                   let view, let window = view.window,
@@ -401,6 +402,7 @@ private struct TheaterPagePointerMonitor: NSViewRepresentable {
             report(overPage)
         }
 
+        @MainActor
         private func report(_ overPage: Bool) {
             guard lastReported != overPage else { return }
             lastReported = overPage
@@ -1474,7 +1476,7 @@ private struct WatchActionRow: View {
 // MARK: - Keyboard handling
 
 struct KeyMonitorView: NSViewRepresentable {
-    let handler: (NSEvent) -> Bool
+    let handler: @MainActor @Sendable (NSEvent) -> Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(handler: handler) }
 
@@ -1492,12 +1494,12 @@ struct KeyMonitorView: NSViewRepresentable {
         coordinator.uninstall()
     }
 
-    final class Coordinator {
-        var handler: @MainActor (NSEvent) -> Bool
+    final class Coordinator: @unchecked Sendable {
+        var handler: @MainActor @Sendable (NSEvent) -> Bool
         private weak var view: NSView?
         private var monitor: Any?
 
-        init(handler: @escaping @MainActor (NSEvent) -> Bool) {
+        init(handler: @escaping @MainActor @Sendable (NSEvent) -> Bool) {
             self.handler = handler
         }
 
@@ -1505,8 +1507,13 @@ struct KeyMonitorView: NSViewRepresentable {
             self.view = view
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.view?.window, event.window === window else { return event }
-                let handled = MainActor.assumeIsolated { self.handler(event) }
+                guard let self else { return event }
+                let box = WatchKeyEventBox(event: event)
+                var handled = false
+                MainActor.assumeIsolated {
+                    guard let window = self.view?.window, box.event.window === window else { return }
+                    handled = self.handler(box.event)
+                }
                 return handled ? nil : event
             }
         }
@@ -1604,4 +1611,10 @@ func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
 @MainActor
 private func stepSpeed(_ player: PlayerController, delta: Double) {
     player.setSpeed(PlaybackSpeed.nearest(to: player.speed + delta))
+}
+
+/// Box for NSEvents delivered synchronously on the main thread by an event
+/// monitor, letting them cross into MainActor-isolated closures under Swift 6.
+fileprivate struct WatchKeyEventBox: @unchecked Sendable {
+    let event: NSEvent
 }

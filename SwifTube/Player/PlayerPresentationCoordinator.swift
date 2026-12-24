@@ -48,7 +48,7 @@ final class PlayerPresentationCoordinator {
     @ObservationIgnored private var trackingPullRequiresConfirmation = false
 
     @ObservationIgnored private var spring: PlayerSpringSolver?
-    @ObservationIgnored private var springTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var springTimer: Timer?
     @ObservationIgnored private var springLastTick: CFTimeInterval = 0
     @ObservationIgnored private var springCompletion: (@MainActor () -> Void)?
 

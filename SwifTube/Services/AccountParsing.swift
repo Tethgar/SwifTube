@@ -543,7 +543,7 @@ enum AccountParsing {
         let yearIndex = tokens.firstIndex(where: { $0.count == 4 && Int($0) != nil })
         let explicitYear = yearIndex.flatMap { Int(tokens[$0]) }
         let currentYear = calendar.component(.year, from: now)
-        var components = DateComponents(year: explicitYear ?? currentYear, month: month, day: day)
+        let components = DateComponents(year: explicitYear ?? currentYear, month: month, day: day)
         guard let raw = calendar.date(from: components),
               calendar.component(.month, from: raw) == month,
               calendar.component(.day, from: raw) == day else { return nil }

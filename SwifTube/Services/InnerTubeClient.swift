@@ -55,7 +55,7 @@ final class InnerTubeClient: @unchecked Sendable {
         ["client": ["clientName": "WEB", "clientVersion": Self.webVersion, "hl": language, "gl": region]]
     }
 
-    func call(_ endpoint: String, body: [String: Any], headers: [String: String] = [:],
+    func call(_ endpoint: String, body: sending [String: Any], headers: [String: String] = [:],
               session: URLSession? = nil) async throws -> JSONValue {
         var payload = body
         payload["context"] = webContext()
@@ -69,7 +69,7 @@ final class InnerTubeClient: @unchecked Sendable {
                               session: session ?? self.session)
     }
 
-    func post(endpoint: String, payload: [String: Any], headers: [String: String], session: URLSession? = nil) async throws -> JSONValue {
+    func post(endpoint: String, payload: sending [String: Any], headers: [String: String], session: URLSession? = nil) async throws -> JSONValue {
         guard let url = URL(string: "\(base)/\(endpoint)?prettyPrint=false") else { throw APIError.invalidURL }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -233,10 +233,10 @@ final class InnerTubeClient: @unchecked Sendable {
     func shortsFeed(
         token: String? = nil,
         seed: String? = nil,
-        authorizedCall: ((String, [String: Any]) async throws -> JSONValue)? = nil
+        authorizedCall: (@Sendable (String, sending [String: Any]) async throws -> JSONValue)? = nil
     ) async throws -> (items: [VideoItem], continuation: String?) {
         let personal = authorizedCall != nil
-        func request(_ endpoint: String, _ body: [String: Any]) async throws -> JSONValue {
+        func request(_ endpoint: String, _ body: sending [String: Any]) async throws -> JSONValue {
             if let authorizedCall { return try await authorizedCall(endpoint, body) }
             return try await call(endpoint, body: body)
         }

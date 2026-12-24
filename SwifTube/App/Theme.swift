@@ -68,7 +68,7 @@ struct Theme {
 }
 
 private struct ThemeKey: EnvironmentKey {
-    static let defaultValue = Theme(colorScheme: .dark, accent: Color(hex: 0xFF1744), accentHex: 0xFF1744)
+    static let defaultValue = Theme(colorScheme: .dark, accent: Color(hex: 0x3B82F6), accentHex: 0x3B82F6)
 }
 
 extension EnvironmentValues {
@@ -125,6 +125,7 @@ extension View {
 
 /// Groups nearby Liquid Glass shapes on macOS 26+; a plain container on older
 /// systems or single-shape surfaces.
+@MainActor
 @ViewBuilder
 func glassContainer<Content: View>(spacing: CGFloat = 8, @ViewBuilder content: () -> Content) -> some View {
     if #available(macOS 26.0, *) {

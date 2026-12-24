@@ -59,7 +59,7 @@ final class DownloadManager {
     @ObservationIgnored private var pipes: [UUID: Pipe] = [:]
     @ObservationIgnored private var buffers: [UUID: String] = [:]
     @ObservationIgnored private var finalPaths: [UUID: String] = [:]
-    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var terminationObserver: NSObjectProtocol?
     @ObservationIgnored private var cachedYtDlp: (revision: Int, custom: String, path: String?)?
     @ObservationIgnored private var cachedFfmpeg: (revision: Int, custom: String, path: String?)?
     @ObservationIgnored private var cachedBrew: (revision: Int, path: String?)?

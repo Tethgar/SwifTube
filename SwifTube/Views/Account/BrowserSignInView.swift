@@ -69,9 +69,9 @@ final class BrowserLoginWebModel {
     weak var webView: WKWebView?
     var isCancelled = false
 
-    func goBack() { webView?.goBack() }
-    func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
+    @MainActor func goBack() { webView?.goBack() }
+    @MainActor func goForward() { webView?.goForward() }
+    @MainActor func reload() { webView?.reload() }
 }
 
 struct BrowserLoginWebView: NSViewRepresentable {

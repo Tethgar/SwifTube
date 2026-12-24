@@ -158,7 +158,7 @@ struct SwipeNavigationMonitor: NSViewRepresentable {
         return containsHorizontalScroll(contentView)
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var isEnabled: Bool
         var onSwipe: @MainActor (SwipeNavigationDirection) -> Void
         private var tracker = SwipeNavigationTracker()
@@ -174,7 +174,12 @@ struct SwipeNavigationMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -241,6 +246,7 @@ struct SwipeNavigationMonitor: NSViewRepresentable {
 
         /// True when the pointer is over a horizontally scrollable NSScrollView
         /// (such as a SwiftUI horizontal ScrollView) that has overflow.
+        @MainActor
         private func isOverHorizontalScrollView(at event: NSEvent) -> Bool {
             guard let contentView = event.window?.contentView else { return false }
             let point = contentView.convert(event.locationInWindow, from: nil)
@@ -333,7 +339,7 @@ struct ShortsSwipeMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var isEnabled: Bool
         var onSwipe: @MainActor (ShortsSwipeAction) -> Void
         private var tracker = VerticalSwipeTracker()
@@ -349,7 +355,12 @@ struct ShortsSwipeMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -437,7 +448,7 @@ struct MiddleClickMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var action: @MainActor () -> Void
         private weak var view: MonitorView?
         private var monitor: Any?
@@ -450,7 +461,12 @@ struct MiddleClickMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -568,7 +584,7 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
         coordinator.detach()
     }
 
-    static func isPointerInside(_ location: NSPoint, bounds: NSRect) -> Bool {
+    nonisolated static func isPointerInside(_ location: NSPoint, bounds: NSRect) -> Bool {
         bounds.contains(location)
     }
 
@@ -576,7 +592,7 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var isEnabled: Bool
         var onBegin: @MainActor () -> Void
         var onUpdate: @MainActor (CGFloat, CGFloat) -> Void
@@ -611,7 +627,12 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -848,7 +869,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var isEnabled: Bool
         var isAtTop: Bool
         var topEntryTime: TimeInterval?
@@ -890,7 +911,12 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -1105,7 +1131,7 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    final class Coordinator {
+    final class Coordinator: @unchecked Sendable {
         var isEnabled: Bool
         var isAtTop: Bool
         var onPull: @MainActor (CGFloat) -> Void
@@ -1128,7 +1154,12 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self else { return event }
-                return MainActor.assumeIsolated { self.handle(event) }
+                let box = MainThreadEventBox(event: event)
+                var consumed = false
+                MainActor.assumeIsolated {
+                    consumed = self.handle(box.event) == nil
+                }
+                return consumed ? nil : event
             }
         }
 
@@ -1250,4 +1281,10 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
         }
     }
+}
+
+/// Box for NSEvents delivered synchronously on the main thread by an event
+/// monitor, letting them cross into MainActor-isolated closures under Swift 6.
+fileprivate struct MainThreadEventBox: @unchecked Sendable {
+    let event: NSEvent
 }
