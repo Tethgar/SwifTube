@@ -1657,12 +1657,9 @@ private struct WatchActionRow: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        app.copyLink(video, at: player.currentTime)
-                    } label: {
+                    WatchShareButton(video: video, currentTime: player.currentTime) {
                         actionLabel(symbol: "link", text: "Share", prominent: false)
                     }
-                    .buttonStyle(.plain)
 
                     DownloadMenuButton(video: video) {
                         actionLabel(symbol: "arrow.down.circle", text: "Download", prominent: false)
@@ -1708,6 +1705,73 @@ private struct WatchActionRow: View {
                 }
             }
         }
+    }
+}
+
+private struct WatchShareButton<Label: View>: View {
+    let video: VideoItem
+    let currentTime: Double
+    @ViewBuilder var label: () -> Label
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var showingOptions = false
+
+    var body: some View {
+        Button {
+            showingOptions.toggle()
+        } label: {
+            label()
+        }
+        .buttonStyle(.plain)
+        .help("Share")
+        .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                option("Share at current time", detail: TimeFormat.duration(currentTime), symbol: "clock") {
+                    app.copyLink(video, at: currentTime)
+                }
+                Divider()
+                    .padding(.vertical, 4)
+                option("Share video link", symbol: "link") {
+                    app.copyLink(video)
+                }
+            }
+            .padding(6)
+            .frame(minWidth: 250)
+            .environment(app)
+            .environment(\.theme, theme)
+            .tint(theme.accent)
+            .preferredColorScheme(app.settings.resolvedColorScheme)
+        }
+    }
+
+    private func option(_ title: String, detail: String? = nil, symbol: String,
+                        action: @escaping () -> Void) -> some View {
+        Button {
+            showingOptions = false
+            action()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: 8)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(theme: theme, radius: 6, horizontalPadding: 0,
+                                      verticalPadding: 0, hoverFill: theme.hover))
     }
 }
 
