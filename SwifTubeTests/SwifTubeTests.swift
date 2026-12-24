@@ -379,12 +379,16 @@ struct SwifTubeCoreTests {
         #expect(radius(false, true, true) == AppWindowMetrics.viewportCornerRadius)
         #expect(radius(true, true, true) == AppWindowMetrics.viewportCornerRadius)
 
-        // The viewport itself stays on the theme/page background (light mode
-        // must not flash black behind the player while expanding to theater);
-        // the black backing outside the rounded root clip handles the corners.
-        #expect(!blackViewport(false, true, true))
-        #expect(blackViewport(true, true, true))
-        #expect(!blackViewport(false, true, false))
+        // During a full-screen theater transition keep the page background
+        // behind the transparent shell so the expanding video never exposes a
+        // black backdrop. Settled full-screen theater uses black inside the
+        // rounded root clip so light mode has no white antialias rim at the
+        // top-left/top-right corners of the video viewport.
+        #expect(!blackViewport(false, true, true, false))
+        #expect(blackViewport(false, true, true, true))
+        #expect(blackViewport(true, true, true, false))
+        #expect(blackViewport(true, true, true, true))
+        #expect(!blackViewport(false, true, false, true))
 
         // Existing windowed/light-full-screen behavior stays intact.
         #expect(radius(false, false, true) == AppWindowMetrics.viewportCornerRadius)
@@ -393,8 +397,8 @@ struct SwifTubeCoreTests {
         #expect(radius(true, true, false) == 0)
         #expect(radius(false, false, false) == AppWindowMetrics.viewportCornerRadius)
         #expect(radius(true, false, false) == 0)
-        #expect(!blackViewport(false, false, true))
-        #expect(!blackViewport(false, false, false))
+        #expect(!blackViewport(false, false, true, false))
+        #expect(!blackViewport(false, false, false, false))
     }
 
     @Test func softScrollEdgesOnlyFadeAtOverflowingEdges() {
@@ -3995,5 +3999,31 @@ struct PlayerTransitionModelTests {
         #expect(WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.5))
         #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.51))
         #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 99.9))
+    }
+
+    @Test @MainActor func windowAccessorIgnoresTransientReparenting() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        window.contentView = host
+        let accessor = WindowAccessor.WindowAccessorView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        var reported: [NSWindow?] = []
+        accessor.onWindowChange = { reported.append($0) }
+        host.addSubview(accessor)
+        #expect(reported.count == 1)
+        #expect(reported.first! === window)
+
+        WindowContentViewContainer.installIfNeeded(on: window)
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(window.contentView?.isFlipped == false)
+        #expect(window.contentView?.subviews.contains(host) == true)
+        #expect(!reported.contains(where: { $0 == nil }))
+        #expect(reported.allSatisfy { $0 === window })
     }
 }

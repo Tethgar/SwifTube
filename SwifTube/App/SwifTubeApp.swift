@@ -199,12 +199,17 @@ enum AppWindowMetrics {
         !isDark || isTopAreaHovering
     }
 
-    /// The root viewport uses the theme/page background (including in light
-    /// full-screen theater) so a transparent inline shell during the normal →
-    /// theater transition never reveals a black backdrop behind the video.
-    /// Only the backing outside the rounded root clip stays black.
-    static func usesBlackViewportBackground(isDark: Bool, isTheater: Bool, isWindowFullScreen: Bool) -> Bool {
-        isDark
+    /// The root viewport uses the theme/page background while the player is
+    /// morphing between normal and theater mode so the transparent inline
+    /// shell never reveals a black backdrop during the transition. Once
+    /// full-screen theater settles, the root viewport must use black instead:
+    /// a light background inside the rounded root clip bleeds through its
+    /// antialiased corners as white lines around the black video.
+    static func usesBlackViewportBackground(isDark: Bool,
+                                            isTheater: Bool,
+                                            isWindowFullScreen: Bool,
+                                            isTheaterSettled: Bool) -> Bool {
+        isDark || (isWindowFullScreen && isTheater && isTheaterSettled)
     }
 
     // MARK: Traffic-light alignment
@@ -303,14 +308,18 @@ struct RootView: View {
         // Windowed theater lets the native window mask round the full-bleed
         // video directly, avoiding a light antialias hairline at the top
         // corners. In full-screen theater the root viewport keeps its rounded
-        // clip with the black corner backing outside it, while the viewport
-        // itself stays on the theme background so the normal-to-theater morph
-        // never exposes a black backdrop behind the video.
+        // clip with the black corner backing outside it. During the normal →
+        // theater morph the viewport stays on the theme background so the
+        // transparent inline shell never exposes a black backdrop; once the
+        // inline player settles, the viewport switches to black so light mode
+        // has no white antialias rim around the video corners.
         let isFullScreenTheater = isWindowFullScreen && app.isWatchTheater
+        let isTheaterSettled = app.playerPresentation.phase == .inline
         let viewportBackground: Color = AppWindowMetrics.usesBlackViewportBackground(
             isDark: theme.isDark,
             isTheater: app.isWatchTheater,
-            isWindowFullScreen: isWindowFullScreen
+            isWindowFullScreen: isWindowFullScreen,
+            isTheaterSettled: isTheaterSettled
         ) ? .black : theme.background
         let cornerRadius = AppWindowMetrics.resolvedViewportCornerRadius(
             isDark: theme.isDark,
@@ -411,6 +420,11 @@ struct RootView: View {
         .background(WindowAccessor { window in
             app.attachWindow(window)
             if let window {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        WindowContentViewContainer.installIfNeeded(on: window)
+                    }
+                }
                 let fullScreen = window.styleMask.contains(.fullScreen)
                 if fullScreen != isWindowFullScreen {
                     DispatchQueue.main.async {

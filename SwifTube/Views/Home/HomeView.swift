@@ -89,7 +89,8 @@ struct VideoGrid: View {
     var playlistID: String? = nil
     var minimumWidth: CGFloat = 280
 
-    private let columns = [GridItem(.adaptive(minimum: 270, maximum: 520), spacing: 22, alignment: .top)]
+    static let minimumColumnWidth: CGFloat = 240
+    private let columns = [GridItem(.adaptive(minimum: minimumColumnWidth, maximum: 520), spacing: 22, alignment: .top)]
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 26) {
@@ -307,7 +308,7 @@ struct HomeView: View {
                     if !playlists.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Playlists").font(.system(size: 16, weight: .bold)).foregroundStyle(theme.textPrimary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 520), spacing: 22, alignment: .top)], alignment: .leading, spacing: 24) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: VideoGrid.minimumColumnWidth, maximum: 520), spacing: 22, alignment: .top)], alignment: .leading, spacing: 24) {
                                 ForEach(playlists) { PlaylistCard(playlist: $0) }
                             }
                         }

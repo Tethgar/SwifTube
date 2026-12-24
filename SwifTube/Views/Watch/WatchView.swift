@@ -598,7 +598,23 @@ struct WatchView: View {
     }
 
     private var theaterCorners: PlayerCornerRadii {
-        .theater(bottomRadius: AppWindowMetrics.viewportCornerRadius)
+        // Full-screen theater clips the root viewport to the viewport corner
+        // radius on all four corners. Give the shared player surface the same
+        // radii on its own layer mask so its expanding corners stay inside the
+        // root clip throughout the measured flight, without masking the whole
+        // stage overlay in SwiftUI (which makes the full-screen morph choppy).
+        if isFullScreenTheater {
+            return .uniform(AppWindowMetrics.viewportCornerRadius)
+        }
+        return .theater(bottomRadius: AppWindowMetrics.viewportCornerRadius)
+    }
+
+    /// Full-screen theater settled on the inline player uses a black page
+    /// backing behind the rounded root clip so the light page background can't
+    /// bleed through the antialiased corners; during the morph the page keeps
+    /// the theme background so the transparent shell doesn't flash black.
+    private var watchPageBackground: Color {
+        isFullScreenTheater && app.playerPresentation.phase == .inline ? .black : theme.background
     }
 
     /// A fixed 16:9 sizing shell; the shared player surface portal and chrome
@@ -658,6 +674,13 @@ struct WatchView: View {
             .background(alignment: .bottom) {
                 if isFullScreenTheater || isTheater {
                     ZStack(alignment: .bottom) {
+                        // Full-screen theater settled backing stays black
+                        // behind the video so the rounded root clip has no
+                        // light antialias rim; the morph keeps this clear.
+                        if isFullScreenTheater, app.playerPresentation.phase == .inline {
+                            Color.black
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                         // Keep the revealed corner backing matching the page
                         // background in full-screen theater...
                         if isFullScreenTheater {
@@ -847,10 +870,11 @@ struct WatchView: View {
                 darkness: theaterFadeDarkness
             )
         }
-        // Keep the theme/page background behind the watch player in every
-        // presentation, including full-screen theater, so the expanding inline
-        // shell never exposes a black backdrop during the theater morph.
-        .background(theme.background)
+        // Keep the theme/page background behind the watch player through the
+        // theater morph; once full-screen theater settles with the inline
+        // player, use black behind the rounded clip so no light rim shows at
+        // the top corners of the video viewport.
+        .background(watchPageBackground)
         .onAppear {
             app.consumePendingWatchTheater()
             app.playerPresentation.notifyInlinePortalReady()

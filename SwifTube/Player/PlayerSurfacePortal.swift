@@ -132,6 +132,12 @@ final class PlayerSurfaceOwner {
         if surface.superview === inlineContainer {
             surface.applyCorners(corners)
         }
+        // The measured inline anchor carries these corners. A corner change
+        // (for example entering full-screen theater) can arrive after the
+        // portal's layout pass, so notify the coordinator again to re-sync an
+        // in-flight target instead of letting it keep stale corner radii.
+        pendingInlineLayout = true
+        scheduleNotification()
     }
 
     func registerShorts(_ view: PlayerPortalContainerView) {

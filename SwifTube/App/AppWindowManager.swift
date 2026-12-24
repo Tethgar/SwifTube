@@ -158,6 +158,31 @@ enum SingleInstanceGuard {
     }
 }
 
+/// SwiftUI hosts window content in a flipped AppKit view. AVKit's native PiP
+/// restore animation derives its destination from the player layer's window
+/// geometry and mirrors the target vertically around the window center when
+/// the window's content view is flipped, sending the PiP window below the
+/// video before it snaps into place. Host SwiftUI's view inside a standard
+/// non-flipped container so the window-relative geometry is unambiguous.
+private final class NonFlippedWindowContentView: NSView {
+    override var isFlipped: Bool { false }
+}
+
+@MainActor
+enum WindowContentViewContainer {
+    static func installIfNeeded(on window: NSWindow) {
+        guard let host = window.contentView, !(host is NonFlippedWindowContentView) else { return }
+        let container = NonFlippedWindowContentView(frame: host.frame)
+        container.wantsLayer = true
+        container.autoresizingMask = [.width, .height]
+        window.contentView = container
+        host.removeFromSuperview()
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+    }
+}
+
 /// Reports the NSWindow hosting a SwiftUI view so per-window state can bind to
 /// it (player tracking, PiP restore and menu-command routing).
 struct WindowAccessor: NSViewRepresentable {
@@ -178,10 +203,23 @@ struct WindowAccessor: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let onWindowChange else { return }
-            let window = window
-            MainActor.assumeIsolated {
-                onWindowChange(window)
+            if let window {
+                let onWindowChange = onWindowChange
+                MainActor.assumeIsolated {
+                    onWindowChange?(window)
+                }
+                return
+            }
+            // Reparenting the SwiftUI host (for example installing the
+            // non-flipped window content container) briefly detaches this view
+            // from its window. Only report a real window loss once the detach
+            // survives the current run loop turn; otherwise a transient nil
+            // would tell AppState the window closed and tear down playback.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.window == nil else { return }
+                    self.onWindowChange?(nil)
+                }
             }
         }
     }
