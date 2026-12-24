@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2015%2B-000000" alt="macOS 15+">
-  <img src="https://img.shields.io/badge/Swift-5-F05138" alt="Swift 5">
+  <img src="https://img.shields.io/badge/Swift-6-F05138" alt="Swift 6">
   <img src="https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-0A84FF" alt="SwiftUI and AppKit">
   <img src="https://img.shields.io/badge/player-AVFoundation-34C759" alt="AVFoundation">
   <img src="https://img.shields.io/badge/Safari%20extension-included-006CFF" alt="Safari Web Extension included">
@@ -106,7 +106,7 @@ SwifTube checks for `yt-dlp` in the custom path, bundle resources, `~/Library/Ap
 Requirements:
 
 - macOS 15 or newer
-- Xcode 26 or newer (developed with Xcode 27.3 / Swift 6.4 in Swift 5 language mode)
+- Xcode 26 or newer (developed with Xcode 27.3 / Swift 6.4 in Swift 6 language mode)
 - No third-party Swift packages
 
 The generated `SwifTube.xcodeproj` is included in the repository, so you can open it directly:

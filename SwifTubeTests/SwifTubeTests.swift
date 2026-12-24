@@ -530,7 +530,7 @@ struct SwifTubeCoreTests {
         #expect(root.route == .home)
         #expect(root.canGoBack)
 
-        var other = BrowserTab(path: [.home])
+        let other = BrowserTab(path: [.home])
         #expect(other.route == .home)
         #expect(other.forwardTarget == nil)
 
@@ -3116,9 +3116,19 @@ struct ImageLoaderTests {
     }
 }
 
+/// Holds a weak reference to a non-Sendable test object so @Sendable
+/// dispatch closures can safely capture it.
+private final class WeakSendableBox<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
 /// URLProtocol stub for the DeArrow stateful tests (no real network).
 final class DeArrowStubProtocol: URLProtocol {
-    struct Reply {
+    struct Reply: Sendable {
         var status: Int
         var body: String
         var delay: TimeInterval = 0
@@ -3150,8 +3160,9 @@ final class DeArrowStubProtocol: URLProtocol {
     override func startLoading() {
         Self.recordRequest()
         let reply = Self.handler?(request) ?? .init(status: 500, body: "{}")
-        let deliver = { [weak self] in
-            guard let self else { return }
+        let box = WeakSendableBox(self)
+        let deliver: @Sendable () -> Void = { [box] in
+            guard let self = box.value else { return }
             let response = HTTPURLResponse(url: self.request.url ?? URL(string: "https://sponsor.ajay.app")!, statusCode: reply.status,
                                            httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -3422,8 +3433,9 @@ final class ConcurrencyStubProtocol: URLProtocol {
         let delay = Self.delay
         Self.lock.unlock()
         tracker.started()
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
+        let box = WeakSendableBox(self)
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [box] in
+            guard let self = box.value else { return }
             tracker.finished()
             let response = HTTPURLResponse(url: self.request.url ?? URL(string: "https://sponsor.ajay.app")!,
                                            statusCode: 200, httpVersion: nil,
