@@ -2,6 +2,7 @@
 # Exclude these from GitHub Linguist language statistics so the repository's
 # primary language reflects the Swift SwifTube app.
 src/** linguist-vendored
+src/**/* linguist-vendored
 assets/** linguist-vendored
 third_party/** linguist-vendored
 installer/** linguist-vendored
@@ -9,6 +10,11 @@ packaging/** linguist-vendored
 userscript/** linguist-vendored
 tools/** linguist-vendored
 vendor/** linguist-vendored
+*.rs linguist-vendored
+*.py linguist-vendored
+*.nix linguist-vendored
+*.iss linguist-vendored
+*.sh linguist-vendored
 build.rs linguist-vendored
 Cargo.toml linguist-vendored
 Cargo.lock linguist-vendored
