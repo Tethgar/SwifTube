@@ -67,7 +67,9 @@ struct SidebarNavigationState: Equatable {
 
     mutating func move(from oldRoute: Route, to newRoute: Route) {
         if newRoute.isWatchRoute {
-            if visible {
+            // Only auto-collapse on entering Watch from another page. Moving
+            // between Watch pages must preserve a manually opened sidebar.
+            if !oldRoute.isWatchRoute, visible {
                 visible = false
                 autoCollapsed = true
             }
@@ -149,6 +151,7 @@ final class AppState {
     let downloads: DownloadManager
 
     @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored private var windowCloseObserver: NSObjectProtocol?
     @ObservationIgnored private static weak var primaryWindowState: AppState?
     @ObservationIgnored private static var windowStates: [ObjectIdentifier: WeakWindowState] = [:]
     @ObservationIgnored private static var lastIncomingURL: URL?
@@ -168,7 +171,27 @@ final class AppState {
     var sidebarVisible = true
     var isFullscreenPlayer = false
     var isWatchTheater = false
+    /// Live theater-mode toggle of the watch page currently on screen.
+    var watchTheaterActive = false
+    /// Theater mode to restore when the mini player returns to the Watch page.
+    private var pendingMiniPlayerTheater = false
+    /// Initial theater state for the next WatchView created by a mini-player restore.
+    private(set) var pendingWatchInitialTheater = false
     var isMiniPlayerActive = false
+    /// Owns the single AVPlayerLayer-backed surface shared by the watch page,
+    /// fullscreen stage, and floating mini player.
+    @ObservationIgnored let playerSurfaceOwner: PlayerSurfaceOwner
+    /// Drives the measured mini-player morph, gestures, and spring transitions.
+    @ObservationIgnored let playerPresentation: PlayerPresentationCoordinator
+    @ObservationIgnored private var isRestoringMiniPlayer = false
+    @ObservationIgnored private var localPlaylistQueue: (playlistID: Int64, videos: [VideoItem])?
+    @ObservationIgnored private var pendingSearchFocus = false
+    /// Tab that was playing when the video entered the mini player. Expanding
+    /// the mini player returns there instead of taking over the tab currently
+    /// being browsed.
+    private(set) var miniPlayerOriginTabID: UUID?
+    /// Vertical scroll offsets remembered per tab and route across tab switches.
+    @ObservationIgnored let tabScrollMemory = TabScrollMemory()
     var refreshID = 0
     /// Bumped by the manual refresh button on the Home screen so it fetches a
     /// fresh batch of recommendations instead of re-reading the same first page.
@@ -206,6 +229,10 @@ final class AppState {
         self.client = InnerTubeClient.shared
         self.player = PlayerController(settings: settings, library: library)
         self.downloads = services.downloads
+        let surfaceOwner = PlayerSurfaceOwner(player: self.player)
+        let presentation = PlayerPresentationCoordinator()
+        self.playerSurfaceOwner = surfaceOwner
+        self.playerPresentation = presentation
 
         client.updateLocale(language: settings.data.language, region: settings.data.region)
         StreamResolver.shared.updateLocale(language: settings.data.language, region: settings.data.region)
@@ -239,6 +266,7 @@ final class AppState {
             AccountManager.shared.onAccountActivated = { [weak self] in self?.handleAccountActivated() }
             AccountManager.shared.onSessionExpired = { [weak self] in self?.handleSessionExpired() }
         }
+        presentation.bind(app: self, owner: surfaceOwner)
     }
 
     // MARK: - Window state
@@ -246,15 +274,68 @@ final class AppState {
     /// Binds this state to the window hosting its root view so the player,
     /// PiP restore and menu commands can target the right window.
     func attachWindow(_ window: NSWindow?) {
-        if let old = hostWindow, old !== window {
-            Self.windowStates.removeValue(forKey: ObjectIdentifier(old))
+        guard let window else {
+            if hostWindow != nil { windowWillClose() }
+            return
+        }
+        if hostWindow === window {
+            player.hostWindow = window
+            consumePendingSearchFocus(for: window)
+            if window.isKeyWindow { player.activate() }
+            return
+        }
+        if hostWindow != nil { windowWillClose() }
+        if let observer = windowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowCloseObserver = nil
         }
         hostWindow = window
         player.hostWindow = window
-        if let window {
-            Self.windowStates[ObjectIdentifier(window)] = WeakWindowState(self)
-            if window.isKeyWindow {
-                player.activate()
+        Self.windowStates[ObjectIdentifier(window)] = WeakWindowState(self)
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] note in
+            // Notification is delivered on the main queue; tear down
+            // synchronously so a closing window can't disappear before the
+            // player/observer cleanup runs.
+            MainActor.assumeIsolated {
+                guard let self,
+                      let closing = note.object as? NSWindow,
+                      self.hostWindow === closing else { return }
+                self.windowWillClose()
+            }
+        }
+        consumePendingSearchFocus(for: window)
+        if window.isKeyWindow {
+            player.activate()
+        }
+    }
+
+    func consumePendingSearchFocus(for window: NSWindow) {
+        guard pendingSearchFocus else { return }
+        pendingSearchFocus = false
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .focusSearch, object: window)
+        }
+    }
+
+    /// Opens/reveals the main window and asks the search field to focus. Works
+    /// after the only window was closed and for a minimized/non-key window.
+    func requestSearchFocus() {
+        MainWindowRouter.shared.openMainWindow()
+        pendingSearchFocus = true
+        if let window = hostWindow, window.isVisible, window.isKeyWindow {
+            consumePendingSearchFocus(for: window)
+        } else if let window = hostWindow {
+            // bringMainWindowForward deminiaturizes asynchronously; the
+            // didBecomeKey hook consumes immediately when it becomes key, and
+            // this fallback covers an already-front but non-key window.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak window] in
+                guard let self, let window, self.hostWindow === window,
+                      window.isVisible, window.isKeyWindow else { return }
+                self.consumePendingSearchFocus(for: window)
             }
         }
     }
@@ -282,10 +363,29 @@ final class AppState {
         if let window = hostWindow {
             Self.windowStates.removeValue(forKey: ObjectIdentifier(window))
         }
+        if let observer = windowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowCloseObserver = nil
+        }
         hostWindow = nil
+        playerPresentation.windowWillClose()
         player.tearDown()
+        SearchOverlayScrollGate.reset()
+        isRestoringMiniPlayer = false
+        localPlaylistQueue = nil
+        // pendingSearchFocus is intentionally preserved: a ⌘F issued just
+        // before the window closes should focus search when it reopens.
         isMiniPlayerActive = false
+        miniPlayerOriginTabID = nil
+        pendingMiniPlayerTheater = false
+        pendingWatchInitialTheater = false
+        watchTheaterActive = false
         isFullscreenPlayer = false
+        saveSheetVideo = nil
+        if isSignInPresented { dismissSignIn() }
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
     }
 
     // MARK: - Account
@@ -335,12 +435,21 @@ final class AppState {
         showToast("Signed out of YouTube")
     }
 
+    struct SubscriptionChange {
+        let didChange: Bool
+        let isSubscribed: Bool
+    }
+
     /// Subscribes or unsubscribes, on the YouTube account when signed in, and
-    /// always in the local list. Returns whether the channel is now subscribed.
+    /// always in the local list. `didChange` is false when the tap was ignored
+    /// as a duplicate or rolled back after an account error, so callers only
+    /// show a success toast when the state actually changed.
     @discardableResult
-    func toggleSubscription(channelID: String, name: String, avatar: String?) async -> Bool {
+    func toggleSubscription(channelID: String, name: String, avatar: String?) async -> SubscriptionChange {
         // Ignore overlapping taps while a change for this channel is in flight.
-        guard !subscriptionChangesInFlight.contains(channelID) else { return library.isSubscribed(channelID) }
+        guard !subscriptionChangesInFlight.contains(channelID) else {
+            return SubscriptionChange(didChange: false, isSubscribed: library.isSubscribed(channelID))
+        }
         subscriptionChangesInFlight.insert(channelID)
         defer { subscriptionChangesInFlight.remove(channelID) }
         let wasSubscribed = library.isSubscribed(channelID)
@@ -354,10 +463,10 @@ final class AppState {
                     library.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
                 }
                 showToast("YouTube did not accept the subscription change: \(error.localizedDescription)", style: .error)
-                return wasSubscribed
+                return SubscriptionChange(didChange: false, isSubscribed: wasSubscribed)
             }
         }
-        return nowSubscribed
+        return SubscriptionChange(didChange: true, isSubscribed: nowSubscribed)
     }
 
     /// The PiP window's "back to window" control was used: bring SwifTube and
@@ -390,30 +499,126 @@ final class AppState {
         let old = route
         let leavingWatch = old.isWatchRoute && !newRoute.isWatchRoute
         let leavingShorts = old.isShortsRoute && !newRoute.isShortsRoute
-        if (leavingWatch || leavingShorts) && player.videoID != nil {
-            // Like YouTube, a loaded watch-page video shrinks into the mini
-            // player instead of stopping: paused videos stay paused and
-            // continuable, playing videos keep playing in the corner.
-            if leavingWatch, player.canContinueInMiniPlayer {
-                isMiniPlayerActive = true
-            } else if !isMiniPlayerActive {
+        let wasWatchTheater = watchTheaterActive
+        let landingOnWatch = newRoute.isWatchRoute
+        let landingOnShorts = newRoute.isShortsRoute
+
+        if leavingWatch, landingOnShorts {
+            // Hand-off to Shorts: no mini player. Stop the Watch video
+            // immediately so it can't keep playing behind a slow/failed/empty
+            // Shorts feed that never calls player.load.
+            if !isMiniPlayerActive {
                 player.stop(keepPictureInPicture: player.isPiPActive)
             }
-        }
-        if newRoute.isWatchRoute || newRoute.isShortsRoute {
+            pendingMiniPlayerTheater = false
+            pendingWatchInitialTheater = false
             isFullscreenPlayer = false
-            // Opening the player page takes over from the floating mini player.
-            isMiniPlayerActive = false
+            playerPresentation.leaveForShorts()
+        } else if leavingWatch, player.canContinueInMiniPlayer, !landingOnWatch {
+            // Turning back to a normal page shrinks the loaded video into the
+            // floating mini player, like YouTube.
+            let canPresentMini: Bool
+            if isMiniPlayerActive {
+                canPresentMini = true
+            } else {
+                canPresentMini = playerPresentation.beginProgrammaticMinimize(trigger: .navigation)
+            }
+            if canPresentMini {
+                miniPlayerOriginTabID = activeTab?.id ?? activeTabID
+                pendingMiniPlayerTheater = wasWatchTheater
+                isMiniPlayerActive = true
+            } else {
+                // A PiP session took over before the mini player could be
+                // presented; keep the floating video or stop instead of
+                // stranding a stale mini-player flag.
+                player.stop(keepPictureInPicture: player.isPiPPresentationActive)
+                pendingMiniPlayerTheater = false
+                pendingWatchInitialTheater = false
+                playerPresentation.leaveWatchWithoutMini()
+            }
+            isFullscreenPlayer = false
+        } else if (leavingWatch || leavingShorts), !isMiniPlayerActive, !landingOnWatch, !landingOnShorts {
+            player.stop(keepPictureInPicture: player.isPiPActive)
+            pendingMiniPlayerTheater = false
+            pendingWatchInitialTheater = false
+            isFullscreenPlayer = false
+            playerPresentation.leaveWatchWithoutMini()
+        } else if leavingShorts, landingOnWatch, !isMiniPlayerActive {
+            player.stop(keepPictureInPicture: player.isPiPActive)
+            pendingMiniPlayerTheater = false
+            pendingWatchInitialTheater = false
+            isFullscreenPlayer = false
+            playerPresentation.leaveForShorts()
+        } else if leavingShorts {
+            if !isMiniPlayerActive {
+                player.stop(keepPictureInPicture: player.isPiPActive)
+            }
+            if !isMiniPlayerActive, !landingOnWatch {
+                playerPresentation.leaveForShorts()
+            }
+            isFullscreenPlayer = false
+        } else if leavingWatch {
+            isFullscreenPlayer = false
+        }
+
+        if leavingWatch { watchTheaterActive = false }
+
+        if landingOnWatch {
+            if isMiniPlayerActive {
+                let alreadyRestoring = isRestoringMiniPlayer
+                pendingWatchInitialTheater = pendingMiniPlayerTheater
+                pendingMiniPlayerTheater = false
+                isMiniPlayerActive = false
+                miniPlayerOriginTabID = nil
+                isFullscreenPlayer = false
+                if !alreadyRestoring {
+                    if newRoute.watchVideoID == player.videoID, player.videoID != nil {
+                        tabScrollMemory.removeOffsets(for: newRoute)
+                        playerPresentation.beginProgrammaticRestore(trigger: .navigation)
+                    } else {
+                        playerPresentation.leaveForDifferentWatch()
+                    }
+                }
+            } else if !isRestoringMiniPlayer {
+                pendingWatchInitialTheater = false
+                isFullscreenPlayer = false
+            }
+        } else if landingOnShorts {
+            if isMiniPlayerActive {
+                isMiniPlayerActive = false
+                miniPlayerOriginTabID = nil
+                pendingMiniPlayerTheater = false
+                pendingWatchInitialTheater = false
+                playerPresentation.leaveForShorts()
+            } else if !leavingWatch {
+                pendingWatchInitialTheater = false
+            }
+            isFullscreenPlayer = false
         }
     }
 
     // MARK: - Mini player
 
+    /// Clears the one-shot initial theater state once the restored WatchView
+    /// has been created.
+    func consumePendingWatchTheater() {
+        if pendingWatchInitialTheater { pendingWatchInitialTheater = false }
+    }
+
     /// Shrinks the current video into the floating mini player and leaves the
     /// watch page, like YouTube's miniplayer (I).
     func enterMiniPlayer() {
+        guard player.videoID != nil, !isMiniPlayerActive, !playerPresentation.isClosing else { return }
+        guard playerPresentation.beginProgrammaticMinimize(trigger: .programmatic) else { return }
+        activateMiniPlayerNavigation()
+    }
+
+    private func activateMiniPlayerNavigation() {
         guard player.videoID != nil, !isMiniPlayerActive else { return }
+        pendingMiniPlayerTheater = route.isWatchRoute && watchTheaterActive
+        pendingWatchInitialTheater = false
         isFullscreenPlayer = false
+        miniPlayerOriginTabID = activeTab?.id ?? activeTabID
         isMiniPlayerActive = true
         if route.isWatchRoute || route.isShortsRoute {
             if let destination = activeTab?.miniPlayerLandingRoute {
@@ -426,20 +631,118 @@ final class AppState {
         }
     }
 
-    /// Opens the mini player's video back on the watch page.
+    /// Called by the presentation coordinator when a minimize gesture commits.
+    func commitMinimizeFromGestureNavigation() {
+        guard !isMiniPlayerActive, player.videoID != nil else { return }
+        activateMiniPlayerNavigation()
+    }
+
+    /// Opens the mini player's video back in the tab it originally came from,
+    /// leaving whichever tab is currently being browsed untouched. If that
+    /// original tab was closed, opens the video in a new tab instead.
     func expandMiniPlayer() {
+        guard isMiniPlayerActive, !playerPresentation.isClosing else { return }
         guard let videoID = player.videoID else {
+            playerPresentation.leaveWatchWithoutMini()
             isMiniPlayerActive = false
+            miniPlayerOriginTabID = nil
+            pendingMiniPlayerTheater = false
+            pendingWatchInitialTheater = false
             return
         }
-        isMiniPlayerActive = false
-        push(.watch(videoID: videoID, playlistID: player.playlistID))
+        guard playerPresentation.beginProgrammaticRestore(trigger: .programmatic) else { return }
+        performExpandMiniPlayerNavigation(videoID: videoID)
+    }
+
+    /// Called by the presentation coordinator when a restore gesture commits.
+    /// The coordinator is already awaiting the inline anchor from the peek.
+    func commitRestoreFromGestureNavigation() {
+        guard isMiniPlayerActive, !playerPresentation.isClosing,
+              let videoID = player.videoID else { return }
+        performExpandMiniPlayerNavigation(videoID: videoID)
+    }
+
+    private func performExpandMiniPlayerNavigation(videoID: String) {
+        let watchRoute = Route.watch(videoID: videoID, playlistID: player.playlistID)
+        let originID = miniPlayerOriginTabID
+        // Dock a floating PiP session before moving the shared surface back to
+        // the watch page; stopping PiP keeps the layer in the same window.
+        if player.isPiPPresentationActive {
+            player.load(videoID: videoID, playlistID: player.playlistID, mode: .watch)
+        }
+        isRestoringMiniPlayer = true
+        defer { isRestoringMiniPlayer = false }
+
+        guard let originID, tabs.contains(where: { $0.id == originID }) else {
+            // newTab calls playerWillLeave(watchRoute), which carries the pending
+            // theater state and clears the mini-player flags.
+            newTab(route: watchRoute)
+            return
+        }
+
+        // Reveal the player at the top of the restored watch page instead of
+        // reviving an old scroll position that could leave the player offscreen.
+        tabScrollMemory.removeOffsets(for: watchRoute)
+
+        if originID != activeTabID {
+            activateTab(originID)
+        }
+        // When the mini player started by switching tabs, the original tab
+        // still shows this video's watch page. Reuse it instead of pushing a
+        // duplicate route.
+        if case .watch(let activeVideoID, _, _) = route, activeVideoID == videoID {
+            if isMiniPlayerActive {
+                pendingWatchInitialTheater = pendingMiniPlayerTheater
+                pendingMiniPlayerTheater = false
+                isMiniPlayerActive = false
+                miniPlayerOriginTabID = nil
+            }
+            isFullscreenPlayer = false
+            playerPresentation.notifyInlinePortalReady()
+        } else {
+            push(watchRoute)
+        }
     }
 
     /// Closes the mini player and stops its playback.
     func closeMiniPlayer() {
-        isMiniPlayerActive = false
-        player.stop()
+        guard isMiniPlayerActive, !playerPresentation.isClosing,
+              playerPresentation.isMiniSettled else { return }
+        playerPresentation.beginCloseMini { [weak self] in
+            guard let self else { return }
+            let routeAtCompletion = self.route
+            self.isMiniPlayerActive = false
+            self.miniPlayerOriginTabID = nil
+            self.pendingMiniPlayerTheater = false
+            self.pendingWatchInitialTheater = false
+            if routeAtCompletion.isWatchRoute {
+                // A Watch page opened during the close animation: stop the
+                // fade from leaving a hidden surface behind.
+                self.playerPresentation.notifyInlinePortalReady()
+            } else {
+                self.localPlaylistQueue = nil
+                if routeAtCompletion.isShortsRoute {
+                    self.playerPresentation.notifyShortsPortalReady()
+                } else {
+                    self.player.stop()
+                }
+            }
+        }
+    }
+
+    /// Applies the watch/Shorts player fullscreen state to the shared stage.
+    func fullscreenPlayerDidChange(_ fullscreen: Bool) {
+        if fullscreen {
+            if route.isWatchRoute || route.isShortsRoute,
+               playerPresentation.enterFullscreen() {
+                return
+            }
+            // If a transition is in flight, don't strand the window with
+            // hidden title bars and no fullscreen chrome.
+            if isFullscreenPlayer { isFullscreenPlayer = false }
+        } else {
+            playerPresentation.exitFullscreen()
+        }
     }
 
     private func mutateActiveTab(_ body: (inout BrowserTab) -> Void) {
@@ -457,18 +760,23 @@ final class AppState {
     }
 
     func push(_ route: Route, title: String? = nil) {
+        // Any watch route whose video isn't part of the active local-playlist
+        // queue takes over playback and invalidates that queue.
+        clearLocalPlaylistQueueIfNeeded(for: route)
         playerWillLeave(route)
         updateSidebarForRouteChange(to: route)
         mutateActiveTab { $0.push(route, title: title) }
     }
 
     func replaceTop(_ route: Route, title: String? = nil) {
+        clearLocalPlaylistQueueIfNeeded(for: route)
         playerWillLeave(route)
         updateSidebarForRouteChange(to: route)
         mutateActiveTab { $0.replaceTop(route, title: title) }
     }
 
     func goRoot(_ route: Route) {
+        clearLocalPlaylistQueueIfNeeded(for: route)
         playerWillLeave(route)
         updateSidebarForRouteChange(to: route)
         mutateActiveTab { $0.goRoot(route) }
@@ -477,6 +785,7 @@ final class AppState {
 
     func back() {
         guard let target = activeTab?.backTarget else { return }
+        clearLocalPlaylistQueueIfNeeded(for: target)
         playerWillLeave(target)
         updateSidebarForRouteChange(to: target)
         mutateActiveTab { $0.goBack() }
@@ -485,6 +794,7 @@ final class AppState {
 
     func forward() {
         guard let next = activeTab?.forwardTarget else { return }
+        clearLocalPlaylistQueueIfNeeded(for: next)
         playerWillLeave(next)
         updateSidebarForRouteChange(to: next)
         mutateActiveTab { $0.goForward() }
@@ -502,6 +812,7 @@ final class AppState {
         }
         tabs.insert(tab, at: insertIndex)
         if shouldSelect {
+            clearLocalPlaylistQueueIfNeeded(for: route)
             activeTabID = tab.id
             isFullscreenPlayer = false
         }
@@ -509,11 +820,13 @@ final class AppState {
 
     func openVideoInNewTab(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil,
                            select: Bool = true) {
+        let willSelect = select || tabs.isEmpty
         newTab(
             route: .watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start),
             title: DeArrowService.displayTitle(for: video, settings: settings.data),
             select: select
         )
+        if willSelect { localPlaylistQueue = nil }
     }
 
     /// Middle-clicking a video opens it in a new tab according to the
@@ -525,6 +838,7 @@ final class AppState {
 
     func activateTab(_ id: UUID) {
         guard id != activeTabID, let target = tabs.first(where: { $0.id == id }) else { return }
+        clearLocalPlaylistQueueIfNeeded(for: target.route)
         playerWillLeave(target.route)
         updateSidebarForRouteChange(to: target.route)
         activeTabID = id
@@ -533,6 +847,8 @@ final class AppState {
 
     func closeTab(_ id: UUID) {
         guard tabs.count > 1, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabScrollMemory.removeTab(id)
+        if miniPlayerOriginTabID == id { miniPlayerOriginTabID = nil }
         if id == activeTabID {
             let oldCount = tabs.count
             let nextOriginalIndex = index < oldCount - 1 ? index + 1 : index - 1
@@ -542,10 +858,12 @@ final class AppState {
             updateSidebarForRouteChange(to: next.route)
             tabs.remove(at: index)
             activeTabID = tabs[nextSelection].id
+            clearLocalPlaylistQueueIfNeeded(for: next.route)
             isFullscreenPlayer = false
         } else {
             tabs.remove(at: index)
         }
+        if miniPlayerOriginTabID == id { miniPlayerOriginTabID = nil }
     }
 
     /// Sheets and panels keep their own close handling (for example
@@ -556,7 +874,11 @@ final class AppState {
     }
 
     func closeActiveTabOrWindow() {
-        guard !isSheetOrPanelKeyWindow() else { return }
+        if let key = NSApp.keyWindow, key.sheetParent != nil || key.attachedSheet != nil {
+            dismissActiveSheet()
+            return
+        }
+        guard !(NSApp.keyWindow is NSPanel) else { return }
         if tabs.count > 1 {
             closeTab(activeTabID)
         } else {
@@ -564,6 +886,24 @@ final class AppState {
                 ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain })
                 ?? NSApp.keyWindow
             window?.performClose(nil)
+        }
+    }
+
+    private func dismissActiveSheet() {
+        if saveSheetVideo != nil {
+            saveSheetVideo = nil
+            return
+        }
+        if isSignInPresented {
+            dismissSignIn()
+            return
+        }
+        if let key = NSApp.keyWindow {
+            if key.isSheet {
+                key.sheetParent?.endSheet(key)
+            } else if let sheet = key.attachedSheet {
+                key.endSheet(sheet)
+            }
         }
     }
 
@@ -597,8 +937,11 @@ final class AppState {
             updateSidebarForRouteChange(to: keep.route)
             isFullscreenPlayer = false
         }
+        for tab in tabs where tab.id != id { tabScrollMemory.removeTab(tab.id) }
         tabs = [keep]
+        if miniPlayerOriginTabID != id { miniPlayerOriginTabID = nil }
         activeTabID = id
+        clearLocalPlaylistQueueIfNeeded(for: keep.route)
     }
 
     /// Hides the sidebar while watching a video, restoring it on leaving the
@@ -631,10 +974,51 @@ final class AppState {
     // MARK: - Opening things
 
     func openVideo(_ video: VideoItem, playlistID: String? = nil, start: Double? = nil) {
+        localPlaylistQueue = nil
         push(
             .watch(videoID: video.id, playlistID: playlistID ?? video.playlistID, start: start),
             title: DeArrowService.displayTitle(for: video, settings: settings.data)
         )
+    }
+
+    /// Starts a local playlist in its stored order (or a shuffled order),
+    /// keeping the whole queue available to Next/Previous and Autoplay.
+    func playLocalPlaylist(_ playlistID: Int64, shuffled: Bool = false) {
+        guard let playlist = library.playlists.first(where: { $0.id == playlistID }),
+              !playlist.items.isEmpty else { return }
+        var ordered = playlist.items
+        if shuffled { ordered.shuffle() }
+        guard let first = ordered.first else { return }
+        localPlaylistQueue = (playlistID, ordered)
+        push(
+            .watch(videoID: first.id),
+            title: DeArrowService.displayTitle(for: first, settings: settings.data)
+        )
+    }
+
+    func openLocalPlaylistVideo(_ video: VideoItem, playlistID: Int64) {
+        guard let playlist = library.playlists.first(where: { $0.id == playlistID }) else { return }
+        localPlaylistQueue = (playlistID, playlist.items)
+        push(
+            .watch(videoID: video.id),
+            title: DeArrowService.displayTitle(for: video, settings: settings.data)
+        )
+    }
+
+    /// Opens a local playlist row in a new tab while keeping its playlist queue
+    /// when the new tab becomes the active player tab.
+    func openLocalPlaylistVideoInNewTab(_ video: VideoItem, playlistID: Int64) {
+        guard let playlist = library.playlists.first(where: { $0.id == playlistID }) else { return }
+        let select = settings.data.middleClickTabOpening.selectsNewTab(hasExistingTabs: !tabs.isEmpty)
+        let willSelect = select || tabs.isEmpty
+        newTab(
+            route: .watch(videoID: video.id),
+            title: DeArrowService.displayTitle(for: video, settings: settings.data),
+            select: select
+        )
+        if willSelect {
+            localPlaylistQueue = (playlistID, playlist.items)
+        }
     }
 
     func openChannel(_ channelID: String) {
@@ -645,6 +1029,14 @@ final class AppState {
     func openPlaylist(_ playlistID: String) {
         guard !playlistID.isEmpty else { return }
         push(.remotePlaylist(playlistID: playlistID))
+    }
+
+    private func clearLocalPlaylistQueueIfNeeded(for route: Route) {
+        guard route.isWatchRoute, let queue = localPlaylistQueue,
+              let videoID = route.watchVideoID else { return }
+        if !queue.videos.contains(where: { $0.id == videoID }) {
+            localPlaylistQueue = nil
+        }
     }
 
     /// Handles Enter in the top bar. A YouTube URL or video id opens directly,
@@ -658,10 +1050,11 @@ final class AppState {
             return true
         }
         if text.lowercased().contains("youtu"), let url = URL(string: text), url.scheme?.hasPrefix("http") == true {
+            let sourceTabID = activeTabID
             Task {
                 do {
                     let resolved = try await client.resolveURL(text)
-                    openResolved(resolved)
+                    openResolved(resolved, fromTabID: sourceTabID)
                 } catch {
                     showToast(error.localizedDescription, style: .error)
                 }
@@ -688,15 +1081,30 @@ final class AppState {
     }
 
     func openResolved(_ resolved: InnerTubeParser.ResolvedURL) {
-        push(route(for: resolved))
+        openResolved(resolved, fromTabID: nil)
     }
 
-    private func openResolvedInNewWindow(_ resolved: InnerTubeParser.ResolvedURL) {
-        AppWindowManager.shared.openWindow(for: route(for: resolved))
+    private func openResolved(_ resolved: InnerTubeParser.ResolvedURL, fromTabID: UUID?) {
+        let targetRoute = route(for: resolved)
+        if let fromTabID, fromTabID != activeTabID,
+           let index = tabs.firstIndex(where: { $0.id == fromTabID }) {
+            // The search was submitted in a tab the user has since switched
+            // away from; keep the result in that tab instead of hijacking the
+            // currently visible one.
+            tabs[index].push(targetRoute)
+            return
+        }
+        if targetRoute.isWatchRoute { localPlaylistQueue = nil }
+        push(targetRoute)
+    }
+
+    private func openResolvedInNewTab(_ resolved: InnerTubeParser.ResolvedURL) {
+        newTab(route: route(for: resolved))
+        MainWindowRouter.shared.openMainWindow()
     }
 
     func handleIncomingURL(_ url: URL) {
-        // SwiftUI may deliver a URL event to every open window; handle it once.
+        // Coalesce duplicate delivery of the same URL event.
         let now = Date()
         if let last = Self.lastIncomingURL, last == url,
            now.timeIntervalSince(Self.lastIncomingURLAt) < 0.35 {
@@ -781,21 +1189,21 @@ final class AppState {
         return url
     }
 
-    /// Opens a YouTube link forwarded by the Safari extension in its own
-    /// window so the current SwifTube window is left untouched. Common URL
-    /// shapes resolve locally; anything else asks YouTube's resolver.
+    /// Opens a YouTube link forwarded by the Safari extension in a new tab of
+    /// the existing SwifTube window. Common URL shapes resolve locally;
+    /// anything else asks YouTube's resolver.
     func openYouTubeLink(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validatedYouTubeLink(text) != nil else { return }
         if let resolved = InnerTubeParser.parseYouTubeURL(text) {
-            openResolvedInNewWindow(resolved)
+            openResolvedInNewTab(resolved)
             return
         }
         Task { [weak self] in
             guard let self else { return }
             do {
                 let resolved = try await self.client.resolveURL(text)
-                self.openResolvedInNewWindow(resolved)
+                self.openResolvedInNewTab(resolved)
             } catch {
                 self.showToast("That YouTube link could not be opened in SwifTube", style: .error)
             }
@@ -855,6 +1263,15 @@ final class AppState {
     // MARK: - Playback navigation
 
     private func adjacentVideo(offset: Int) -> (VideoItem, String?)? {
+        if let queue = localPlaylistQueue,
+           let currentID = player.videoID ?? player.watchInfo?.id,
+           let index = queue.videos.firstIndex(where: { $0.id == currentID }) {
+            let target = index + offset
+            if queue.videos.indices.contains(target) {
+                return (queue.videos[target], nil)
+            }
+            return nil
+        }
         guard let info = player.watchInfo else { return nil }
         if let playlist = info.playlist, let index = playlist.items.firstIndex(where: { $0.id == info.id }) {
             let target = index + offset
@@ -902,4 +1319,8 @@ extension Route {
         return false
     }
     var isShortsRoute: Bool { self == .shorts }
+    var watchVideoID: String? {
+        if case .watch(let videoID, _, _) = self { return videoID }
+        return nil
+    }
 }

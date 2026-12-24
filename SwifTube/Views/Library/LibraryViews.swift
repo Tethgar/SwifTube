@@ -12,6 +12,7 @@ struct SubscriptionsView: View {
     @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var refreshing = false
+    @State private var loadGeneration = 0
 
     private var isSignedIn: Bool { app.account.isSignedIn }
     private var accountName: String? { app.account.account?.name }
@@ -100,9 +101,10 @@ struct SubscriptionsView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 20)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.subscriptions)
         }
         .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
             EndlessScroll.metrics(geometry)
@@ -150,6 +152,8 @@ struct SubscriptionsView: View {
     }
 
     private func load(showSpinner: Bool) async {
+        loadGeneration += 1
+        let generation = loadGeneration
         if showSpinner { refreshing = true } else { loading = items.isEmpty }
         errorMessage = nil
         failedLoadMoreToken = nil
@@ -157,11 +161,12 @@ struct SubscriptionsView: View {
             let identity = app.account.accountKey
             if showSpinner {
                 _ = await app.account.syncSubscriptions(into: app.library)
-                guard !Task.isCancelled else { refreshing = false; return }
+                guard !Task.isCancelled, generation == loadGeneration else { return }
             }
             do {
                 let page = try await app.account.subscriptionsFeed()
-                guard !Task.isCancelled, app.account.accountKey == identity else { refreshing = false; return }
+                guard !Task.isCancelled, generation == loadGeneration,
+                      app.account.accountKey == identity else { return }
                 var videos = page.items.compactMap(\.video)
                 var seen = Set(videos.map(\.id))
                 var token = page.continuation
@@ -173,20 +178,22 @@ struct SubscriptionsView: View {
                     token = more.continuation == next ? nil : more.continuation
                     pages += 1
                 }
-                guard !Task.isCancelled else { refreshing = false; return }
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 items = videos
                 continuation = token
                 if videos.isEmpty { errorMessage = "YouTube did not return any subscription videos yet." }
             } catch {
-                guard !Task.isCancelled else { refreshing = false; return }
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 if items.isEmpty { errorMessage = error.localizedDescription }
             }
+            guard generation == loadGeneration else { return }
             loading = false
             refreshing = false
             return
         }
         let subscriptions = app.library.subscriptions
         guard !subscriptions.isEmpty else {
+            guard generation == loadGeneration else { return }
             items = []
             continuation = nil
             loading = false
@@ -194,7 +201,7 @@ struct SubscriptionsView: View {
             return
         }
         let fetched = await SubscriptionFeedService.fetch(subscriptions: subscriptions)
-        guard !Task.isCancelled else { refreshing = false; return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         items = fetched
         continuation = nil
         if fetched.isEmpty { errorMessage = "Could not refresh your subscription feed. Check your internet connection and try again." }
@@ -354,9 +361,10 @@ struct HistoryView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 20)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.history)
         }
         .task(id: "\(app.account.accountKey ?? "guest")|\(app.library.historyRevision)") {
             // Old builds imported history with an artificial "one hour ago"
@@ -560,9 +568,10 @@ struct PlaylistsView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 20)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.playlists)
         }
         .task(id: "\(app.account.isSignedIn ? (app.account.accountKey ?? "account") : "guest")|\(app.refreshID)") {
             await loadAccountPlaylists()
@@ -822,9 +831,18 @@ struct LocalPlaylistDetailView: View {
                         )
                         .frame(minHeight: 280)
                     } else {
+                        let positions = Dictionary(
+                            playlist.items.enumerated().map { ($0.element.id, $0.offset) },
+                            uniquingKeysWith: { first, _ in first }
+                        )
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(Array(filtered.enumerated()), id: \.element.id) { index, video in
-                                LocalPlaylistEntryRow(index: index + 1, video: video, playlistID: playlistID, playlistName: playlist.name)
+                                LocalPlaylistEntryRow(
+                                    index: (positions[video.id] ?? index) + 1,
+                                    video: video,
+                                    playlistID: playlistID,
+                                    playlistName: playlist.name
+                                )
                             }
                         }
                     }
@@ -840,9 +858,10 @@ struct LocalPlaylistDetailView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 18)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.localPlaylist(playlistID))
         }
         .alert("Rename Playlist", isPresented: $showRename) {
             TextField("Playlist name", text: $renameText)
@@ -888,9 +907,9 @@ struct LocalPlaylistDetailView: View {
                     .foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 4)
                 HStack(spacing: 10) {
-                    if let first = playlist.items.first {
+                    if !playlist.items.isEmpty {
                         Button {
-                            app.openVideo(first)
+                            app.playLocalPlaylist(playlist.id)
                         } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "play.fill").font(.system(size: 12, weight: .bold))
@@ -899,7 +918,7 @@ struct LocalPlaylistDetailView: View {
                         }
                         .buttonStyle(AccentButtonStyle(theme: theme, radius: 11))
                         Button {
-                            if let random = playlist.items.randomElement() { app.openVideo(random) }
+                            app.playLocalPlaylist(playlist.id, shuffled: true)
                         } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "shuffle").font(.system(size: 12, weight: .semibold))
@@ -963,7 +982,7 @@ struct LocalPlaylistEntryRow: View {
                 .padding(.top, 36)
 
             Button {
-                app.openVideo(video)
+                app.openLocalPlaylistVideo(video, playlistID: playlistID)
             } label: {
                 ZStack {
                     ThumbnailView(
@@ -980,11 +999,11 @@ struct LocalPlaylistEntryRow: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .onMiddleClick { app.openVideoFromMiddleClick(video) }
+            .onMiddleClick { app.openLocalPlaylistVideoInNewTab(video, playlistID: playlistID) }
 
             VStack(alignment: .leading, spacing: 5) {
                 Button {
-                    app.openVideo(video)
+                    app.openLocalPlaylistVideo(video, playlistID: playlistID)
                 } label: {
                     let title = DeArrowService.displayTitle(for: video, settings: app.settings.data)
                     Text(title.isEmpty ? "Untitled video" : title)
@@ -995,7 +1014,7 @@ struct LocalPlaylistEntryRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
-                .onMiddleClick { app.openVideoFromMiddleClick(video) }
+                .onMiddleClick { app.openLocalPlaylistVideoInNewTab(video, playlistID: playlistID) }
                 .help(DeArrowService.displayTitle(for: video, settings: app.settings.data))
                 if !video.channelName.isEmpty {
                     Button {

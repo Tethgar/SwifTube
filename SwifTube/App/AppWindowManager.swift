@@ -1,100 +1,160 @@
 import AppKit
+import Darwin
 import SwiftUI
 
-/// Creates and owns secondary SwifTube windows. The primary window belongs to
-/// SwiftUI's single `Window` scene; links opened by the Safari extension are
-/// hosted here so they never replace what is already showing in the current
-/// window.
+/// Process-wide advisory lock that keeps SwifTube to a single running instance.
+/// The lock is released automatically when the process exits, so a crash never
+/// leaves a stale lock behind.
+final class SingleInstanceLock {
+    enum AcquireResult {
+        case acquired(SingleInstanceLock)
+        case alreadyHeld
+        case unavailable
+    }
+
+    private let fd: Int32
+
+    private init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        close(fd)
+    }
+
+    static func acquire(at url: URL) -> AcquireResult {
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return .unavailable }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            close(fd)
+            return code == EWOULDBLOCK ? .alreadyHeld : .unavailable
+        }
+        return .acquired(SingleInstanceLock(fd: fd))
+    }
+}
+
+/// Enforces a single SwifTube process. Launching the same app bundle again
+/// activates it; launching a newer/different copy replaces stale instances so
+/// links from a build's Safari extension always open that build.
 @MainActor
-final class AppWindowManager: NSObject, NSWindowDelegate {
-    static let shared = AppWindowManager()
+enum SingleInstanceGuard {
+    static var shouldEnforce: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        if environment.keys.contains(where: { $0.hasPrefix("XCTest") }) { return false }
+        if environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1" { return false }
+        if NSClassFromString("XCTestCase") != nil { return false }
+        return true
+    }
 
-    private final class Session {
-        let window: NSWindow
-        let state: AppState
+    static var lockFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return support
+            .appendingPathComponent("SwifTube", isDirectory: true)
+            .appendingPathComponent("instance.lock")
+    }
 
-        init(window: NSWindow, state: AppState) {
-            self.window = window
-            self.state = state
+    static var currentAppURL: URL {
+        Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    static func otherRunningInstances() -> [NSRunningApplication] {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return [] }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
+    }
+
+    static func isSameApplication(_ app: NSRunningApplication) -> Bool {
+        guard let url = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else {
+            return false
         }
+        return url.path == currentAppURL.path
     }
 
-    private var sessions: [ObjectIdentifier: Session] = [:]
-
-    private override init() {
-        super.init()
+    enum StartupResult {
+        case acquired(SingleInstanceLock)
+        case deferToExisting
+        case unavailable
     }
 
-    func openWindow(for route: Route) {
-        let state = AppState(initialRoute: route, isPrimaryWindow: false)
-
-        let root = RootView()
-            .environment(state)
-            .frame(minWidth: AppWindowMetrics.minWidth, minHeight: AppWindowMetrics.minHeight)
-        let hostingView = NSHostingView(rootView: root)
-
-        let frame = initialFrame()
-        let window = NSWindow(
-            contentRect: frame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = Branding.displayName(for: state.settings.data)
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        window.minSize = NSSize(width: AppWindowMetrics.minWidth, height: AppWindowMetrics.minHeight)
-        window.tabbingMode = .disallowed
-        window.isReleasedWhenClosed = false
-        window.contentView = hostingView
-        window.setFrame(frame, display: false)
-        window.delegate = self
-
-        sessions[ObjectIdentifier(window)] = Session(window: window, state: state)
-        state.attachWindow(window)
-        window.makeKeyAndOrderFront(nil)
-        state.player.activate()
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              let session = sessions.removeValue(forKey: ObjectIdentifier(window)) else { return }
-        window.delegate = nil
-        session.state.windowWillClose()
-    }
-
-    /// Place a new window beside the current SwifTube window with a small
-    /// cascade offset, keeping it fully on the same screen's visible area.
-    private func initialFrame() -> NSRect {
-        let source = NSApp.keyWindow.flatMap { $0 is NSPanel ? nil : $0 }
-            ?? NSApp.windows.first {
-                !($0 is NSPanel) && $0.isVisible && $0.styleMask.contains(.titled)
+    /// Makes the advisory lock the source of truth for single-instance
+    /// startup. A same-path copy is activated; a stale different-path copy is
+    /// terminated while this process holds the lock, so two copies cannot both
+    /// continue.
+    static func claimInstance() -> StartupResult {
+        var replacementAttempts = 0
+        let deadline = Date().addingTimeInterval(2.0)
+        while true {
+            switch SingleInstanceLock.acquire(at: lockFileURL) {
+            case .acquired(let lock):
+                return resolveWithLock(lock, replacementAttempts: &replacementAttempts)
+            case .unavailable:
+                if let existing = otherRunningInstances().first {
+                    existing.activate(options: [.activateAllWindows])
+                    return .deferToExisting
+                }
+                return .unavailable
+            case .alreadyHeld:
+                if let same = otherRunningInstances().first(where: isSameApplication) {
+                    same.activate(options: [.activateAllWindows])
+                    return .deferToExisting
+                }
+                if let stale = otherRunningInstances().first(where: { !isSameApplication($0) }) {
+                    if replacementAttempts >= 3 || !terminate(stale) {
+                        stale.activate(options: [.activateAllWindows])
+                        return .deferToExisting
+                    }
+                    replacementAttempts += 1
+                    continue
+                }
+                // The lock holder may still be registering with LaunchServices.
+                if Date() >= deadline { return .deferToExisting }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             }
-        let screen = source?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-
-        if let source, !source.styleMask.contains(.fullScreen),
-           source.frame.width > 0, source.frame.height > 0 {
-            let width = min(max(source.frame.width, AppWindowMetrics.minWidth), visible.width)
-            let height = min(max(source.frame.height, AppWindowMetrics.minHeight), visible.height)
-            var x = source.frame.minX + 24
-            var y = source.frame.minY - 24
-            if x + width > visible.maxX { x = visible.maxX - width }
-            if x < visible.minX { x = visible.minX }
-            y = max(visible.minY, min(y, visible.maxY - height))
-            return NSRect(x: x, y: y, width: width, height: height)
         }
+    }
 
-        let width = min(1440, visible.width)
-        let height = min(900, visible.height)
-        return NSRect(
-            x: visible.midX - width / 2,
-            y: visible.midY - height / 2,
-            width: width,
-            height: height
-        )
+    private static func resolveWithLock(_ lock: SingleInstanceLock,
+                                        replacementAttempts: inout Int) -> StartupResult {
+        if let same = otherRunningInstances().first(where: isSameApplication) {
+            same.activate(options: [.activateAllWindows])
+            return .deferToExisting
+        }
+        for stale in otherRunningInstances() where !isSameApplication(stale) {
+            guard replacementAttempts < 3, terminate(stale) else {
+                stale.activate(options: [.activateAllWindows])
+                return .deferToExisting
+            }
+            replacementAttempts += 1
+        }
+        if let remaining = otherRunningInstances().first {
+            remaining.activate(options: [.activateAllWindows])
+            return .deferToExisting
+        }
+        return .acquired(lock)
+    }
+
+    private static func terminate(_ app: NSRunningApplication) -> Bool {
+        if app.isTerminated { return true }
+        _ = app.terminate()
+        if waitForTermination(app, timeout: 1.0) { return true }
+        _ = app.forceTerminate()
+        return waitForTermination(app, timeout: 0.6)
+    }
+
+    private static func waitForTermination(_ app: NSRunningApplication, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !app.isTerminated {
+            if Date() >= deadline { return false }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        return true
     }
 }
 

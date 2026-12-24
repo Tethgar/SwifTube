@@ -79,9 +79,10 @@ struct DownloadsView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 20)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.downloads)
         }
         .task {
             app.downloads.refreshTools()

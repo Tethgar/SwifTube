@@ -102,6 +102,9 @@ struct ShortsView: View {
             player.load(videoID: short.id, playlistID: nil, mode: .short)
             player.isLooping = true
         }
+        .onAppear {
+            app.playerPresentation.notifyShortsPortalReady()
+        }
         .onChange(of: player.watchInfo?.id) { _, _ in
             guard let info = player.watchInfo, items.indices.contains(index), items[index].id == info.id else { return }
             var item = items[index]
@@ -120,9 +123,11 @@ struct ShortsView: View {
                 if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return false }
                 switch event.keyCode {
                 case 126: // Up arrow
+                    if event.isARepeat { return true }
                     goPrevious()
                     return true
                 case 125: // Down arrow
+                    if event.isARepeat { return true }
                     goNext()
                     return true
                 default:
@@ -138,7 +143,7 @@ struct ShortsView: View {
         case .sideBySide(let cardHeight, let infoWidth):
             HStack(spacing: ShortsLayout.columnSpacing(for: size.width)) {
                 Spacer(minLength: 0)
-                shortsCard(height: cardHeight)
+                shortsCard(height: cardHeight, allowsVerticalNavigation: true)
                 infoColumn(short, width: infoWidth, height: cardHeight)
                 Spacer(minLength: 0)
             }
@@ -149,7 +154,10 @@ struct ShortsView: View {
         case .stacked(let cardHeight, let infoWidth):
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 18) {
-                    shortsCard(height: cardHeight)
+                    // In the stacked layout the page itself scrolls; let the
+                    // ScrollView receive wheel gestures over the card instead
+                    // of stealing them for Shorts navigation.
+                    shortsCard(height: cardHeight, allowsVerticalNavigation: false)
                     infoColumn(short, width: infoWidth, height: nil)
                 }
                 .frame(maxWidth: .infinity)
@@ -161,15 +169,18 @@ struct ShortsView: View {
         }
     }
 
-    private func shortsCard(height: CGFloat) -> some View {
+    @ViewBuilder
+    private func shortsCard(height: CGFloat, allowsVerticalNavigation: Bool) -> some View {
         let width = ShortsLayout.cardWidth(forCardHeight: height)
-        return ZStack {
+        let card = ZStack {
             ShortsChrome(player: player)
             navigationButtons
         }
         .frame(width: width, height: height)
         .background(
-            ShortsSwipeMonitor(isEnabled: app.route.isShortsRoute && !app.isFullscreenPlayer) { action in
+            ShortsSwipeMonitor(
+                isEnabled: app.route.isShortsRoute && !app.isFullscreenPlayer && allowsVerticalNavigation
+            ) { action in
                 switch action {
                 case .next: goNext()
                 case .previous: goPrevious()
@@ -178,13 +189,18 @@ struct ShortsView: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: theme.shadow, radius: 24, y: 10)
-        .gesture(
-            DragGesture(minimumDistance: 30)
-                .onEnded { value in
-                    if value.translation.height < -60 { goNext() }
-                    else if value.translation.height > 60 { goPrevious() }
-                }
-        )
+
+        if allowsVerticalNavigation {
+            card.gesture(
+                DragGesture(minimumDistance: 30)
+                    .onEnded { value in
+                        if value.translation.height < -60 { goNext() }
+                        else if value.translation.height > 60 { goPrevious() }
+                    }
+            )
+        } else {
+            card
+        }
     }
 
     private var navigationButtons: some View {
@@ -395,8 +411,9 @@ struct ShortsView: View {
         let subscribed = app.library.isSubscribed(info.channel.id)
         Button {
             Task {
-                let now = await app.toggleSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
-                app.showToast(now ? "Subscribed to \(info.channel.name)" : "Unsubscribed", style: .success)
+                let change = await app.toggleSubscription(channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar)
+                guard change.didChange else { return }
+                app.showToast(change.isSubscribed ? "Subscribed to \(info.channel.name)" : "Unsubscribed", style: .success)
             }
         } label: {
             Text(subscribed ? "Subscribed" : "Subscribe")
@@ -527,6 +544,9 @@ struct ShortsView: View {
     }
 
     private func loadFeed() async {
+        // Clearing the cards removes the Shorts portal; don't leave the old
+        // Short (which loops) playing invisibly while the feed reloads/fails.
+        if player.videoID != nil { player.stop() }
         loading = true
         errorMessage = nil
         items = []
@@ -618,14 +638,14 @@ struct ShortsChrome: View {
     @Environment(\.theme) private var theme
     let player: PlayerController
     @State private var hovering = false
+    @State private var hoverRecheck = 0
 
     private var showControls: Bool { hovering || !player.isPlaying || player.phase != .ready }
 
     var body: some View {
         ZStack {
-            PlayerLayerView(player: player.player, isActiveLayer: !app.isFullscreenPlayer) { controller in
-                player.attachPiPController(controller)
-            }
+            PlayerShortsPortalView(owner: app.playerSurfaceOwner)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             switch player.phase {
             case .idle, .loading:
@@ -716,16 +736,29 @@ struct ShortsChrome: View {
             }
             .animation(.easeOut(duration: 0.15), value: showControls)
 
-            if let toast = player.activeSkipToast, showControls {
+            if let toast = player.activeSkipToast {
                 SponsorSkipBanner(toast: toast, player: player)
                     .padding(.horizontal, 10)
-                    .padding(.bottom, 96)
+                    .padding(.bottom, showControls ? 96 : 26)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .transition(.opacity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            PointerActivityMonitor(
+                onActivity: {
+                    if !hovering { hovering = true }
+                },
+                onExit: {
+                    if hovering { hovering = false }
+                },
+                recheck: hoverRecheck
+            )
+        )
         .clipped()
         .onHover { hovering = $0 }
+        .onAppear { hoverRecheck &+= 1 }
         .tint(.white)
     }
 }

@@ -179,3 +179,464 @@ enum TabStripVisibility {
         trafficLightLeadingInset + horizontalPadding
     }
 }
+
+// MARK: - Per-tab scroll position
+
+/// Identifies a saved scroll offset within one tab and one route of its
+/// navigation stack.
+struct TabScrollKey: Hashable {
+    let tabID: UUID
+    let route: Route
+}
+
+/// In-memory scroll offsets remembered for each tab and route. Not observable:
+/// updates happen on every scroll tick and should not invalidate SwiftUI views.
+@MainActor
+final class TabScrollMemory {
+    private var offsets: [TabScrollKey: CGFloat] = [:]
+
+    func offset(for key: TabScrollKey) -> CGFloat {
+        offsets[key] ?? 0
+    }
+
+    func setOffset(_ offset: CGFloat, for key: TabScrollKey) {
+        guard offset.isFinite else { return }
+        offsets[key] = max(0, offset)
+    }
+
+    func removeTab(_ id: UUID) {
+        offsets = offsets.filter { $0.key.tabID != id }
+    }
+
+    func removeOffsets(for route: Route) {
+        offsets = offsets.filter { $0.key.route != route }
+    }
+}
+
+private struct TabScrollTabIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var tabScrollTabID: UUID? {
+        get { self[TabScrollTabIDKey.self] }
+        set { self[TabScrollTabIDKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Remembers the vertical scroll offset of a route for the active tab and
+    /// restores it when that tab's view is recreated after a tab switch.
+    /// Apply to the top-level content inside a vertical `ScrollView`.
+    func preserveTabScrollPosition(_ route: Route) -> some View {
+        modifier(TabScrollPositionModifier(route: route))
+    }
+}
+
+private struct TabScrollPositionModifier: ViewModifier {
+    @Environment(AppState.self) private var app
+    @Environment(\.tabScrollTabID) private var tabID
+    let route: Route
+
+    func body(content: Content) -> some View {
+        content.background(
+            TabScrollKeeper(
+                key: tabID.map { TabScrollKey(tabID: $0, route: route) },
+                memory: app.tabScrollMemory
+            )
+        )
+    }
+}
+
+/// Bounds of a vertical `NSScrollView` expressed in both raw clip-origin
+/// coordinates and normalized (top = 0) scroll offsets.
+struct TabScrollRange: Equatable {
+    let minimumRawY: CGFloat
+    let maximumRawY: CGFloat
+
+    init(documentHeight: CGFloat, viewportHeight: CGFloat,
+         topInset: CGFloat = 0, bottomInset: CGFloat = 0) {
+        let top = max(0, topInset.isFinite ? topInset : 0)
+        let bottom = max(0, bottomInset.isFinite ? bottomInset : 0)
+        let minY = -top
+        let maxY = max(minY, documentHeight - viewportHeight + bottom)
+        self.minimumRawY = minY
+        self.maximumRawY = maxY
+    }
+
+    var maxOffset: CGFloat { max(0, maximumRawY - minimumRawY) }
+
+    func normalizedOffset(forRawY rawY: CGFloat) -> CGFloat {
+        let value = rawY.isFinite ? rawY : minimumRawY
+        return min(max(0, value - minimumRawY), maxOffset)
+    }
+
+    func rawOffset(forNormalized offset: CGFloat) -> CGFloat {
+        let value = offset.isFinite ? offset : 0
+        return minimumRawY + min(max(0, value), maxOffset)
+    }
+
+    func canReach(_ target: CGFloat) -> Bool {
+        target.isFinite && target <= maxOffset + 1.0
+    }
+
+    func isReached(_ target: CGFloat, rawY: CGFloat) -> Bool {
+        canReach(target) && abs(rawY - rawOffset(forNormalized: target)) <= 1.5
+    }
+}
+
+/// Bridges SwiftUI's `ScrollView` to its underlying `NSScrollView` so the
+/// vertical offset can be saved while browsing and restored after the route
+/// view is recreated. The view is hit-test transparent and never changes layout.
+private struct TabScrollKeeper: NSViewRepresentable {
+    let key: TabScrollKey?
+    let memory: TabScrollMemory
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(key: key, memory: memory)
+    }
+
+    func makeNSView(context: Context) -> KeeperView {
+        let view = KeeperView()
+        context.coordinator.connect(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: KeeperView, context: Context) {
+        context.coordinator.update(key: key, memory: memory)
+    }
+
+    static func dismantleNSView(_ nsView: KeeperView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class KeeperView: NSView {
+        var onWindowChange: (() -> Void)?
+        var onWindowWillClose: (() -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil { onWindowWillClose?() }
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private weak var view: KeeperView?
+        private weak var scrollView: NSScrollView?
+        private weak var clipView: NSClipView?
+        private weak var documentView: NSView?
+        private var observers: [NSObjectProtocol] = []
+        private var key: TabScrollKey?
+        private weak var memory: TabScrollMemory?
+
+        /// Non-nil while a saved offset is still being restored. Kept until
+        /// the content grows tall enough to reach it, or until the user takes
+        /// over scrolling. Never overwritten by partial loading positions.
+        private var pendingRestoreTarget: CGFloat?
+        private var isApplyingRestore = false
+        private var isDetached = false
+        private var savedOffset: CGFloat = 0
+        private var pendingReapplyScheduled = false
+        private var connectRetries = 0
+        private var lastRestoreRawY: CGFloat?
+        private var lastRestoreDocumentHeight: CGFloat = 0
+        private var layoutChangedSinceApply = false
+        private var isConfirmingReached = false
+        private var restoreGeneration = 0
+
+        init(key: TabScrollKey?, memory: TabScrollMemory) {
+            self.key = key
+            self.memory = memory
+        }
+
+        func connect(to view: KeeperView) {
+            self.view = view
+            view.onWindowChange = { [weak self] in
+                MainActor.assumeIsolated { self?.viewDidMoveToWindow() }
+            }
+            view.onWindowWillClose = { [weak self] in
+                MainActor.assumeIsolated { self?.viewWillLeaveWindow() }
+            }
+            viewDidMoveToWindow()
+        }
+
+        func update(key: TabScrollKey?, memory: TabScrollMemory) {
+            self.memory = memory
+            if key != self.key {
+                // Leave the old route's saved target intact if it is still
+                // pending; a partial loading offset must not replace it.
+                if pendingRestoreTarget == nil { saveCurrentOffset() }
+                cancelPendingRestore()
+                self.key = key
+                beginRestoreIfConnected()
+            } else if pendingRestoreTarget != nil {
+                applyPendingRestoreIfNeeded()
+            }
+            if view?.window != nil,
+               scrollView == nil || scrollView?.window == nil || observers.isEmpty {
+                connectToScrollViewIfNeeded()
+            } else if let scrollView, view?.window != nil {
+                if scrollView.documentView !== documentView
+                    || scrollView.contentView !== clipView {
+                    connectToScrollViewIfNeeded()
+                }
+            }
+        }
+
+        func detach() {
+            if pendingRestoreTarget == nil { saveCurrentOffset() }
+            cancelPendingRestore()
+            isDetached = true
+            removeObservers()
+            scrollView = nil
+            clipView = nil
+            documentView = nil
+        }
+
+        private func viewDidMoveToWindow() {
+            guard let view, view.window != nil else { return }
+            isDetached = false
+            connectRetries = 0
+            connectToScrollViewIfNeeded()
+        }
+
+        private func viewWillLeaveWindow() {
+            if pendingRestoreTarget == nil { saveCurrentOffset() }
+            cancelPendingRestore()
+            isDetached = true
+            removeObservers()
+            scrollView = nil
+            clipView = nil
+            documentView = nil
+        }
+
+        private func connectToScrollViewIfNeeded() {
+            guard !isDetached, let view, view.window != nil else { return }
+            guard let newScrollView = view.enclosingScrollView else {
+                // SwiftUI may insert the background before the enclosing scroll
+                // view is attached; retry briefly on the next run loop.
+                if connectRetries < 3 {
+                    connectRetries += 1
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated { self?.connectToScrollViewIfNeeded() }
+                    }
+                }
+                return
+            }
+            let newClip = newScrollView.contentView
+            let newDocument = newScrollView.documentView
+            if newScrollView !== scrollView
+                || newClip !== clipView
+                || newDocument !== documentView
+                || observers.isEmpty {
+                attach(to: newScrollView, clip: newClip, document: newDocument)
+            }
+        }
+
+        private func attach(to scrollView: NSScrollView, clip: NSClipView, document: NSView?) {
+            removeObservers()
+            cancelPendingRestore()
+            self.scrollView = scrollView
+            self.clipView = clip
+            self.documentView = document
+
+            clip.postsBoundsChangedNotifications = true
+            clip.postsFrameChangedNotifications = true
+            document?.postsFrameChangedNotifications = true
+            scrollView.postsFrameChangedNotifications = true
+
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clip,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clipBoundsDidChange() }
+            })
+            for name in [NSScrollView.willStartLiveScrollNotification,
+                         NSScrollView.didLiveScrollNotification] {
+                observers.append(center.addObserver(
+                    forName: name,
+                    object: scrollView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.userDidScroll() }
+                })
+            }
+            for target in [clip, document, scrollView].compactMap({ $0 }) {
+                observers.append(center.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: target,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.layoutDidChange() }
+                })
+            }
+            beginRestoreIfConnected()
+        }
+
+        private func removeObservers() {
+            let center = NotificationCenter.default
+            observers.forEach(center.removeObserver)
+            observers.removeAll()
+        }
+
+        private var scrollRange: TabScrollRange? {
+            guard let scrollView, let clipView else { return nil }
+            let documentHeight = scrollView.documentView?.frame.height ?? 0
+            let clipInsets = clipView.contentInsets
+            let scrollInsets = scrollView.contentInsets
+            return TabScrollRange(
+                documentHeight: documentHeight,
+                viewportHeight: clipView.bounds.height,
+                topInset: max(clipInsets.top, scrollInsets.top),
+                bottomInset: max(clipInsets.bottom, scrollInsets.bottom)
+            )
+        }
+
+        private func beginRestoreIfConnected() {
+            guard let key, let memory, clipView != nil, scrollView != nil else { return }
+            cancelPendingRestore()
+            let saved = max(0, memory.offset(for: key))
+            savedOffset = saved
+            pendingRestoreTarget = saved
+            applyPendingRestoreIfNeeded()
+        }
+
+        private func cancelPendingRestore() {
+            restoreGeneration += 1
+            pendingRestoreTarget = nil
+            isConfirmingReached = false
+            lastRestoreRawY = nil
+            lastRestoreDocumentHeight = 0
+            layoutChangedSinceApply = false
+        }
+
+        private func finishPendingRestore(target: CGFloat) {
+            restoreGeneration += 1
+            pendingRestoreTarget = nil
+            isConfirmingReached = false
+            lastRestoreRawY = nil
+            layoutChangedSinceApply = false
+            savedOffset = target
+        }
+
+        private func applyPendingRestoreIfNeeded() {
+            guard let target = pendingRestoreTarget, !isApplyingRestore,
+                  let clipView, let scrollView, let view, view.window != nil,
+                  let range = scrollRange else { return }
+
+            isApplyingRestore = true
+            defer { isApplyingRestore = false }
+
+            let desiredRawY = range.rawOffset(forNormalized: target)
+            if abs(clipView.bounds.origin.y - desiredRawY) > 0.5 {
+                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: desiredRawY))
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            let reachedRawY = clipView.bounds.origin.y
+            lastRestoreRawY = reachedRawY
+            lastRestoreDocumentHeight = scrollView.documentView?.frame.height ?? 0
+            layoutChangedSinceApply = false
+
+            if range.isReached(target, rawY: reachedRawY) {
+                // Confirm on the next run-loop turn so a first-layout reset by
+                // SwiftUI can still be repaired before we commit.
+                isConfirmingReached = true
+                let generation = restoreGeneration
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.restoreGeneration == generation,
+                              self.pendingRestoreTarget == target,
+                              !self.isDetached else { return }
+                        self.isConfirmingReached = false
+                        guard let clip = self.clipView, let range = self.scrollRange,
+                              range.isReached(target, rawY: clip.bounds.origin.y) else {
+                            self.applyPendingRestoreIfNeeded()
+                            return
+                        }
+                        self.finishPendingRestore(target: target)
+                    }
+                }
+            } else {
+                isConfirmingReached = false
+            }
+        }
+
+        private func userDidScroll() {
+            guard pendingRestoreTarget != nil else { return }
+            cancelPendingRestore()
+            saveCurrentOffset()
+        }
+
+        private func clipBoundsDidChange() {
+            guard !isDetached, let view, view.window != nil, !isApplyingRestore else { return }
+            guard pendingRestoreTarget != nil else {
+                saveCurrentOffset()
+                return
+            }
+            if isConfirmingReached {
+                schedulePendingReapply()
+                return
+            }
+            let currentRawY = clipView?.bounds.origin.y ?? 0
+            let currentDocumentHeight = documentView?.frame.height ?? 0
+            let layoutChanged = layoutChangedSinceApply
+                || abs(currentDocumentHeight - lastRestoreDocumentHeight) > 0.5
+            let moved = lastRestoreRawY.map { abs(currentRawY - $0) > 1.5 } ?? false
+            if layoutChanged {
+                schedulePendingReapply()
+            } else if moved {
+                // A non-layout bounds change while a target is pending is an
+                // external scroll (keyboard, accessibility, ScrollViewReader):
+                // let the user's position win instead of snapping back.
+                cancelPendingRestore()
+                saveCurrentOffset()
+            }
+        }
+
+        private func schedulePendingReapply() {
+            guard !pendingReapplyScheduled else { return }
+            pendingReapplyScheduled = true
+            let generation = restoreGeneration
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingReapplyScheduled = false
+                    guard self.pendingRestoreTarget != nil, !self.isDetached,
+                          self.restoreGeneration == generation else { return }
+                    self.applyPendingRestoreIfNeeded()
+                }
+            }
+        }
+
+        private func layoutDidChange() {
+            guard pendingRestoreTarget != nil, !isDetached else { return }
+            layoutChangedSinceApply = true
+            applyPendingRestoreIfNeeded()
+        }
+
+        private func saveCurrentOffset() {
+            guard !isDetached, pendingRestoreTarget == nil, let key, let memory,
+                  let clipView, let scrollView, scrollView.window != nil,
+                  let range = scrollRange else { return }
+            let offset = range.normalizedOffset(forRawY: clipView.bounds.origin.y)
+            if abs(offset - savedOffset) > 0.5 {
+                savedOffset = offset
+                memory.setOffset(offset, for: key)
+            }
+        }
+
+        deinit {
+            observers.forEach(NotificationCenter.default.removeObserver)
+        }
+    }
+}

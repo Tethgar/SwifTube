@@ -31,12 +31,11 @@ enum WatchSidebarLayout {
     /// header and Autoplay toggle sit below the floating minimal title bar
     /// (and any search control in the tab strip) instead of intersecting it.
     static func sidebarTopPadding(
-        isMinimalTitleBar: Bool,
         isTheater: Bool,
         isFullScreenTheater: Bool,
         isNarrow: Bool
     ) -> CGFloat {
-        guard isMinimalTitleBar, !isNarrow else { return 0 }
+        guard !isNarrow else { return 0 }
         let existingTop: CGFloat
         if isTheater {
             existingTop = isFullScreenTheater ? 22 : 0
@@ -60,6 +59,356 @@ private enum WatchNarrowSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Frame math for the wide Watch page. Keeping the shared player shell,
+/// details column, and Up Next sidebar as stable layout children lets SwiftUI
+/// slide details/Up Next/comments between the normal and theater positions.
+struct WatchWideLayoutFrames: Equatable {
+    let totalHeight: CGFloat
+    let player: CGRect
+    let details: CGRect
+    let sidebar: CGRect
+    let background: CGRect
+}
+
+enum WatchWideLayoutMath {
+    static let normalHorizontalPadding: CGFloat = 14
+    static let normalTopPadding: CGFloat = 14
+    static let normalColumnSpacing: CGFloat = 24
+    static let normalStackSpacing: CGFloat = 18
+    static let theaterRowTopGap: CGFloat = 22
+    static let theaterHorizontalPadding: CGFloat = 14
+    static let theaterColumnSpacing: CGFloat = 26
+    static let theaterFullScreenBottomPadding: CGFloat = 40
+
+    static func frames(width rawWidth: CGFloat,
+                       sidebarWidth rawSidebarWidth: CGFloat,
+                       playerHeight rawPlayerHeight: CGFloat,
+                       detailsHeight rawDetailsHeight: CGFloat,
+                       sidebarHeight rawSidebarHeight: CGFloat,
+                       isTheater: Bool,
+                       isFullScreenTheater: Bool) -> WatchWideLayoutFrames {
+        let width = max(0, rawWidth)
+        let sidebarWidth = min(max(0, rawSidebarWidth), width)
+        let playerHeight = max(0, rawPlayerHeight)
+        let detailsHeight = max(0, rawDetailsHeight)
+        let sidebarHeight = max(0, rawSidebarHeight)
+
+        if isTheater {
+            let rowTop = playerHeight + theaterRowTopGap
+            let detailsWidth = max(0, width
+                - theaterHorizontalPadding * 2
+                - theaterColumnSpacing
+                - sidebarWidth)
+            let rowHeight = max(detailsHeight, sidebarHeight)
+            let bottom = isFullScreenTheater ? theaterFullScreenBottomPadding : 0
+            let totalHeight = rowTop + rowHeight + bottom
+            return WatchWideLayoutFrames(
+                totalHeight: totalHeight,
+                player: CGRect(x: 0, y: 0, width: width, height: playerHeight),
+                details: CGRect(
+                    x: theaterHorizontalPadding,
+                    y: rowTop,
+                    width: detailsWidth,
+                    height: detailsHeight
+                ),
+                sidebar: CGRect(
+                    x: max(theaterHorizontalPadding, width - theaterHorizontalPadding - sidebarWidth),
+                    y: rowTop,
+                    width: sidebarWidth,
+                    height: sidebarHeight
+                ),
+                // The full-screen theater row backing starts at the player's
+                // bottom edge, covering the gap above the details/Up Next row
+                // and the bottom inset just like the padded HStack did.
+                background: CGRect(
+                    x: 0,
+                    y: playerHeight,
+                    width: width,
+                    height: max(0, totalHeight - playerHeight)
+                )
+            )
+        }
+
+        let contentWidth = max(0, width - normalHorizontalPadding * 2)
+        let leftWidth = max(0, contentWidth - sidebarWidth - normalColumnSpacing)
+        let leftHeight = playerHeight + normalStackSpacing + detailsHeight
+        return WatchWideLayoutFrames(
+            totalHeight: normalTopPadding + max(leftHeight, sidebarHeight),
+            player: CGRect(
+                x: normalHorizontalPadding,
+                y: normalTopPadding,
+                width: leftWidth,
+                height: playerHeight
+            ),
+            details: CGRect(
+                x: normalHorizontalPadding,
+                y: normalTopPadding + playerHeight + normalStackSpacing,
+                width: leftWidth,
+                height: detailsHeight
+            ),
+            sidebar: CGRect(
+                x: normalHorizontalPadding + contentWidth - sidebarWidth,
+                y: normalTopPadding,
+                width: sidebarWidth,
+                height: sidebarHeight
+            ),
+            background: .zero
+        )
+    }
+}
+
+/// Stable wide Watch layout: player shell, details/comments, and Up Next
+/// sidebar keep their identities so toggling theater mode animates their
+/// frames (sliding down/up) while the player uses its own measured morph.
+private struct WatchWideContentLayout: Layout {
+    let isTheater: Bool
+    let isFullScreenTheater: Bool
+    let sidebarWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = max(0, proposal.width ?? 0)
+        let frames = frames(width: width, subviews: subviews)
+        return CGSize(width: width, height: frames.totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count >= 4 else { return }
+        let frames = frames(width: bounds.width, subviews: subviews)
+
+        let background = (isTheater && isFullScreenTheater) ? frames.background : .zero
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX + background.minX, y: bounds.minY + background.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: background.width, height: background.height)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX + frames.player.minX, y: bounds.minY + frames.player.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: frames.player.width, height: frames.player.height)
+        )
+        subviews[2].place(
+            at: CGPoint(x: bounds.minX + frames.details.minX, y: bounds.minY + frames.details.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: frames.details.width, height: nil)
+        )
+        subviews[3].place(
+            at: CGPoint(x: bounds.minX + frames.sidebar.minX, y: bounds.minY + frames.sidebar.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: frames.sidebar.width, height: nil)
+        )
+    }
+
+    private func frames(width: CGFloat, subviews: Subviews) -> WatchWideLayoutFrames {
+        let sidebar = min(max(0, sidebarWidth), width)
+        let contentWidth = max(0, width - WatchWideLayoutMath.normalHorizontalPadding * 2)
+        let playerWidth = isTheater
+            ? width
+            : max(0, contentWidth - sidebar - WatchWideLayoutMath.normalColumnSpacing)
+        let measuredPlayer = measuredHeight(subviews: subviews, index: 1, width: playerWidth)
+        let playerHeight = measuredPlayer > 1 ? measuredPlayer : playerWidth * 9 / 16
+        let detailsWidth = isTheater
+            ? max(0, width
+                - WatchWideLayoutMath.theaterHorizontalPadding * 2
+                - WatchWideLayoutMath.theaterColumnSpacing
+                - sidebar)
+            : max(0, contentWidth - sidebar - WatchWideLayoutMath.normalColumnSpacing)
+        let detailsHeight = measuredHeight(subviews: subviews, index: 2, width: detailsWidth)
+        let sidebarHeight = measuredHeight(subviews: subviews, index: 3, width: sidebar)
+        return WatchWideLayoutMath.frames(
+            width: width,
+            sidebarWidth: sidebarWidth,
+            playerHeight: playerHeight,
+            detailsHeight: detailsHeight,
+            sidebarHeight: sidebarHeight,
+            isTheater: isTheater,
+            isFullScreenTheater: isFullScreenTheater
+        )
+    }
+
+    private func measuredHeight(subviews: Subviews, index: Int, width: CGFloat) -> CGFloat {
+        guard index < subviews.count, width > 1 else { return 0 }
+        let size = subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return size.height.isFinite ? max(0, size.height) : 0
+    }
+}
+
+/// Pure pointer-region rule for theater page fading: only the non-video page
+/// area counts as "over the page". The video shell and anything outside the
+/// view (window chrome/sidebar, or outside the window) do not hold it awake.
+enum TheaterPagePointerPolicy {
+    static func isOverPage(point: CGPoint, pageBounds: CGRect, videoFrame: CGRect) -> Bool {
+        pageBounds.contains(point) && !videoFrame.contains(point)
+    }
+}
+
+/// Paints the theater page black everywhere except the measured player shell
+/// using an even-odd cutout.
+private struct TheaterPageCutoutShape: Shape {
+    var videoFrame: CGRect
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect)
+        guard videoFrame.width > 0.5, videoFrame.height > 0.5 else { return path }
+        let cutout = videoFrame.intersection(rect)
+        if !cutout.isNull, cutout.width > 0.5, cutout.height > 0.5 {
+            path.addRect(cutout)
+        }
+        return path
+    }
+}
+
+enum TheaterPageFadeTiming {
+    static let fadeToBlack: TimeInterval = 1.6
+    static let reveal: TimeInterval = 0.22
+
+    static func animation(isFaded: Bool) -> Animation {
+        // Fade out to black slowly; reveal quickly when the pointer comes back
+        // onto the page so the content is immediately usable.
+        isFaded ? .easeInOut(duration: fadeToBlack) : .easeOut(duration: reveal)
+    }
+
+    static func opacity(isFaded: Bool, darkness: Double) -> Double {
+        guard isFaded else { return 0 }
+        return min(max(darkness, 0), 1)
+    }
+}
+
+private struct TheaterPageFadeOverlay: View {
+    let videoFrame: CGRect
+    let isFaded: Bool
+    let darkness: Double
+
+    var body: some View {
+        TheaterPageCutoutShape(videoFrame: videoFrame)
+            .fill(Color.black, style: FillStyle(eoFill: true))
+            .opacity(TheaterPageFadeTiming.opacity(isFaded: isFaded, darkness: darkness))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .animation(TheaterPageFadeTiming.animation(isFaded: isFaded), value: isFaded)
+    }
+}
+
+/// Polls the actual screen pointer against this page's bounds and the measured
+/// video shell. Polling catches pointer movement off-window and app/window key
+/// changes that local mouse-moved events would miss.
+private struct TheaterPagePointerMonitor: NSViewRepresentable {
+    let isEnabled: Bool
+    let videoFrame: CGRect
+    let onOverPageChange: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        context.coordinator.update(parent: self)
+    }
+
+    static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class MonitorView: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    final class Coordinator {
+        var parent: TheaterPagePointerMonitor
+        private weak var view: MonitorView?
+        private var timer: Timer?
+        private var lastReported: Bool?
+        private var evaluateScheduled = false
+
+        init(parent: TheaterPagePointerMonitor) {
+            self.parent = parent
+        }
+
+        func attach(to view: MonitorView) {
+            self.view = view
+            if parent.isEnabled { startTimerIfNeeded() }
+            scheduleEvaluate()
+        }
+
+        deinit {
+            timer?.invalidate()
+        }
+
+        func update(parent: TheaterPagePointerMonitor) {
+            self.parent = parent
+            if parent.isEnabled {
+                startTimerIfNeeded()
+                scheduleEvaluate()
+            } else {
+                stopTimer()
+                scheduleEvaluate()
+            }
+        }
+
+        func detach() {
+            stopTimer()
+            view = nil
+        }
+
+        private func startTimerIfNeeded() {
+            guard timer == nil else { return }
+            let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.evaluate()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+
+        private func stopTimer() {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        private func scheduleEvaluate() {
+            guard !evaluateScheduled else { return }
+            evaluateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.evaluateScheduled = false
+                    self.evaluate()
+                }
+            }
+        }
+
+        private func evaluate() {
+            guard parent.isEnabled,
+                  let view, let window = view.window,
+                  window.isVisible, !window.isMiniaturized,
+                  window.isKeyWindow else {
+                report(false)
+                return
+            }
+            let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let point = view.convert(windowPoint, from: nil)
+            let overPage = TheaterPagePointerPolicy.isOverPage(
+                point: point,
+                pageBounds: view.bounds,
+                videoFrame: parent.videoFrame
+            )
+            report(overPage)
+        }
+
+        private func report(_ overPage: Bool) {
+            guard lastReported != overPage else { return }
+            lastReported = overPage
+            parent.onOverPageChange(overPage)
+        }
+    }
+}
+
 struct WatchView: View {
     let videoID: String
     let playlistID: String?
@@ -68,7 +417,7 @@ struct WatchView: View {
 
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
-    @State private var isTheater = false
+    @State private var isTheater: Bool
     @State private var narrowSection: WatchNarrowSection = .upNext
     @State private var descriptionExpanded = false
     @State private var chaptersExpanded = false
@@ -81,6 +430,20 @@ struct WatchView: View {
     @State private var likeState: LikeKind?
     @State private var likeBusy = false
     @State private var isAtTop = true
+    @State private var topEntryTime: TimeInterval?
+    @State private var hasScrolledBelowTop = false
+    @State private var isNarrowLayout = false
+    @State private var theaterVideoFrame: CGRect = .zero
+    @State private var pointerOverTheaterPage = false
+
+    init(videoID: String, playlistID: String?, startAt: Double?,
+         isFullScreenTheater: Bool = false, initialTheater: Bool = false) {
+        self.videoID = videoID
+        self.playlistID = playlistID
+        self.startAt = startAt
+        self.isFullScreenTheater = isFullScreenTheater
+        _isTheater = State(initialValue: initialTheater)
+    }
 
     private var deArrowEnabled: Bool {
         let settings = app.settings.data
@@ -98,28 +461,91 @@ struct WatchView: View {
 
     private var hasComments: Bool { commentsToken != nil }
 
-    private var playerChrome: some View {
+    private func playerChrome(showsTheaterButton: Bool) -> some View {
         PlayerChrome(
-            player: player, showTheaterButton: true, isTheater: isTheater,
-            onToggleTheater: { isTheater.toggle() },
+            player: player, showTheaterButton: showsTheaterButton, isTheater: isTheater,
+            onToggleTheater: { toggleTheater() },
             showFullscreenButton: true, isFullscreen: false,
             onToggleFullscreen: { app.isFullscreenPlayer = true },
             onMiniPlayer: { app.enterMiniPlayer() }
         )
     }
 
-    /// A fixed 16:9 sizing shell; the player chrome lives in an overlay so
-    /// wide paused controls can never force the whole page wider than the window.
+    private var monitorsTheaterPagePointer: Bool {
+        isTheater && !isNarrowLayout && !app.isFullscreenPlayer
+    }
+
+    private var theaterFadeDarkness: Double {
+        min(max(app.settings.data.theaterFadeDarkness, 0), 1)
+    }
+
+    private var theaterPageFadeActive: Bool {
+        isTheater && !isNarrowLayout && !pointerOverTheaterPage
+            && theaterVideoFrame.width > 0.5 && theaterVideoFrame.height > 0.5
+            && app.playerPresentation.phase == .inline
+            && !app.isMiniPlayerActive
+            && !app.isFullscreenPlayer
+    }
+
+    private func toggleTheater() {
+        guard !isNarrowLayout else { return }
+        guard app.playerPresentation.beginTheaterTransition() else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            isTheater.toggle()
+        } else {
+            // Match the player's measured theater morph so the details,
+            // comments, and Up Next columns slide down/up in step with it.
+            withAnimation(.spring(
+                response: PlayerSpringSpec.theater.response,
+                dampingFraction: PlayerSpringSpec.theater.dampingFraction
+            )) {
+                isTheater.toggle()
+            }
+        }
+    }
+
+    private var inlineCorners: PlayerCornerRadii {
+        .uniform(PlayerStageGeometry.inlineCornerRadius)
+    }
+
+    private var theaterCorners: PlayerCornerRadii {
+        .theater(bottomRadius: AppWindowMetrics.viewportCornerRadius)
+    }
+
+    /// A fixed 16:9 sizing shell; the shared player surface portal and chrome
+    /// live in an overlay so wide paused controls can never force the whole
+    /// page wider than the window. While the surface is in the stage overlay
+    /// during a transition the shell stays transparent rather than showing an
+    /// opaque placeholder.
     private var playerSurface: some View {
+        playerSurface(corners: inlineCorners)
+    }
+
+    private func playerSurface(corners: PlayerCornerRadii, showsTheaterButton: Bool = true) -> some View {
         Color.clear
             .aspectRatio(16 / 9, contentMode: .fit)
             .frame(maxWidth: .infinity)
             .overlay {
                 GeometryReader { geo in
-                    playerChrome
-                        .frame(width: geo.size.width, height: geo.size.height)
+                    ZStack {
+                        PlayerInlinePortalView(owner: app.playerSurfaceOwner, corners: corners)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        playerChrome(showsTheaterButton: showsTheaterButton)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
+    }
+
+    @ViewBuilder
+    private var widePlayer: some View {
+        if isTheater {
+            theaterPlayer()
+        } else {
+            playerSurface
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
     }
 
     private var theaterPlayerClip: UnevenRoundedRectangle {
@@ -136,16 +562,41 @@ struct WatchView: View {
     /// a black backing. Keep white (or the dark theme background) behind the
     /// player's rounded bottom corners without bringing white up to the top
     /// corners, where it would bleed through the root clip's antialiased edge.
-    private var theaterPlayer: some View {
-        playerSurface
+    private func theaterPlayer(showsTheaterButton: Bool = true) -> some View {
+        playerSurface(corners: theaterCorners, showsTheaterButton: showsTheaterButton)
             .clipShape(theaterPlayerClip)
             .background(alignment: .bottom) {
-                if isFullScreenTheater {
-                    theme.background
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
+                if isFullScreenTheater || isTheater {
+                    ZStack(alignment: .bottom) {
+                        // Keep the revealed corner backing matching the page
+                        // background in full-screen theater...
+                        if isFullScreenTheater {
+                            theme.background
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                        }
+                        // ...but fade the backing black in sync with the page
+                        // overlay so the video's rounded bottom corners are
+                        // blacked out instead of leaking white page color.
+                        if isTheater {
+                            Color.black
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .opacity(TheaterPageFadeTiming.opacity(
+                                    isFaded: theaterPageFadeActive,
+                                    darkness: theaterFadeDarkness
+                                ))
+                                .animation(
+                                    TheaterPageFadeTiming.animation(isFaded: theaterPageFadeActive),
+                                    value: theaterPageFadeActive
+                                )
+                        }
+                    }
                 }
             }
+    }
+
+    private var tabScrollRoute: Route {
+        .watch(videoID: videoID, playlistID: playlistID, start: startAt)
     }
 
     var body: some View {
@@ -155,7 +606,6 @@ struct WatchView: View {
             let edgeToEdgeVideo = WatchSidebarLayout.usesEdgeToEdgeVideo(contentWidth: geo.size.width, isTheater: isTheater)
             let sidebarWidth = WatchSidebarLayout.sidebarWidth(contentWidth: geo.size.width, isTheater: isTheater)
             let sidebarTopPadding = WatchSidebarLayout.sidebarTopPadding(
-                isMinimalTitleBar: app.settings.data.isMinimalTitleBar,
                 isTheater: isTheater,
                 isFullScreenTheater: isFullScreenTheater,
                 isNarrow: narrowWatch
@@ -167,57 +617,86 @@ struct WatchView: View {
                         VStack(alignment: .leading, spacing: isFullScreenTheater ? 0 : 22) {
                             if narrowWatch {
                                 narrowWatchContent(compactSidebar: compactSidebar)
-                            } else if isTheater {
-                                theaterPlayer
-
-                                HStack(alignment: .top, spacing: 26) {
-                                    VStack(alignment: .leading, spacing: 18) {
-                                        detailsColumn()
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    sidebarColumn(stacked: compactSidebar)
-                                        .frame(width: sidebarWidth)
-                                        .padding(.top, sidebarTopPadding)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.top, isFullScreenTheater ? 22 : 0)
-                                .padding(.bottom, isFullScreenTheater ? 40 : 0)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(isFullScreenTheater ? theme.background : Color.clear)
                             } else {
-                                HStack(alignment: .top, spacing: 24) {
-                                    VStack(alignment: .leading, spacing: 18) {
-                                        playerSurface
-                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                                        detailsColumn()
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                WatchWideContentLayout(
+                                    isTheater: isTheater,
+                                    isFullScreenTheater: isFullScreenTheater,
+                                    sidebarWidth: sidebarWidth
+                                ) {
+                                    Rectangle()
+                                        .fill(theme.background)
+                                        .opacity(isTheater && isFullScreenTheater ? 1 : 0)
+                                        .allowsHitTesting(false)
+                                    widePlayer
+                                        .onGeometryChange(for: CGRect.self) { proxy in
+                                            proxy.frame(in: .named("watchTheaterPage"))
+                                        } action: { _, frame in
+                                            let next = isTheater ? frame : .zero
+                                            if theaterVideoFrame != next {
+                                                theaterVideoFrame = next
+                                            }
+                                        }
+                                        .animation(nil, value: isTheater)
+                                        .animation(nil, value: isFullScreenTheater)
+                                    detailsColumn()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     sidebarColumn(stacked: compactSidebar)
                                         .frame(width: sidebarWidth)
                                         .padding(.top, sidebarTopPadding)
                                 }
                             }
                         }
-                        .padding(.horizontal, edgeToEdgeVideo ? 0 : 14)
-                        .padding(.top, edgeToEdgeVideo ? 0 : 14)
                         .padding(.bottom, isFullScreenTheater ? 0 : 40)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .preserveTabScrollPosition(tabScrollRoute)
                 }
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top <= 1
                 } action: { _, atTop in
                     if atTop != isAtTop { isAtTop = atTop }
+                    if atTop {
+                        // Only arrival from below records a fresh top-entry
+                        // time; sitting idle at the top keeps the old value
+                        // so a deliberate pull can minimize on the first try.
+                        if hasScrolledBelowTop {
+                            topEntryTime = CACurrentMediaTime()
+                            hasScrolledBelowTop = false
+                            // A fresh top arrival starts a new confirmation
+                            // context; discard any arm from an earlier visit.
+                            app.playerPresentation.cancelWatchPullConfirmation()
+                        }
+                    } else {
+                        hasScrolledBelowTop = true
+                        topEntryTime = nil
+                    }
                 }
                 .background(
                     WatchMiniPlayerPullMonitor(
                         isEnabled: !app.isFullscreenPlayer && !app.isMiniPlayerActive && player.videoID != nil,
                         isAtTop: isAtTop,
-                        onMinimize: { app.enterMiniPlayer() }
+                        topEntryTime: topEntryTime,
+                        onBegin: { requiresConfirmation in
+                            _ = app.playerPresentation.beginMinimizeGesture(
+                                trigger: .pull,
+                                pullRequiresConfirmation: requiresConfirmation
+                            )
+                        },
+                        onUpdate: { progress, velocity in
+                            app.playerPresentation.updateMinimizeGesture(progress: progress, velocity: velocity)
+                        },
+                        onEnd: { release in
+                            app.playerPresentation.endMinimizeGesture(release)
+                        },
+                        onCancel: {
+                            app.playerPresentation.cancelMinimizeGesture()
+                        }
                     )
                 )
                 .task(id: "\(videoID)|\(playlistID ?? "none")|\(startAt ?? 0)") {
+                    app.playerPresentation.cancelWatchPullConfirmation()
+                    topEntryTime = nil
+                    hasScrolledBelowTop = false
                     descriptionExpanded = false
                     chaptersExpanded = false
                     showingAllChapters = false
@@ -230,7 +709,19 @@ struct WatchView: View {
                     proxy.scrollTo("watch-top", anchor: .top)
                 }
                 .onChange(of: isTheater) { _, _ in
-                    proxy.scrollTo("watch-top", anchor: .top)
+                    // Keep the watch page pinned to the top immediately while
+                    // the details/Up Next columns slide to their new positions.
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        proxy.scrollTo("watch-top", anchor: .top)
+                    }
+                    // The theater/normal layout swap replaces the inline portal
+                    // and may also jump the scroll view to the player; re-read
+                    // the measured anchor once that layout pass has landed.
+                    DispatchQueue.main.async {
+                        app.playerPresentation.notifyInlinePortalReady()
+                    }
                 }
                 .onChange(of: edgeToEdgeVideo, initial: true) { _, value in
                     app.isWatchTheater = value
@@ -257,13 +748,49 @@ struct WatchView: View {
                 }
             }
         }
+        .coordinateSpace(name: "watchTheaterPage")
+        .overlay {
+            TheaterPageFadeOverlay(
+                videoFrame: theaterVideoFrame,
+                isFaded: theaterPageFadeActive,
+                darkness: theaterFadeDarkness
+            )
+        }
         .background(isFullScreenTheater ? Color.black : theme.background)
+        .onAppear {
+            app.consumePendingWatchTheater()
+            app.playerPresentation.notifyInlinePortalReady()
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { isNarrowLayout = WatchSidebarLayout.isNarrow(contentWidth: proxy.size.width) }
+                    .onChange(of: proxy.size.width) { _, width in
+                        let narrow = WatchSidebarLayout.isNarrow(contentWidth: width)
+                        if narrow != isNarrowLayout { isNarrowLayout = narrow }
+                    }
+            }
+        )
+        .onChange(of: isTheater, initial: true) { _, value in
+            app.watchTheaterActive = value
+        }
+        .background(
+            TheaterPagePointerMonitor(
+                isEnabled: monitorsTheaterPagePointer,
+                videoFrame: theaterVideoFrame,
+                onOverPageChange: { over in
+                    if pointerOverTheaterPage != over { pointerOverTheaterPage = over }
+                }
+            )
+        )
         .background(
             KeyMonitorView { event in
                 guard !app.isFullscreenPlayer, app.route.isWatchRoute else { return false }
                 if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView || responder is NSTextField { return false }
                 if event.charactersIgnoringModifiers?.lowercased() == "t", event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
-                    isTheater.toggle()
+                    if event.isARepeat { return true }
+                    guard !isNarrowLayout else { return false }
+                    toggleTheater()
                     return true
                 }
                 return handleWatchKey(event, app: app, isOverlay: false)
@@ -275,7 +802,7 @@ struct WatchView: View {
 
     @ViewBuilder
     private func narrowWatchContent(compactSidebar: Bool) -> some View {
-        theaterPlayer
+        theaterPlayer(showsTheaterButton: false)
 
         VStack(alignment: .leading, spacing: 18) {
             detailsColumn(includeComments: false)
@@ -438,10 +965,11 @@ struct WatchView: View {
                     let subscribed = app.library.isSubscribed(info.channel.id)
                     Button {
                         Task {
-                            let nowSubscribed = await app.toggleSubscription(
+                            let change = await app.toggleSubscription(
                                 channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar
                             )
-                            app.showToast(nowSubscribed ? "Subscribed to \(info.channel.name)" : "Unsubscribed from \(info.channel.name)", style: .success)
+                            guard change.didChange else { return }
+                            app.showToast(change.isSubscribed ? "Subscribed to \(info.channel.name)" : "Unsubscribed from \(info.channel.name)", style: .success)
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -943,36 +1471,6 @@ private struct WatchActionRow: View {
     }
 }
 
-// MARK: - Fullscreen overlay
-
-struct FullscreenPlayerOverlay: View {
-    @Environment(AppState.self) private var app
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            PlayerChrome(
-                player: app.player,
-                showTheaterButton: false,
-                isTheater: false,
-                onToggleTheater: nil,
-                showFullscreenButton: true,
-                isFullscreen: true,
-                onToggleFullscreen: { app.isFullscreenPlayer = false },
-                onMiniPlayer: { app.enterMiniPlayer() }
-            )
-        }
-        .background(
-            KeyMonitorView { event in
-                handleWatchKey(event, app: app, isOverlay: true)
-            }
-        )
-        .onAppear {
-            if app.route.isShortsRoute { app.player.isLooping = true }
-        }
-    }
-}
-
 // MARK: - Keyboard handling
 
 struct KeyMonitorView: NSViewRepresentable {
@@ -1042,6 +1540,7 @@ func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
 
     switch event.keyCode {
     case 49: // Space
+        if event.isARepeat { return true }
         player.togglePlayPause()
         return true
     case 123: // Left arrow
@@ -1063,20 +1562,26 @@ func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
     guard let characters = event.charactersIgnoringModifiers?.lowercased(), let first = characters.first else { return false }
     switch first {
     case "k":
+        if event.isARepeat { return true }
         player.togglePlayPause()
     case "j":
         player.skip(by: -10)
     case "l":
         player.skip(by: 10)
     case "m":
+        if event.isARepeat { return true }
         player.toggleMute()
     case "f":
+        if event.isARepeat { return true }
         app.isFullscreenPlayer.toggle()
     case "c":
+        if event.isARepeat { return true }
         player.toggleCaptions()
     case "p":
+        if event.isARepeat { return true }
         player.togglePictureInPicture()
     case "i":
+        if event.isARepeat { return true }
         app.enterMiniPlayer()
     case "-":
         stepSpeed(player, delta: -0.25)
@@ -1098,8 +1603,5 @@ func handleWatchKey(_ event: NSEvent, app: AppState, isOverlay: Bool) -> Bool {
 
 @MainActor
 private func stepSpeed(_ player: PlayerController, delta: Double) {
-    let steps: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5]
-    let target = player.speed + delta
-    let nearest = steps.min { abs($0 - target) < abs($1 - target) } ?? 1
-    player.setSpeed(nearest)
+    player.setSpeed(PlaybackSpeed.nearest(to: player.speed + delta))
 }

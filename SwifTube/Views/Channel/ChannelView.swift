@@ -19,6 +19,7 @@ struct ChannelView: View {
     @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var descriptionExpanded = false
+    @State private var requestGeneration = 0
 
     private var visibleTabs: [ChannelTab] {
         tabs.filter { tab in
@@ -47,9 +48,10 @@ struct ChannelView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 16)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.channel(channelID: channelID))
         }
         .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
             EndlessScroll.metrics(geometry)
@@ -127,8 +129,9 @@ struct ChannelView: View {
                     let subscribed = app.library.isSubscribed(info.id)
                     Button {
                         Task {
-                            let now = await app.toggleSubscription(channelID: info.id, name: info.name, avatar: info.avatar)
-                            app.showToast(now ? "Subscribed to \(info.name)" : "Unsubscribed from \(info.name)", style: .success)
+                            let change = await app.toggleSubscription(channelID: info.id, name: info.name, avatar: info.avatar)
+                            guard change.didChange else { return }
+                            app.showToast(change.isSubscribed ? "Subscribed to \(info.name)" : "Unsubscribed from \(info.name)", style: .success)
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -219,6 +222,7 @@ struct ChannelView: View {
                         ChipButton(label: chip.title, selected: selected) {
                             Task { await selectSort(chip) }
                         }
+                        .disabled(switchingTab)
                     }
                 }
             }
@@ -280,6 +284,7 @@ struct ChannelView: View {
         items = []
         continuation = nil
         failedLoadMoreToken = nil
+        requestGeneration += 1
         tabs = []
         sortChips = []
         activeTabKind = ""
@@ -308,16 +313,23 @@ struct ChannelView: View {
     private func selectTab(_ tab: ChannelTab) async {
         guard !switchingTab else { return }
         switchingTab = true
+        let previousKind = activeTabKind
         activeTabKind = tab.kind
+        requestGeneration += 1
+        let generation = requestGeneration
+        defer {
+            if generation == requestGeneration { switchingTab = false }
+        }
         do {
             let page = try await InnerTubeClient.shared.channel(channelID, tabParams: tab.params)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             apply(page: page, preserveTabs: true)
             selectedSortTitle = sortChips.first(where: { $0.selected })?.title
         } catch {
+            guard !Task.isCancelled, generation == requestGeneration else { return }
+            activeTabKind = previousKind
             app.showToast("Could not open the \(displayTitle(for: tab)) tab", style: .error)
         }
-        switchingTab = false
     }
 
     private func apply(page: ChannelPage, preserveTabs: Bool) {
@@ -334,30 +346,37 @@ struct ChannelView: View {
     }
 
     private func selectSort(_ chip: SortChip) async {
-        guard chip.title != selectedSortTitle else { return }
+        guard !switchingTab, chip.title != selectedSortTitle else { return }
         let previousTitle = selectedSortTitle
         selectedSortTitle = chip.title
         switchingTab = true
+        requestGeneration += 1
+        let generation = requestGeneration
+        defer {
+            if generation == requestGeneration { switchingTab = false }
+        }
         do {
             let page = try await InnerTubeClient.shared.browseContinue(chip.token)
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             items = page.items
             continuation = page.continuation
             failedLoadMoreToken = nil
             sortChips = sortChips.map { var copy = $0; copy.selected = copy.title == chip.title; return copy }
         } catch {
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             selectedSortTitle = previousTitle
             app.showToast("Could not sort this tab", style: .error)
         }
-        switchingTab = false
     }
 
     private func loadMore(token: String) async {
-        guard !loadingMore, continuation == token else { return }
+        guard !loadingMore, !switchingTab, continuation == token else { return }
         loadingMore = true
+        let generation = requestGeneration
         defer { loadingMore = false }
         do {
             let page = try await InnerTubeClient.shared.browseContinue(token)
-            guard continuation == token else { return }
+            guard !Task.isCancelled, generation == requestGeneration, continuation == token else { return }
             let existing = Set(items.compactMap(\.video?.id))
             items.append(contentsOf: page.items.filter { item in
                 guard let video = item.video else { return true }
@@ -366,7 +385,7 @@ struct ChannelView: View {
             failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
-            guard !Task.isCancelled, continuation == token else { return }
+            guard !Task.isCancelled, generation == requestGeneration, continuation == token else { return }
             failedLoadMoreToken = token
             app.showToast("Could not load more videos", style: .error)
         }

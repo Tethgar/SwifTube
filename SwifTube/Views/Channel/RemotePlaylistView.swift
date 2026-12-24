@@ -1,6 +1,11 @@
 import SwiftUI
 
 struct RemotePlaylistView: View {
+    private enum ContinuationSource {
+        case account
+        case publicClient
+    }
+
     let playlistID: String
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
@@ -14,6 +19,7 @@ struct RemotePlaylistView: View {
     @State private var failedLoadMoreToken: String?
     @State private var errorMessage: String?
     @State private var descriptionExpanded = false
+    @State private var continuationSource: ContinuationSource = .publicClient
 
     var body: some View {
         ScrollView(.vertical) {
@@ -31,9 +37,10 @@ struct RemotePlaylistView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 18)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.remotePlaylist(playlistID: playlistID))
         }
         .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
             EndlessScroll.metrics(geometry)
@@ -167,8 +174,16 @@ struct RemotePlaylistView: View {
             }
         } else {
             LazyVStack(alignment: .leading, spacing: 4) {
+                let positions = Dictionary(
+                    videos.enumerated().map { ($0.element.id, $0.offset) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 ForEach(Array(displayVideos.enumerated()), id: \.element.id) { index, video in
-                    PlaylistVideoRow(index: index + 1, video: video, playlistID: info.id.isEmpty ? playlistID : info.id)
+                    PlaylistVideoRow(
+                        index: (positions[video.id] ?? index) + 1,
+                        video: video,
+                        playlistID: info.id.isEmpty ? playlistID : info.id
+                    )
                 }
                 if let continuation {
                     PaginationFooter(failed: failedLoadMoreToken == continuation) {
@@ -196,12 +211,15 @@ struct RemotePlaylistView: View {
             if app.account.isSignedIn {
                 do {
                     page = try await app.account.playlist(id: playlistID)
+                    continuationSource = .account
                 } catch {
                     if Task.isCancelled { return }
                     page = try await InnerTubeClient.shared.playlist(playlistID)
+                    continuationSource = .publicClient
                 }
             } else {
                 page = try await InnerTubeClient.shared.playlist(playlistID)
+                continuationSource = .publicClient
             }
             guard !Task.isCancelled else { return }
             var updatedInfo = page.info
@@ -229,11 +247,12 @@ struct RemotePlaylistView: View {
         do {
             let videos: [VideoItem]
             let next: String?
-            if app.account.isSignedIn {
+            switch continuationSource {
+            case .account:
                 let page = try await app.account.browseContinue(token)
                 videos = page.items.compactMap(\.video)
                 next = page.continuation
-            } else {
+            case .publicClient:
                 let page = try await InnerTubeClient.shared.playlistContinue(token)
                 videos = page.videos
                 next = page.continuation

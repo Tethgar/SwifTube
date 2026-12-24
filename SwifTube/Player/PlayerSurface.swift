@@ -10,6 +10,8 @@ final class PlayerSurfaceNSView: NSView {
     var isActiveLayer = true
     var onPiPControllerReady: ((AVPictureInPictureController) -> Void)?
     private var pipController: AVPictureInPictureController?
+    private let cornerMaskLayer = CAShapeLayer()
+    private var appliedCorners: PlayerCornerRadii = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -30,6 +32,7 @@ final class PlayerSurfaceNSView: NSView {
         } else {
             playerLayer.wantsExtendedDynamicRangeContent = true
         }
+        cornerMaskLayer.fillColor = NSColor.black.cgColor
         root.addSublayer(playerLayer)
     }
 
@@ -39,10 +42,80 @@ final class PlayerSurfaceNSView: NSView {
 
     override func layout() {
         super.layout()
+        layoutPlayerLayer()
+    }
+
+    private func layoutPlayerLayer() {
+        guard bounds.width > 0, bounds.height > 0,
+              let root = layer, playerLayer.superlayer === root else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
+        if playerLayer.mask === cornerMaskLayer {
+            cornerMaskLayer.frame = bounds
+            cornerMaskLayer.path = appliedCorners.path(in: bounds, verticallyFlipped: true)
+        }
         CATransaction.commit()
+    }
+
+    /// Applies the per-corner mask without changing the view's frame. The
+    /// layer mask lets the theater's square-top/rounded-bottom shape morph
+    /// smoothly into the uniformly rounded mini card.
+    func applyCorners(_ corners: PlayerCornerRadii) {
+        appliedCorners = corners
+        // While PiP has parked the layer in its off-screen anchor window,
+        // leave the layer's mask alone; reattach applies the latest corners.
+        guard let root = layer, playerLayer.superlayer === root else { return }
+        if corners.isZero {
+            if playerLayer.mask != nil { playerLayer.mask = nil }
+            return
+        }
+        // Never install an empty mask while the portal container is still
+        // waiting for its first non-zero layout; that would mask the whole
+        // video black until another layout pass happens.
+        let currentBounds = bounds
+        guard currentBounds.width > 1, currentBounds.height > 1 else { return }
+        if playerLayer.mask !== cornerMaskLayer {
+            playerLayer.mask = cornerMaskLayer
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cornerMaskLayer.frame = currentBounds
+        cornerMaskLayer.path = corners.path(in: currentBounds, verticallyFlipped: true)
+        CATransaction.commit()
+    }
+
+    /// Forces layer geometry to match the current bounds immediately after a
+    /// portal move instead of waiting for the next AppKit layout pass.
+    func layoutNow() {
+        layoutPlayerLayer()
+    }
+
+    /// Positions the shared surface during a stage transition. The surface
+    /// view lives inside the flipped stage container, so `geometry.rect` uses
+    /// the same top-left coordinates as SwiftUI.
+    /// Reattaches the player sublayer after `PlayerController` parked it in
+    /// the off-screen PiP anchor window.
+    func reattachPlayerLayerIfNeeded() {
+        guard let root = layer else { return }
+        if playerLayer.superlayer !== root {
+            playerLayer.removeFromSuperlayer()
+            root.addSublayer(playerLayer)
+        }
+        applyCorners(appliedCorners)
+        layoutPlayerLayer()
+    }
+
+    func applyStageGeometry(_ geometry: PlayerSurfaceRect, alpha: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if frame != geometry.rect {
+            frame = geometry.rect
+        }
+        alphaValue = alpha
+        CATransaction.commit()
+        applyCorners(geometry.corners)
+        layoutPlayerLayer()
     }
 
     override func viewDidMoveToWindow() {
@@ -60,30 +133,6 @@ final class PlayerSurfaceNSView: NSView {
             pipController = AVPictureInPictureController(playerLayer: playerLayer)
         }
         if let pipController { onPiPControllerReady?(pipController) }
-    }
-}
-
-struct PlayerLayerView: NSViewRepresentable {
-    let player: AVPlayer
-    var isActiveLayer = true
-    let onPiPControllerReady: (AVPictureInPictureController) -> Void
-
-    func makeNSView(context: Context) -> PlayerSurfaceNSView {
-        let view = PlayerSurfaceNSView()
-        view.isActiveLayer = isActiveLayer
-        view.playerLayer.player = isActiveLayer ? player : nil
-        view.onPiPControllerReady = onPiPControllerReady
-        return view
-    }
-
-    func updateNSView(_ nsView: PlayerSurfaceNSView, context: Context) {
-        nsView.isActiveLayer = isActiveLayer
-        let activePlayer: AVPlayer? = isActiveLayer ? player : nil
-        if nsView.playerLayer.player !== activePlayer {
-            nsView.playerLayer.player = activePlayer
-        }
-        nsView.onPiPControllerReady = onPiPControllerReady
-        if isActiveLayer { nsView.registerPiPController() }
     }
 }
 
@@ -461,8 +510,6 @@ struct PlayerControlsBar: View {
     var onToggleFullscreen: (() -> Void)?
     var onMiniPlayer: (() -> Void)?
 
-    private let speeds: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
-
     var body: some View {
         // Keep the scrub rail the same length as the controls capsule below,
         // with compact vertical spacing between them.
@@ -570,7 +617,7 @@ struct PlayerControlsBar: View {
 
             if showSpeed {
                 Menu {
-                    ForEach(speeds, id: \.self) { value in
+                    ForEach(PlaybackSpeed.options, id: \.self) { value in
                         Button {
                             player.setSpeed(value)
                         } label: {
@@ -664,8 +711,7 @@ struct PlayerControlsBar: View {
     }
 
     private func speedLabel(_ value: Double) -> String {
-        if value == value.rounded() { return "\(Int(value))×" }
-        return String(format: "%.2g×", value).replacingOccurrences(of: ".×", with: "×")
+        PlaybackSpeed.label(value)
     }
 
     private func bitrateLabel(_ bandwidth: Int) -> String {
@@ -791,19 +837,17 @@ private final class ChromeActivityClock {
 
 // MARK: - Full player chrome (video + overlays + controls)
 
-/// Thresholds for pinch transitions between the full video player and the
-/// floating mini player. Pinching in (shrinking) minimizes; pinching out
-/// (enlarging) restores the full player.
-enum PlayerPinchGesture {
+/// Pinch directions for toggling theater mode on the watch player.
+enum TheaterPinchGesture {
     static let transitionThreshold: CGFloat = 0.12
     static let minimumScaleDelta: CGFloat = 0.08
 
-    static func wantsMiniPlayer(magnification: CGFloat) -> Bool {
-        magnification <= 1 - transitionThreshold
+    static func wantsTheater(magnification: CGFloat) -> Bool {
+        magnification >= 1 + transitionThreshold
     }
 
-    static func wantsFullPlayer(magnification: CGFloat) -> Bool {
-        magnification >= 1 + transitionThreshold
+    static func wantsExitTheater(magnification: CGFloat) -> Bool {
+        magnification <= 1 - transitionThreshold
     }
 }
 
@@ -825,6 +869,7 @@ struct PlayerChrome: View {
     @State private var isMenuTracking = false
     @State private var hideChromeTask: Task<Void, Never>?
     @State private var activityClock = ChromeActivityClock()
+    @State private var hoverRecheck = 0
 
     private var playbackActive: Bool {
         player.isPlaying && !player.isBuffering && player.phase == .ready
@@ -836,10 +881,6 @@ struct PlayerChrome: View {
 
     var body: some View {
         ZStack {
-            PlayerLayerView(player: player.player, isActiveLayer: isFullscreen || !app.isFullscreenPlayer) { controller in
-                player.attachPiPController(controller)
-            }
-
             switch player.phase {
             case .idle, .loading:
                 VStack(spacing: 12) {
@@ -910,10 +951,6 @@ struct PlayerChrome: View {
                 Spacer(minLength: 0)
                 if controlsVisible {
                     VStack(spacing: 8) {
-                        if let toast = player.activeSkipToast {
-                            SponsorSkipBanner(toast: toast, player: player)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
                         PlayerControlsBar(
                             player: player,
                             showTheaterButton: showTheaterButton,
@@ -936,12 +973,33 @@ struct PlayerChrome: View {
                 }
             }
             .animation(.easeOut(duration: 0.16), value: controlsVisible)
-            .animation(.easeOut(duration: 0.18), value: player.activeSkipToast?.id)
+
+            // SponsorBlock prompts/skip toasts must stay visible and clickable
+            // even after the player chrome auto-hides.
+            if let toast = player.activeSkipToast {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    SponsorSkipBanner(toast: toast, player: player)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, controlsVisible ? 98 : 22)
+                        .contentShape(Rectangle())
+                        .onTapGesture {}
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .animation(.easeOut(duration: 0.18), value: player.activeSkipToast?.id)
+                .zIndex(2)
+            }
         }
+        // Without the old always-present AVPlayerLayer child, the root ZStack
+        // collapses to zero width while playing with controls hidden. Keep the
+        // interaction surface full-size so hover wake-up and click-to-pause
+        // still cover the whole video area.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             PointerActivityMonitor(
                 onActivity: pointerActivity,
-                onExit: pointerExited
+                onExit: pointerExited,
+                recheck: hoverRecheck
             )
         )
         .clipped()
@@ -958,16 +1016,28 @@ struct PlayerChrome: View {
             if player.phase == .ready { player.togglePlayPause() }
         }
         .simultaneousGesture(
-            MagnifyGesture(minimumScaleDelta: PlayerPinchGesture.minimumScaleDelta)
+            MagnifyGesture(minimumScaleDelta: TheaterPinchGesture.minimumScaleDelta)
                 .onEnded { value in
-                    guard PlayerPinchGesture.wantsMiniPlayer(magnification: value.magnification) else { return }
-                    if let onMiniPlayer {
-                        onMiniPlayer()
-                    } else {
-                        app.enterMiniPlayer()
+                    guard !isFullscreen, showTheaterButton, let onToggleTheater else { return }
+                    if !isTheater, TheaterPinchGesture.wantsTheater(magnification: value.magnification) {
+                        onToggleTheater()
+                    } else if isTheater, TheaterPinchGesture.wantsExitTheater(magnification: value.magnification) {
+                        onToggleTheater()
                     }
                 }
         )
+        .opacity(isFullscreen ? 1 : app.playerPresentation.inlineChromeOpacity)
+        .allowsHitTesting(isFullscreen ? true : app.playerPresentation.isInlineChromeHitTestingEnabled)
+        .onAppear {
+            // Ask the pointer monitor to check whether the cursor is already
+            // inside the fresh chrome view instead of fabricating hover state.
+            hoverRecheck &+= 1
+        }
+        .onChange(of: app.playerPresentation.phase) { _, phase in
+            if case .inline = phase {
+                hoverRecheck &+= 1
+            }
+        }
         .onChange(of: playbackActive) { _, active in
             if active {
                 if hovering { pointerActivity() } else { stopHidingChrome() }
@@ -979,7 +1049,7 @@ struct PlayerChrome: View {
             stopHidingChrome()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if hovering { pointerActivity() }
+            hoverRecheck &+= 1
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
             menuTrackingBegan()
@@ -1035,8 +1105,10 @@ struct PlayerChrome: View {
         activityClock.menuTrackingDepth = max(0, activityClock.menuTrackingDepth - 1)
         guard activityClock.menuTrackingDepth == 0 else { return }
         isMenuTracking = false
-        activityClock.touch()
-        pointerActivity()
+        // The pointer may have moved outside the player while the menu's own
+        // tracking loop was running; re-check actual containment instead of
+        // fabricating hover and hiding the system cursor.
+        hoverRecheck &+= 1
     }
 
     /// Starts a single polling task that hides the controls once the pointer
@@ -1091,6 +1163,7 @@ struct PlayerChrome: View {
 struct PointerActivityMonitor: NSViewRepresentable {
     let onActivity: () -> Void
     let onExit: () -> Void
+    var recheck: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1104,6 +1177,7 @@ struct PointerActivityMonitor: NSViewRepresentable {
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.reportIfNeeded(recheck: recheck)
     }
 
     static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
@@ -1112,27 +1186,19 @@ struct PointerActivityMonitor: NSViewRepresentable {
     }
 
     final class MonitorView: NSView {
-        private var previousAcceptsMouseMovedEvents: Bool?
-        private weak var observedWindow: NSWindow?
+        private let mouseObservation = WindowMouseMovedObservation()
+        var onWindowAvailable: (() -> Void)?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            restore()
-            if let window {
-                previousAcceptsMouseMovedEvents = window.acceptsMouseMovedEvents
-                observedWindow = window
-                window.acceptsMouseMovedEvents = true
-            }
+            mouseObservation.attach(to: window)
+            if window != nil { onWindowAvailable?() }
         }
 
         func restore() {
-            if let window = observedWindow, let previous = previousAcceptsMouseMovedEvents {
-                window.acceptsMouseMovedEvents = previous
-            }
-            observedWindow = nil
-            previousAcceptsMouseMovedEvents = nil
+            mouseObservation.detach()
         }
 
         deinit {
@@ -1145,18 +1211,64 @@ struct PointerActivityMonitor: NSViewRepresentable {
         private weak var view: MonitorView?
         private var monitor: Any?
         private var wasInside = false
+        private var lastRecheck = 0
 
         init(parent: PointerActivityMonitor) {
             self.parent = parent
+            self.lastRecheck = parent.recheck
+        }
+
+        func reportIfNeeded(recheck: Int) {
+            guard recheck != lastRecheck else { return }
+            lastRecheck = recheck
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.reportInitialHoverIfNeeded()
+                }
+            }
         }
 
         func attach(to view: MonitorView) {
             self.view = view
             monitor = NSEvent.addLocalMonitorForEvents(
-                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+                matching: [
+                    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                    .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown,
+                ]
             ) { [weak self] event in
                 self?.handle(event)
                 return event
+            }
+            view.onWindowAvailable = { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.reportInitialHoverIfNeeded()
+                    }
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.reportInitialHoverIfNeeded()
+                }
+            }
+        }
+
+        /// SwiftUI hover callbacks are not guaranteed to fire for a freshly
+        /// inserted view when the cursor is already inside it. Report the
+        /// current pointer position once after the view has been laid out.
+        @MainActor
+        private func reportInitialHoverIfNeeded() {
+            guard let view, let window = view.window, window.isVisible else { return }
+            let screenPoint = NSEvent.mouseLocation
+            let windowPoint = window.convertPoint(fromScreen: screenPoint)
+            let point = view.convert(windowPoint, from: nil)
+            let inside = view.bounds.contains(point)
+            if inside {
+                wasInside = true
+                parent.onActivity()
+            } else {
+                wasInside = false
+                parent.onExit()
             }
         }
 
@@ -1245,8 +1357,10 @@ struct CaptionOverlay: View {
 
 // MARK: - Mini player
 
-/// Floating mini player docked to the bottom-right of the window while the
+/// Floating mini player chrome layered over the shared hero surface while the
 /// user browses other pages — SwifTube's version of YouTube's miniplayer (I).
+/// The video itself is painted by `PlayerSurfaceOwner` in the stage overlay;
+/// this view supplies the translucent controls, border, and hover surface.
 struct MiniPlayerView: View {
     /// Shared inset from the mini player's edges to the expand, close, and
     /// play/pause controls so all three corner buttons sit evenly.
@@ -1254,6 +1368,7 @@ struct MiniPlayerView: View {
 
     @Environment(AppState.self) private var app
     @State private var hovering = false
+    @State private var hoverRecheck = 0
 
     private var player: PlayerController { app.player }
     private var controlsVisible: Bool {
@@ -1262,10 +1377,6 @@ struct MiniPlayerView: View {
 
     var body: some View {
         ZStack {
-            PlayerLayerView(player: player.player, isActiveLayer: true) { controller in
-                player.attachPiPController(controller)
-            }
-
             switch player.phase {
             case .idle, .loading:
                 ProgressView().controlSize(.small).tint(.white)
@@ -1281,12 +1392,9 @@ struct MiniPlayerView: View {
                         .buttonStyle(VideoOverlayButtonStyle())
                 }
             case .ready:
-                if !player.isPlaying, !player.isBuffering {
-                    Circle().fill(Color.black.opacity(0.55))
-                        .frame(width: 42, height: 42)
-                        .overlay(Image(systemName: "play.fill").font(.system(size: 16, weight: .bold)).foregroundStyle(.white).offset(x: 1))
-                        .allowsHitTesting(false)
-                }
+                // Play/pause lives in the mini player's bottom control strip;
+                // don't draw a second center play button over the video.
+                EmptyView()
             }
 
             VStack(spacing: 0) {
@@ -1343,25 +1451,48 @@ struct MiniPlayerView: View {
 
             MiniPlayerProgressBar(player: player)
         }
-        .aspectRatio(16 / 9, contentMode: .fit)
-        .frame(width: 360)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .tint(.white)
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-        .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
-        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: PlayerStageGeometry.miniCornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: PlayerStageGeometry.miniCornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: PlayerStageGeometry.miniCornerRadius, style: .continuous))
+        .background(
+            MiniPlayerExpandScrollMonitor(
+                isEnabled: app.playerPresentation.isMiniGestureEnabled,
+                onBegin: {
+                    _ = app.playerPresentation.beginRestoreGesture(trigger: .miniScroll)
+                },
+                onUpdate: { progress, velocity in
+                    app.playerPresentation.updateRestoreGesture(progress: progress, velocity: velocity)
+                },
+                onEnd: { release in
+                    app.playerPresentation.endRestoreGesture(release)
+                },
+                onCancel: {
+                    app.playerPresentation.cancelRestoreGesture()
+                }
+            )
+        )
+        .background(
+            PointerActivityMonitor(
+                onActivity: {
+                    if !hovering { hovering = true }
+                },
+                onExit: {
+                    if hovering { hovering = false }
+                },
+                recheck: hoverRecheck
+            )
+        )
         .onHover { hovering = $0 }
+        .onAppear { hoverRecheck &+= 1 }
         // Click the video to play or pause; buttons above keep their clicks.
         .onTapGesture {
             if player.phase == .ready { player.togglePlayPause() }
         }
-        .simultaneousGesture(
-            MagnifyGesture(minimumScaleDelta: PlayerPinchGesture.minimumScaleDelta)
-                .onEnded { value in
-                    guard PlayerPinchGesture.wantsFullPlayer(magnification: value.magnification) else { return }
-                    app.expandMiniPlayer()
-                }
-        )
         .animation(.easeOut(duration: 0.16), value: controlsVisible)
     }
 

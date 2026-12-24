@@ -31,12 +31,10 @@ struct TabStripView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Tabs and Home")
 
-            if app.settings.data.isMinimalTitleBar {
-                TopBarSearchControl(app: app, compact: true, expandedMaxWidth: 360,
-                                    focusRequest: searchFocusRequest,
-                                    onActivityChange: onSearchActivityChange)
-                    .padding(.top, TabStripVisibility.topPadding)
-            }
+            TopBarSearchControl(app: app, compact: true, expandedMaxWidth: 360,
+                                focusRequest: searchFocusRequest,
+                                onActivityChange: onSearchActivityChange)
+                .padding(.top, TabStripVisibility.topPadding)
         }
         .padding(.horizontal, TabStripVisibility.horizontalPadding)
         .frame(height: TabStripVisibility.height, alignment: .top)
@@ -130,7 +128,13 @@ private struct TabItemView: View {
         .tabGlassPill(prominent: isActive, theme: theme)
         .contentShape(Capsule())
         .onHover { hovering = $0 }
-        .onMiddleClick { app.closeTab(tab.id) }
+        .onMiddleClick {
+            if app.tabs.count > 1 {
+                app.closeTab(tab.id)
+            } else {
+                app.closeActiveTabOrWindow()
+            }
+        }
         .contextMenu {
             Button("Close Tab") { app.closeTab(tab.id) }
                 .disabled(app.tabs.count <= 1)

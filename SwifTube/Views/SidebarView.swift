@@ -6,20 +6,17 @@ enum SidebarLayout {
     static let iconsOnlyHorizontalPadding: CGFloat = 10
     static let iconsOnlyRowWidth = iconsOnlyWidth - iconsOnlyHorizontalPadding * 2
     static let minimalWidth: CGFloat = 204
-    static let regularWidth: CGFloat = 226
 
     static func width(for data: AppSettingsData) -> CGFloat {
-        if data.sidebarIconsOnly { return iconsOnlyWidth }
-        return data.isMinimalTitleBar ? minimalWidth : regularWidth
+        data.sidebarIconsOnly ? iconsOnlyWidth : minimalWidth
     }
 
     /// Leading/trailing padding for icons-only rows. Their 40pt icon button is
     /// centered inside an `iconsOnlyRowWidth` row; shifting the row's padding
     /// centers that icon column vertically beneath the yellow traffic light
     /// instead of merely centering it in the 80pt sidebar.
-    static func iconsOnlyRowPadding(for data: AppSettingsData,
-                                    isWindowFullScreen: Bool = false) -> (leading: CGFloat, trailing: CGFloat) {
-        let centerX = AppWindowMetrics.trafficLightCenterX(for: data, isWindowFullScreen: isWindowFullScreen)
+    static func iconsOnlyRowPadding(isWindowFullScreen: Bool = false) -> (leading: CGFloat, trailing: CGFloat) {
+        let centerX = AppWindowMetrics.trafficLightCenterX(isWindowFullScreen: isWindowFullScreen)
         let total = iconsOnlyHorizontalPadding * 2
         let leading = min(total, max(0, centerX - iconsOnlyRowWidth / 2))
         return (leading, total - leading)
@@ -46,10 +43,6 @@ struct SidebarView: View {
     @Environment(\.theme) private var theme
     @State private var hoveredLabel: SidebarHoverLabelState?
 
-    private var compactHeader: Bool {
-        app.settings.data.compactTitleBarHeight
-    }
-
     private var iconsOnly: Bool {
         app.settings.data.sidebarIconsOnly
     }
@@ -60,39 +53,21 @@ struct SidebarView: View {
 
     private var rowLeadingPadding: CGFloat {
         iconsOnly
-            ? SidebarLayout.iconsOnlyRowPadding(for: app.settings.data, isWindowFullScreen: isWindowFullScreen).leading
+            ? SidebarLayout.iconsOnlyRowPadding(isWindowFullScreen: isWindowFullScreen).leading
             : 10
     }
 
     private var rowTrailingPadding: CGFloat {
         iconsOnly
-            ? SidebarLayout.iconsOnlyRowPadding(for: app.settings.data, isWindowFullScreen: isWindowFullScreen).trailing
+            ? SidebarLayout.iconsOnlyRowPadding(isWindowFullScreen: isWindowFullScreen).trailing
             : 10
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Sits beside the titlebar traffic lights (revealed on hover in
-            // minimal mode), aligned with the top-bar buttons.
-            if app.settings.data.isMinimalTitleBar {
-                // Keep the first sidebar row aligned with the Home category
-                // pills below the always-visible tab strip.
-                Color.clear.frame(height: 40)
-            } else {
-                Group {
-                    if app.settings.data.hideBranding || iconsOnly {
-                        Color.clear.frame(height: 32)
-                    } else {
-                        BrandHomeButton(iconSize: 16)
-                            .fixedSize()
-                            .frame(height: 32)
-                            .padding(.leading, 92)
-                            .padding(.trailing, 8)
-                    }
-                }
-                .padding(.top, compactHeader ? 2 : 10)
-                .padding(.bottom, compactHeader ? 12 : 20)
-            }
+            // Sits beside the titlebar traffic lights, aligned with the Home
+            // category pills below the always-visible tab strip.
+            Color.clear.frame(height: 40)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 3) {

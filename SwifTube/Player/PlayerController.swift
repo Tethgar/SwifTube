@@ -78,6 +78,22 @@ private final class HLSPlaylistLoader: NSObject, AVAssetResourceLoaderDelegate {
 /// Owns the single AVPlayer used by the watch page and Shorts. Handles HLS
 /// playback, quality/speed/volume, captions, SponsorBlock skipping, resume
 /// positions, history persistence, Picture in Picture and Now Playing.
+enum PlaybackSpeed {
+    static let options: [Double] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5]
+
+    static func nearest(to value: Double) -> Double {
+        options.min { abs($0 - value) < abs($1 - value) } ?? 1
+    }
+
+    static func label(_ value: Double) -> String {
+        if value == value.rounded() { return "\(Int(value))×" }
+        var text = String(format: "%.2f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return "\(text)×"
+    }
+}
+
 @MainActor
 @Observable
 final class PlayerController {
@@ -109,6 +125,9 @@ final class PlayerController {
     /// in PiP: AVKit stops PiP only when its source layer belongs to a window.
     @ObservationIgnored private var pipAnchorWindow: NSWindow?
     @ObservationIgnored private weak var anchoredLayer: AVPlayerLayer?
+    /// Called after the off-screen PiP anchor releases a player layer so the
+    /// persistent player surface can put its sublayer back in place.
+    @ObservationIgnored var onPiPAnchorLayerReleased: ((AVPlayerLayer) -> Void)?
     @ObservationIgnored private let watchReporter = WatchHistoryReporter()
     /// True while playback runs only in PiP after the user navigated away from
     /// the player page: there is no inline player on screen to dock back into.
@@ -165,6 +184,9 @@ final class PlayerController {
     var isLooping = false
     var endCounter = 0
     var isPiPActive = false
+    /// True while PiP is active or still starting. Used to avoid reparenting
+    /// the shared player layer mid-PiP transition.
+    var isPiPPresentationActive: Bool { isPiPActive || isPiPStartPending }
     var selectedVariantID: String?
     /// True while the active item is using an HDR variant (HDR10/HLG/Dolby
     /// Vision), including Auto mode on an HDR-capable display.
@@ -251,7 +273,7 @@ final class PlayerController {
     /// floating mini player (paused where the user left it, or continuing to
     /// play like YouTube's miniplayer).
     var canContinueInMiniPlayer: Bool {
-        guard mode == .watch, phase == .ready, !isPiPActive else { return false }
+        guard mode == .watch, phase == .ready, !isPiPPresentationActive else { return false }
         // An ended video should not pop back up as a paused mini player.
         if duration > 1, currentTime >= duration - 0.5 { return false }
         return true
@@ -1597,6 +1619,7 @@ final class PlayerController {
             if let active = activePiPController, active.playerLayer === layer { activePiPController = nil }
             layer.player = nil
             layer.removeFromSuperlayer()
+            onPiPAnchorLayerReleased?(layer)
         }
         window.orderOut(nil)
         window.close()

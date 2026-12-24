@@ -75,23 +75,8 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     /// How middle-clicked videos open their new tab.
     var middleClickTabOpening: MiddleClickTabOpening = .focused
 
-    // Minimal title bar / visual settings
-    var hideNavigationButtons: Bool = false
-    var hideTitleBarIcons: Bool = false
-    var hideBranding: Bool = false
-    var compactTitleBarHeight: Bool = false
+    // Sidebar
     var sidebarIconsOnly: Bool = false
-
-    var isMinimalTitleBar: Bool {
-        hideNavigationButtons && hideTitleBarIcons && hideBranding && compactTitleBarHeight
-    }
-
-    mutating func setMinimalTitleBar(_ enabled: Bool) {
-        hideNavigationButtons = enabled
-        hideTitleBarIcons = enabled
-        hideBranding = enabled
-        compactTitleBarHeight = enabled
-    }
 
     // Playback
     var defaultQualityHeight: Int = 0
@@ -103,6 +88,8 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var autoPiP: AutoPiPMode = .both
     var defaultSpeed: Double = 1.0
     var volume: Double = 0.8
+    /// How dark the non-video page fades in theater mode, from 0 (off) to 1 (black).
+    var theaterFadeDarkness: Double = 0.0
     var captionsEnabled: Bool = false
     var captionLanguage: String = "en"
     var showHeatmap: Bool = true

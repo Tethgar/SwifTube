@@ -4,10 +4,36 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let appState = AppState()
+    private(set) lazy var appState = AppState()
+    private var instanceLock: SingleInstanceLock?
     private var searchMenuController: SearchMenuController?
     private var menuObservers: [NSObjectProtocol] = []
     private var reinstallWorkItem: DispatchWorkItem?
+
+    override init() {
+        super.init()
+        guard SingleInstanceGuard.shouldEnforce else { return }
+        switch SingleInstanceGuard.claimInstance() {
+        case .acquired(let lock):
+            instanceLock = lock
+        case .deferToExisting:
+            exit(EXIT_SUCCESS)
+        case .unavailable:
+            instanceLock = nil
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainWindowRouter.shared.openMainWindow()
+        for url in urls {
+            appState.handleIncomingURL(url)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { MainWindowRouter.shared.openMainWindow() }
+        return true
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         searchMenuController = SearchMenuController(app: appState)
@@ -98,10 +124,16 @@ final class MainWindowRouter {
     func openMainWindow() {
         if let open {
             open()
-            return
+        } else {
+            bringMainWindowForward()
         }
-        NSApp.activate()
-        NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }?.makeKeyAndOrderFront(nil)
+    }
+
+    func bringMainWindowForward() {
+        NSApp.activate(ignoringOtherApps: true)
+        guard let window = NSApp.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -114,9 +146,8 @@ struct MenuBarWindowRegistrar: View {
             .onAppear {
                 MainWindowRouter.shared.open = {
                     openWindow(id: "main")
-                    NSApp.activate()
                     DispatchQueue.main.async {
-                        NSApp.windows.first { $0.canBecomeMain && !($0 is NSPanel) }?.makeKeyAndOrderFront(nil)
+                        MainWindowRouter.shared.bringMainWindowForward()
                     }
                 }
             }
@@ -143,7 +174,6 @@ enum AppWindowMetrics {
     /// in the top title-bar band. In native full screen they stay visible on
     /// Home with the sidebar and reveal on top-band hover elsewhere.
     static func showsTitleBarControls(
-        isMinimalTitleBar: Bool,
         isWindowFullScreen: Bool,
         isTopAreaHovering: Bool,
         isHomePage: Bool,
@@ -188,11 +218,10 @@ enum AppWindowMetrics {
     /// X center of the native/custom yellow traffic light in window
     /// coordinates. The icons-only sidebar centers its icon column on this
     /// axis so it sits vertically beneath the yellow traffic light.
-    static func trafficLightCenterX(for data: AppSettingsData,
-                                    isWindowFullScreen: Bool) -> CGFloat {
+    static func trafficLightCenterX(isWindowFullScreen: Bool) -> CGFloat {
         if isWindowFullScreen { return fullScreenMiniaturizeButtonCenterX }
         return nativeMiniaturizeButtonCenterX
-            + titlebarControlInset(topBarHeight: TopBarView.chromeAnchorHeight(for: data))
+            + titlebarControlInset(topBarHeight: TopBarView.minimalChromeAnchorHeight)
     }
 }
 
@@ -229,15 +258,13 @@ struct RootView: View {
     var body: some View {
         @Bindable var bindableApp = app
         let theme = theme
-        let topBarHeight = TopBarView.chromeAnchorHeight(for: app.settings.data)
-        let resolvedTopBarHeight = TopBarView.resolvedHeight(for: app.settings.data)
-        let isMinimalTitleBar = app.settings.data.isMinimalTitleBar
-        let restBand = TopBarView.hoverRestBand(for: app.settings.data)
-        let searchKeepsTabStripVisible = isMinimalTitleBar && isMinimalSearchActive
+        let topBarHeight = TopBarView.minimalChromeAnchorHeight
+        let restBand = TopBarView.compactHeight
+        let searchKeepsTabStripVisible = isMinimalSearchActive
             && !app.isFullscreenPlayer && !app.tabs.isEmpty
         let revealedBand = TabStripVisibility.hoverRevealedBand(
             restBand: restBand,
-            topBarHeight: resolvedTopBarHeight
+            topBarHeight: 0
         ) + (searchKeepsTabStripVisible ? TopBarSearchControl.compactDropdownRevealHeight : 0)
         let isHomePage = app.route == .home
         let isDarkChrome = (app.settings.resolvedColorScheme ?? colorScheme) == .dark
@@ -246,7 +273,6 @@ struct RootView: View {
             isTopAreaHovering: isTopAreaHovering
         )
         let showsTitleBarControls = !app.isFullscreenPlayer && AppWindowMetrics.showsTitleBarControls(
-            isMinimalTitleBar: isMinimalTitleBar,
             isWindowFullScreen: isWindowFullScreen,
             isTopAreaHovering: isTopAreaHovering,
             isHomePage: isHomePage,
@@ -282,6 +308,9 @@ struct RootView: View {
             isWindowFullScreen: isWindowFullScreen
         )
         let cornerBacking: Color = theme.isDark || isWindowFullScreen ? .black : .white
+        let sidebarAnimation: Animation? = app.playerPresentation.isRestoringFromMini
+            ? nil
+            : .easeInOut(duration: 0.2)
         ZStack(alignment: .bottom) {
             HStack(spacing: 0) {
                 if app.sidebarVisible {
@@ -289,13 +318,11 @@ struct RootView: View {
                         .transition(.move(edge: .leading).combined(with: .opacity))
                         .zIndex(2)
                 }
-                VStack(spacing: 0) {
-                    TopBarView()
-                    routeContent(isFullScreenTheater: isFullScreenTheater)
-                        .id(app.activeTabID)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(viewportBackground)
-                }
+                routeContent(isFullScreenTheater: isFullScreenTheater)
+                    .environment(\.tabScrollTabID, app.activeTabID)
+                    .id(app.activeTabID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(viewportBackground)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -315,7 +342,6 @@ struct RootView: View {
                     if !active, minimalSearchFocusRequest != 0 { minimalSearchFocusRequest = 0 }
                 })
                     .padding(.leading, tabStripLeadingInset)
-                    .padding(.top, resolvedTopBarHeight)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(20)
             }
@@ -358,7 +384,7 @@ struct RootView: View {
                 hovering: $isTopAreaHovering
             )
         )
-        .background(KeyMonitorView { handleTabShortcut($0) })
+        .background(KeyMonitorView { handleRootKey($0) })
         .background(
             SwipeNavigationMonitor(isEnabled: !app.isFullscreenPlayer) { direction in
                 switch direction {
@@ -366,13 +392,6 @@ struct RootView: View {
                 case .forward: app.forward()
                 }
             }
-        )
-        .background(
-            MiniPlayerExpandScrollMonitor(
-                isEnabled: app.isMiniPlayerActive && !app.route.isWatchRoute
-                    && !app.route.isShortsRoute && !app.isFullscreenPlayer,
-                onExpand: { app.expandMiniPlayer() }
-            )
         )
         .background(WindowConfigurator(windowTitle: Branding.displayName(for: app.settings.data),
                                        isDark: isDarkChrome,
@@ -390,8 +409,7 @@ struct RootView: View {
                 }
             }
         })
-        .animation(.easeInOut(duration: 0.2), value: app.sidebarVisible)
-        .animation(.easeInOut(duration: 0.2), value: app.isMiniPlayerActive)
+        .animation(sidebarAnimation, value: app.sidebarVisible)
         .onAppear {
             Branding.apply(app.settings.data)
             isWindowFullScreen = app.hostWindow?.styleMask.contains(.fullScreen) ?? false
@@ -406,17 +424,13 @@ struct RootView: View {
             isWindowFullScreen = false
             isTopAreaHovering = false
         }
-        .onChange(of: app.settings.data.isMinimalTitleBar) { _, _ in
+        .onChange(of: app.isFullscreenPlayer) { _, fullscreen in
             isMinimalSearchActive = false
             minimalSearchFocusRequest = 0
-        }
-        .onChange(of: app.isFullscreenPlayer) { _, _ in
-            isMinimalSearchActive = false
-            minimalSearchFocusRequest = 0
+            app.fullscreenPlayerDidChange(fullscreen)
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { note in
-            guard isMinimalTitleBar,
-                  let window = note.object as? NSWindow,
+            guard let window = note.object as? NSWindow,
                   window === app.hostWindow else { return }
             // Keyboard focus search must work even while the minimal tab strip
             // is hidden; mount it first and forward a one-shot open request.
@@ -431,9 +445,7 @@ struct RootView: View {
             let fullScreen = window.styleMask.contains(.fullScreen)
             if fullScreen != isWindowFullScreen { isWindowFullScreen = fullScreen }
             app.player.activate()
-        }
-        .onChange(of: app.settings.data.isMinimalTitleBar) { _, _ in
-            isTopAreaHovering = false
+            app.consumePendingSearchFocus(for: window)
         }
         .onChange(of: app.settings.data.brandingMode) { _, _ in Branding.apply(app.settings.data) }
         .onChange(of: app.settings.data.appIcon) { _, _ in Branding.apply(app.settings.data) }
@@ -459,27 +471,24 @@ struct RootView: View {
             if !presented, app.isSignInPresented { app.isSignInPresented = false }
         }
         .overlay {
-            if app.isFullscreenPlayer {
-                FullscreenPlayerOverlay()
-                    .environment(app)
-                    .environment(\.theme, theme)
-                    .transition(.opacity)
-                    .zIndex(60)
-            }
+            PlayerStageOverlay()
+                .environment(app)
+                .environment(\.theme, theme)
+                .zIndex(55)
         }
-        .overlay(alignment: .bottomTrailing) {
-            if app.isMiniPlayerActive, !app.route.isWatchRoute, !app.route.isShortsRoute, app.player.videoID != nil {
-                MiniPlayerView()
-                    .environment(app)
-                    .environment(\.theme, theme)
-                    .padding(18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(55)
-            }
-        }
-        .onOpenURL { url in
-            app.handleIncomingURL(url)
-        }
+    }
+
+    /// Window-level key routing: ⌘W tab handling plus playback shortcuts while
+    /// the video is docked in the mini player outside Watch/Shorts (where no
+    /// page-local key monitor is mounted).
+    private func handleRootKey(_ event: NSEvent) -> Bool {
+        if handleTabShortcut(event) { return true }
+        guard app.isMiniPlayerActive,
+              !app.route.isWatchRoute,
+              !app.route.isShortsRoute,
+              !app.isFullscreenPlayer,
+              !app.isSheetOrPanelKeyWindow() else { return false }
+        return handleWatchKey(event, app: app, isOverlay: false)
     }
 
     /// Close the active tab with ⌘W while multiple tabs exist. With one tab
@@ -519,7 +528,8 @@ struct RootView: View {
                 videoID: videoID,
                 playlistID: playlistID,
                 startAt: start,
-                isFullScreenTheater: isFullScreenTheater
+                isFullScreenTheater: isFullScreenTheater,
+                initialTheater: app.pendingWatchInitialTheater
             )
         case .channel(let channelID):
             ChannelView(channelID: channelID)
@@ -582,7 +592,7 @@ struct ToastView: View {
 struct WindowConfigurator: NSViewRepresentable {
     var windowTitle = "SwifTube"
     var isDark = true
-    var topBarHeight: CGFloat = TopBarView.height
+    var topBarHeight: CGFloat = TopBarView.minimalChromeAnchorHeight
     var showsTitleBarControls = true
     var showsTrafficLightBackdrop = true
 
@@ -949,17 +959,27 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
         coordinator.detach()
+        MainActor.assumeIsolated { nsView.releaseObservation() }
     }
 
     final class MonitorView: NSView {
         var onExit: (() -> Void)?
         private var trackingArea: NSTrackingArea?
+        private let mouseObservation = WindowMouseMovedObservation()
+
+        func releaseObservation() {
+            mouseObservation.detach()
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            window?.acceptsMouseMovedEvents = true
+            mouseObservation.attach(to: window)
+        }
+
+        deinit {
+            MainActor.assumeIsolated { mouseObservation.detach() }
         }
 
         override func updateTrackingAreas() {
@@ -1249,63 +1269,54 @@ struct AppCommands: Commands {
     var body: some Commands {
         let target = tracker.target ?? app
         CommandGroup(replacing: .newItem) {
-            Button("New Tab") { commandApp.newTab() }
+            Button("New Tab") { runInWindow { $0.newTab() } }
                 .keyboardShortcut("t", modifiers: .command)
             Divider()
             Button(target.tabs.count > 1 ? "Close Tab" : "Close Window") { commandApp.closeActiveTabOrWindow() }
                 .keyboardShortcut("w", modifiers: .command)
             Divider()
-            Button("Next Tab") { commandApp.cycleTab(by: 1) }
+            Button("Next Tab") { runInWindow { $0.cycleTab(by: 1) } }
                 .keyboardShortcut(.tab, modifiers: .control)
                 .disabled(target.tabs.count < 2)
-            Button("Previous Tab") { commandApp.cycleTab(by: -1) }
+            Button("Previous Tab") { runInWindow { $0.cycleTab(by: -1) } }
                 .keyboardShortcut(.tab, modifiers: [.control, .shift])
                 .disabled(target.tabs.count < 2)
             Divider()
             ForEach(Array(target.tabs.prefix(9).enumerated()), id: \.element.id) { index, tab in
-                Button("Show Tab \(index + 1)") { commandApp.selectTab(number: index + 1) }
+                Button("Show Tab \(index + 1)") { runInWindow { $0.selectTab(number: index + 1) } }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
             }
         }
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { commandApp.goRoot(.settings(.general)) }
+            Button("Settings…") { runInWindow { $0.goRoot(.settings(.general)) } }
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandMenu("Navigate") {
-            Button("Search YouTube") {
-                NotificationCenter.default.post(name: .focusSearch, object: commandApp.hostWindow)
-            }
+            Button("Search YouTube") { commandApp.requestSearchFocus() }
                 .keyboardShortcut("f", modifiers: .command)
             Divider()
-            Button("Back") { commandApp.back() }
+            Button("Back") { runInWindow { $0.back() } }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(!target.canGoBack)
-            Button("Forward") { commandApp.forward() }
+            Button("Forward") { runInWindow { $0.forward() } }
                 .keyboardShortcut("]", modifiers: .command)
                 .disabled(!target.canGoForward)
             Divider()
-            Button("Home") { commandApp.goRoot(.home) }
+            Button("Home") { runInWindow { $0.goRoot(.home) } }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
-            Button("Subscriptions") { commandApp.goRoot(.subscriptions) }
+            Button("Subscriptions") { runInWindow { $0.goRoot(.subscriptions) } }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-            Button("History") { commandApp.goRoot(.history) }
-            Button("Playlists") { commandApp.goRoot(.playlists) }
-            Button("Downloads") { commandApp.goRoot(.downloads) }
+            Button("History") { runInWindow { $0.goRoot(.history) } }
+            Button("Playlists") { runInWindow { $0.goRoot(.playlists) } }
+            Button("Downloads") { runInWindow { $0.goRoot(.downloads) } }
             Divider()
-            Button("Reload") { commandApp.reload() }
+            Button("Reload") { runInWindow { $0.reload() } }
                 .keyboardShortcut("r", modifiers: .command)
         }
         CommandGroup(replacing: .help) {}
         CommandGroup(after: .toolbar) {
-            Button("Toggle Sidebar") { commandApp.toggleSidebar() }
+            Button("Toggle Sidebar") { runInWindow { $0.toggleSidebar() } }
                 .keyboardShortcut("s", modifiers: [.command, .option])
-            Divider()
-            Toggle("Minimal Title Bar", isOn: minimalTitleBarBinding)
-            Divider()
-            Toggle("Hide Navigation Buttons", isOn: settingBinding(\.hideNavigationButtons))
-            Toggle("Hide Title Bar Icons", isOn: settingBinding(\.hideTitleBarIcons))
-            Toggle("Hide Branding", isOn: settingBinding(\.hideBranding))
-            Toggle("Decrease Title Bar Height", isOn: settingBinding(\.compactTitleBarHeight))
             Divider()
             Toggle("Sidebar Icons Only", isOn: settingBinding(\.sidebarIconsOnly))
         }
@@ -1315,11 +1326,12 @@ struct AppCommands: Commands {
         AppState.commandTarget(fallback: app)
     }
 
-    private var minimalTitleBarBinding: Binding<Bool> {
-        Binding(
-            get: { app.settings.data.isMinimalTitleBar },
-            set: { enabled in app.settings.data.setMinimalTitleBar(enabled) }
-        )
+    /// Menu commands can be invoked while no window is open; recreate/show the
+    /// main window before applying the state change so the command has visible
+    /// effect instead of silently mutating a hidden scene.
+    private func runInWindow(_ action: @escaping @MainActor (AppState) -> Void) {
+        MainWindowRouter.shared.openMainWindow()
+        action(commandApp)
     }
 
     private func settingBinding(_ keyPath: WritableKeyPath<AppSettingsData, Bool>) -> Binding<Bool> {

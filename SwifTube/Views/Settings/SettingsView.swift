@@ -35,9 +35,10 @@ struct SettingsView: View {
                 }
                 .frame(maxWidth: 840, alignment: .leading)
                 .padding(.horizontal, 28)
-                .padding(.top, 20)
+                .padding(.top, TopBarView.minimalContentTopInset)
                 .padding(.bottom, 44)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .preserveTabScrollPosition(.settings(section))
             }
         }
         .onChange(of: initialSection) { _, newValue in section = newValue }
@@ -96,7 +97,7 @@ struct SettingsView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.top, 24)
+        .padding(.top, TopBarView.minimalContentTopInset)
         .frame(width: 218, alignment: .leading)
     }
 
@@ -182,13 +183,6 @@ struct SettingsView: View {
 
     // MARK: - Visual settings
 
-    private var minimalTitleBarBinding: Binding<Bool> {
-        Binding(
-            get: { app.settings.data.isMinimalTitleBar },
-            set: { enabled in app.settings.data.setMinimalTitleBar(enabled) }
-        )
-    }
-
     private var appearanceSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             cardHeader("Theme & Branding")
@@ -255,7 +249,7 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 11)
                 DividerLine()
-                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the sidebar, About page and window title.", selection: binding(\.brandingMode)) {
+                pickerRow("Branding", subtitle: "SwifTube's logo and name, or YouTube's play button and wordmark in the About page and window title.", selection: binding(\.brandingMode)) {
                     Text("SwifTube").tag(BrandingMode.swiftube)
                     Text("YouTube").tag(BrandingMode.youtube)
                 }
@@ -271,38 +265,6 @@ struct SettingsView: View {
                     Text("History").tag("history")
                     Text("Playlists").tag("playlists")
                 }
-            }
-            cardHeader("Title Bar")
-            card {
-                toggleRow(
-                    "Minimal title bar",
-                    subtitle: "Removes the navigation buttons, title-bar icons, and branding, and decreases the title-bar height.",
-                    isOn: minimalTitleBarBinding
-                )
-                DividerLine()
-                toggleRow(
-                    "Hide navigation buttons",
-                    subtitle: "Hides the sidebar toggle, home, back, forward, and reload buttons.",
-                    isOn: binding(\.hideNavigationButtons)
-                )
-                DividerLine()
-                toggleRow(
-                    "Hide title-bar icons",
-                    subtitle: "Hides the search control and the downloads, settings, and profile buttons.",
-                    isOn: binding(\.hideTitleBarIcons)
-                )
-                DividerLine()
-                toggleRow(
-                    "Hide branding",
-                    subtitle: "Hides the SwiftTube logo in the sidebar.",
-                    isOn: binding(\.hideBranding)
-                )
-                DividerLine()
-                toggleRow(
-                    "Decrease title-bar height",
-                    subtitle: "Uses a compact 36-point title bar.",
-                    isOn: binding(\.compactTitleBarHeight)
-                )
             }
             cardHeader("Sidebar")
             card {
@@ -604,6 +566,28 @@ struct SettingsView: View {
                         .tint(theme.accent)
                         .frame(width: 190)
                     Image(systemName: app.player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                DividerLine()
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Theater mode darkness").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                        Text("\(Int((min(max(app.settings.data.theaterFadeDarkness, 0), 1) * 100).rounded()))% black when the pointer isn't over the page")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { min(max(app.settings.data.theaterFadeDarkness, 0), 1) },
+                            set: { app.settings.data.theaterFadeDarkness = min(max($0, 0), 1) }
+                        ),
+                        in: 0...1
+                    )
+                    .tint(theme.accent)
+                    .frame(width: 190)
+                    Image(systemName: "moon.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textSecondary)
                 }

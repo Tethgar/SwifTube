@@ -36,9 +36,10 @@ struct SearchResultsView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 18)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.search(query: query))
         }
         .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
             EndlessScroll.metrics(geometry)

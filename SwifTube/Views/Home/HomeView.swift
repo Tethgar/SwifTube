@@ -194,6 +194,7 @@ struct HomeView: View {
             .padding(.top, Self.topPadding)
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.home)
         }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top <= 1
@@ -595,9 +596,10 @@ struct ExploreFeedView: View {
                 }
             }
             .padding(.horizontal, 26)
-            .padding(.top, 20)
+            .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 34)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .preserveTabScrollPosition(.explore(category))
         }
         .onScrollGeometryChange(for: EndlessScrollMetrics.self) { geometry in
             EndlessScroll.metrics(geometry)

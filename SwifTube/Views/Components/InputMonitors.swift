@@ -1,6 +1,67 @@
 import AppKit
 import SwiftUI
 
+/// Tracks visible search-suggestion panels that own scroll events while open.
+/// Page-level scroll monitors ignore wheel events during that time so scrolling
+/// suggestions doesn't minimize/refresh/advance the page underneath.
+@MainActor
+enum SearchOverlayScrollGate {
+    private static var owners = Set<UUID>()
+    static var isActive: Bool { !owners.isEmpty }
+    static func setActive(_ active: Bool, id: UUID) {
+        if active { owners.insert(id) } else { owners.remove(id) }
+    }
+    static func reset() {
+        owners.removeAll()
+    }
+}
+
+/// Reference-counts the window-level `acceptsMouseMovedEvents` flag so multiple
+/// hover/activity monitors and the top-band hover monitor never restore an
+/// older `false` while another monitor still needs mouse-moved delivery.
+@MainActor
+final class WindowMouseMovedObservation {
+    private struct State {
+        let window: NSWindow
+        let previous: Bool
+        var count: Int
+    }
+    private static var states: [ObjectIdentifier: State] = [:]
+    private var observedWindowID: ObjectIdentifier?
+
+    func attach(to window: NSWindow?) {
+        guard let window else {
+            detach()
+            return
+        }
+        let id = ObjectIdentifier(window)
+        guard observedWindowID != id else { return }
+        detach()
+        observedWindowID = id
+        if var state = Self.states[id] {
+            state.count += 1
+            Self.states[id] = state
+        } else {
+            let previous = window.acceptsMouseMovedEvents
+            window.acceptsMouseMovedEvents = true
+            Self.states[id] = State(window: window, previous: previous, count: 1)
+        }
+    }
+
+    func detach() {
+        guard let id = observedWindowID else { return }
+        observedWindowID = nil
+        guard var state = Self.states[id] else { return }
+        state.count -= 1
+        if state.count <= 0 {
+            state.window.acceptsMouseMovedEvents = state.previous
+            Self.states.removeValue(forKey: id)
+        } else {
+            Self.states[id] = state
+        }
+    }
+}
+
 enum SwipeNavigationDirection: Equatable {
     case back
     case forward
@@ -129,6 +190,10 @@ struct SwipeNavigationMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard isEnabled, let view, let window = view.window, event.window === window else { return event }
+            guard !SearchOverlayScrollGate.isActive else {
+                tracker.cancel()
+                return event
+            }
 
             if event.type == .swipe {
                 let horizontal = event.deltaX
@@ -300,8 +365,12 @@ struct ShortsSwipeMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard isEnabled, let view, let window = view.window,
-                  event.window === window,
-                  event.hasPreciseScrollingDeltas else { return event }
+                  event.window === window else { return event }
+            guard !SearchOverlayScrollGate.isActive else {
+                tracker.cancel()
+                return event
+            }
+            guard event.hasPreciseScrollingDeltas else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
             guard view.bounds.contains(location) else { return event }
 
@@ -458,15 +527,25 @@ struct PullToRefreshTracker {
     }
 }
 
-/// Watches downward scroll gestures while the video is in the mini player.
-/// Scrolling in the opposite direction (down) expands the video back to the
-/// watch page; the up-at-top gesture minimizes it again.
+/// Watches scroll gestures over the mini player. Scrolling up (downward
+/// deltas are negative) previews and then expands the video back to the watch
+/// page. Progress follows the gesture continuously; release commits or
+/// cancels using distance plus velocity.
 struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
     let isEnabled: Bool
-    let onExpand: @MainActor () -> Void
+    let onBegin: @MainActor () -> Void
+    let onUpdate: @MainActor (CGFloat, CGFloat) -> Void
+    let onEnd: @MainActor (PlayerGestureRelease) -> Void
+    let onCancel: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isEnabled: isEnabled, onExpand: onExpand)
+        Coordinator(
+            isEnabled: isEnabled,
+            onBegin: onBegin,
+            onUpdate: onUpdate,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
     }
 
     func makeNSView(context: Context) -> MonitorView {
@@ -476,11 +555,21 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
-        context.coordinator.update(isEnabled: isEnabled, onExpand: onExpand)
+        context.coordinator.update(
+            isEnabled: isEnabled,
+            onBegin: onBegin,
+            onUpdate: onUpdate,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
     }
 
     static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
         coordinator.detach()
+    }
+
+    static func isPointerInside(_ location: NSPoint, bounds: NSRect) -> Bool {
+        bounds.contains(location)
     }
 
     final class MonitorView: NSView {
@@ -489,15 +578,33 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
 
     final class Coordinator {
         var isEnabled: Bool
-        var onExpand: @MainActor () -> Void
-        private var tracker = PullToRefreshTracker()
+        var onBegin: @MainActor () -> Void
+        var onUpdate: @MainActor (CGFloat, CGFloat) -> Void
+        var onEnd: @MainActor (PlayerGestureRelease) -> Void
+        var onCancel: @MainActor () -> Void
+
+        private var tracker = PlayerGestureTracker(
+            fullTravel: 140,
+            activationDistance: 4,
+            commitThreshold: 0.45
+        )
+        private var rawDistance: CGFloat = 0
+        private var didBeginTransition = false
+        private var suppressMomentum = false
+        private var wheelResetTask: Task<Void, Never>?
         private weak var view: MonitorView?
         private var monitor: Any?
-        private var wheelResetTask: Task<Void, Never>?
 
-        init(isEnabled: Bool, onExpand: @escaping @MainActor () -> Void) {
+        init(isEnabled: Bool,
+             onBegin: @escaping @MainActor () -> Void,
+             onUpdate: @escaping @MainActor (CGFloat, CGFloat) -> Void,
+             onEnd: @escaping @MainActor (PlayerGestureRelease) -> Void,
+             onCancel: @escaping @MainActor () -> Void) {
             self.isEnabled = isEnabled
-            self.onExpand = onExpand
+            self.onBegin = onBegin
+            self.onUpdate = onUpdate
+            self.onEnd = onEnd
+            self.onCancel = onCancel
         }
 
         func attach(to view: MonitorView) {
@@ -511,44 +618,90 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
         func detach() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            wheelResetTask?.cancel()
-            wheelResetTask = nil
+            MainActor.assumeIsolated { cancelTracking(notify: true) }
         }
 
         @MainActor
-        func update(isEnabled: Bool, onExpand: @escaping @MainActor () -> Void) {
+        func update(isEnabled: Bool,
+                    onBegin: @escaping @MainActor () -> Void,
+                    onUpdate: @escaping @MainActor (CGFloat, CGFloat) -> Void,
+                    onEnd: @escaping @MainActor (PlayerGestureRelease) -> Void,
+                    onCancel: @escaping @MainActor () -> Void) {
             self.isEnabled = isEnabled
-            self.onExpand = onExpand
+            self.onBegin = onBegin
+            self.onUpdate = onUpdate
+            self.onEnd = onEnd
+            self.onCancel = onCancel
             if !isEnabled {
-                wheelResetTask?.cancel()
-                wheelResetTask = nil
-                tracker.cancel()
+                cancelTracking(notify: true)
             }
         }
 
         @MainActor
-        private func trigger() {
-            guard isEnabled else { return }
+        private func cancelTracking(notify: Bool) {
             wheelResetTask?.cancel()
             wheelResetTask = nil
+            let shouldNotify = didBeginTransition
             tracker.cancel()
-            onExpand()
+            rawDistance = 0
+            didBeginTransition = false
+            if notify, shouldNotify {
+                onCancel()
+            }
+        }
+
+        @MainActor
+        private func finishWheelGesture() {
+            wheelResetTask = nil
+            guard tracker.isTracking else { return }
+            let shouldNotify = didBeginTransition
+            let release = tracker.end(at: CACurrentMediaTime())
+            rawDistance = 0
+            didBeginTransition = false
+            if shouldNotify {
+                onEnd(release)
+            }
         }
 
         @MainActor
         private func scheduleWheelReset() {
             wheelResetTask?.cancel()
             wheelResetTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { return }
-                self?.wheelResetTask = nil
-                self?.tracker.cancel()
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled, let self else { return }
+                self.finishWheelGesture()
             }
         }
 
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
-            guard isEnabled, let view, let window = view.window, event.window === window else { return event }
+            guard !SearchOverlayScrollGate.isActive else {
+                wheelResetTask?.cancel()
+                wheelResetTask = nil
+                let shouldNotify = didBeginTransition
+                tracker.cancel()
+                rawDistance = 0
+                didBeginTransition = false
+                suppressMomentum = false
+                if shouldNotify { onCancel() }
+                return event
+            }
+            if !event.momentumPhase.isEmpty {
+                if suppressMomentum {
+                    if event.momentumPhase.contains(.ended) {
+                        suppressMomentum = false
+                    }
+                    return nil
+                }
+                return event
+            }
+            guard isEnabled, let view, let window = view.window, event.window === window else {
+                return event
+            }
+            let inside = MiniPlayerExpandScrollMonitor.isPointerInside(
+                view.convert(event.locationInWindow, from: nil),
+                bounds: view.bounds
+            )
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
 
@@ -556,39 +709,86 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
                 let phase = event.phase
                 guard !phase.isEmpty else { return event }
                 if phase.contains(.cancelled) {
-                    tracker.cancel()
+                    cancelTracking(notify: true)
                     return event
                 }
                 if phase.contains(.began) {
-                    tracker.begin(atTop: true)
+                    suppressMomentum = false
+                    wheelResetTask?.cancel()
+                    wheelResetTask = nil
+                    tracker.cancel()
+                    rawDistance = 0
+                    didBeginTransition = false
+                    if inside {
+                        tracker.begin(at: event.timestamp)
+                    }
+                    return event
                 }
                 guard tracker.isTracking else { return event }
                 if phase.contains(.ended) {
-                    let shouldExpand = tracker.end()
-                    if shouldExpand { trigger() }
+                    if didBeginTransition {
+                        let release = tracker.end(at: event.timestamp)
+                        rawDistance = 0
+                        didBeginTransition = false
+                        onEnd(release)
+                        return nil
+                    }
+                    tracker.cancel()
+                    rawDistance = 0
                     return event
                 }
                 guard abs(dy) >= abs(dx) else {
+                    let wasConsuming = didBeginTransition
+                    cancelTracking(notify: true)
+                    return wasConsuming ? nil : event
+                }
+                // Upward swipe: downward deltas are negative.
+                if dy >= 0 {
+                    if didBeginTransition {
+                        cancelTracking(notify: true)
+                        return nil
+                    }
                     tracker.cancel()
+                    rawDistance = 0
                     return event
                 }
-                // Opposite of the minimize pull: downward deltas are negative.
-                tracker.add(vertical: -dy)
+                rawDistance = max(0, rawDistance - dy)
+                let active = tracker.update(rawDistance: rawDistance, at: event.timestamp)
+                if active, !didBeginTransition {
+                    didBeginTransition = true
+                    onBegin()
+                }
+                if didBeginTransition {
+                    onUpdate(tracker.progress, tracker.velocity)
+                    suppressMomentum = true
+                    return nil
+                }
                 return event
             }
 
-            guard dy < 0, abs(dy) >= abs(dx) else {
-                tracker.cancel()
-                return event
-            }
-            if !tracker.isTracking { tracker.begin(atTop: true) }
-            tracker.add(vertical: PullToRefreshTracker.wheelStep)
-            if tracker.isTriggered {
-                trigger()
+            if !tracker.isTracking {
+                guard inside, dy < 0, abs(dy) >= abs(dx) else { return event }
+                tracker.begin(at: event.timestamp)
+                rawDistance = 0
+                didBeginTransition = false
             } else {
-                scheduleWheelReset()
+                guard dy < 0, abs(dy) >= abs(dx) else {
+                    cancelTracking(notify: true)
+                    return nil
+                }
             }
-            return event
+            rawDistance += PullToRefreshTracker.wheelStep
+            let active = tracker.update(rawDistance: rawDistance, at: event.timestamp)
+            if active {
+                if !didBeginTransition {
+                    didBeginTransition = true
+                    onBegin()
+                }
+                onUpdate(tracker.progress, tracker.velocity)
+                suppressMomentum = true
+            }
+            scheduleWheelReset()
+            return nil
         }
 
         deinit {
@@ -597,16 +797,29 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
     }
 }
 
-/// Watches vertical scroll gestures on the watch page while it is at the top.
-/// Continuing to scroll up past the top edge collapses the video into the mini
-/// player, matching the pull gesture used for Home refresh.
+/// Watches vertical scroll gestures on the watch page. A gesture that begins
+/// at the top and continues past it drives an interactive minimize of the
+/// video into the mini player. Eligibility (inside + at top) is latched at
+/// gesture start, and momentum never begins a new transition.
 struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
     let isEnabled: Bool
     let isAtTop: Bool
-    let onMinimize: @MainActor () -> Void
+    let topEntryTime: TimeInterval?
+    let onBegin: @MainActor (Bool) -> Void
+    let onUpdate: @MainActor (CGFloat, CGFloat) -> Void
+    let onEnd: @MainActor (PlayerGestureRelease) -> Void
+    let onCancel: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isEnabled: isEnabled, isAtTop: isAtTop, onMinimize: onMinimize)
+        Coordinator(
+            isEnabled: isEnabled,
+            isAtTop: isAtTop,
+            topEntryTime: topEntryTime,
+            onBegin: onBegin,
+            onUpdate: onUpdate,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
     }
 
     func makeNSView(context: Context) -> MonitorView {
@@ -616,7 +829,15 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
-        context.coordinator.update(isEnabled: isEnabled, isAtTop: isAtTop, onMinimize: onMinimize)
+        context.coordinator.update(
+            isEnabled: isEnabled,
+            isAtTop: isAtTop,
+            topEntryTime: topEntryTime,
+            onBegin: onBegin,
+            onUpdate: onUpdate,
+            onEnd: onEnd,
+            onCancel: onCancel
+        )
     }
 
     static func dismantleNSView(_ nsView: MonitorView, coordinator: Coordinator) {
@@ -630,16 +851,39 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
     final class Coordinator {
         var isEnabled: Bool
         var isAtTop: Bool
-        var onMinimize: @MainActor () -> Void
-        private var tracker = PullToRefreshTracker()
+        var topEntryTime: TimeInterval?
+        var onBegin: @MainActor (Bool) -> Void
+        var onUpdate: @MainActor (CGFloat, CGFloat) -> Void
+        var onEnd: @MainActor (PlayerGestureRelease) -> Void
+        var onCancel: @MainActor () -> Void
+
+        private var tracker = PlayerGestureTracker(
+            fullTravel: 160,
+            activationDistance: 4,
+            commitThreshold: 0.45
+        )
+        private var rawDistance: CGFloat = 0
+        private var eligible = false
+        private var didBeginTransition = false
+        private var pullRequiresConfirmation = false
+        private var wheelResetTask: Task<Void, Never>?
         private weak var view: MonitorView?
         private var monitor: Any?
-        private var wheelResetTask: Task<Void, Never>?
 
-        init(isEnabled: Bool, isAtTop: Bool, onMinimize: @escaping @MainActor () -> Void) {
+        init(isEnabled: Bool,
+             isAtTop: Bool,
+             topEntryTime: TimeInterval?,
+             onBegin: @escaping @MainActor (Bool) -> Void,
+             onUpdate: @escaping @MainActor (CGFloat, CGFloat) -> Void,
+             onEnd: @escaping @MainActor (PlayerGestureRelease) -> Void,
+             onCancel: @escaping @MainActor () -> Void) {
             self.isEnabled = isEnabled
             self.isAtTop = isAtTop
-            self.onMinimize = onMinimize
+            self.topEntryTime = topEntryTime
+            self.onBegin = onBegin
+            self.onUpdate = onUpdate
+            self.onEnd = onEnd
+            self.onCancel = onCancel
         }
 
         func attach(to view: MonitorView) {
@@ -653,47 +897,80 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
         func detach() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            wheelResetTask?.cancel()
-            wheelResetTask = nil
+            MainActor.assumeIsolated { cancelTracking(notify: true) }
         }
 
         @MainActor
-        func update(isEnabled: Bool, isAtTop: Bool, onMinimize: @escaping @MainActor () -> Void) {
+        func update(isEnabled: Bool,
+                    isAtTop: Bool,
+                    topEntryTime: TimeInterval?,
+                    onBegin: @escaping @MainActor (Bool) -> Void,
+                    onUpdate: @escaping @MainActor (CGFloat, CGFloat) -> Void,
+                    onEnd: @escaping @MainActor (PlayerGestureRelease) -> Void,
+                    onCancel: @escaping @MainActor () -> Void) {
             self.isEnabled = isEnabled
             self.isAtTop = isAtTop
-            self.onMinimize = onMinimize
+            self.topEntryTime = topEntryTime
+            self.onBegin = onBegin
+            self.onUpdate = onUpdate
+            self.onEnd = onEnd
+            self.onCancel = onCancel
             if !isEnabled {
-                wheelResetTask?.cancel()
-                wheelResetTask = nil
-                tracker.cancel()
+                cancelTracking(notify: true)
             }
         }
 
         @MainActor
-        private func trigger() {
-            guard isEnabled else { return }
+        private func cancelTracking(notify: Bool) {
             wheelResetTask?.cancel()
             wheelResetTask = nil
+            let shouldNotify = didBeginTransition
             tracker.cancel()
-            onMinimize()
+            rawDistance = 0
+            eligible = false
+            didBeginTransition = false
+            pullRequiresConfirmation = false
+            if notify, shouldNotify {
+                onCancel()
+            }
+        }
+
+        @MainActor
+        private func finishWheelGesture() {
+            wheelResetTask = nil
+            guard tracker.isTracking else { return }
+            let shouldNotify = didBeginTransition
+            let release = tracker.end(at: CACurrentMediaTime())
+            rawDistance = 0
+            eligible = false
+            didBeginTransition = false
+            pullRequiresConfirmation = false
+            if shouldNotify {
+                onEnd(release)
+            }
         }
 
         @MainActor
         private func scheduleWheelReset() {
             wheelResetTask?.cancel()
             wheelResetTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { return }
-                self?.wheelResetTask = nil
-                self?.tracker.cancel()
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled, let self else { return }
+                self.finishWheelGesture()
             }
         }
 
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
-            guard isEnabled, let view, let window = view.window, event.window === window else { return event }
-            let location = view.convert(event.locationInWindow, from: nil)
-            let inside = view.bounds.contains(location)
+            guard event.momentumPhase.isEmpty else { return event }
+            guard isEnabled, let view, let window = view.window, event.window === window else {
+                return event
+            }
+            guard !SearchOverlayScrollGate.isActive else {
+                cancelTracking(notify: true)
+                return event
+            }
+            let inside = view.bounds.contains(view.convert(event.locationInWindow, from: nil))
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
 
@@ -701,41 +978,92 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
                 let phase = event.phase
                 guard !phase.isEmpty else { return event }
                 if phase.contains(.cancelled) {
-                    tracker.cancel()
+                    cancelTracking(notify: true)
                     return event
                 }
                 if phase.contains(.began) {
-                    tracker.begin(atTop: inside && isAtTop)
-                }
-                guard tracker.isTracking else { return event }
-                guard inside, isAtTop else {
+                    wheelResetTask?.cancel()
+                    wheelResetTask = nil
                     tracker.cancel()
+                    rawDistance = 0
+                    didBeginTransition = false
+                    eligible = inside && isAtTop
+                    pullRequiresConfirmation = false
+                    if eligible {
+                        pullRequiresConfirmation = WatchPullTriggerPolicy.requiresConfirmation(
+                            topEntryTime: topEntryTime,
+                            now: CACurrentMediaTime()
+                        )
+                        tracker.begin(at: event.timestamp)
+                    }
                     return event
                 }
+                guard eligible, tracker.isTracking else { return event }
                 if phase.contains(.ended) {
-                    let shouldMinimize = tracker.end()
-                    if shouldMinimize { trigger() }
+                    if didBeginTransition {
+                        let release = tracker.end(at: event.timestamp)
+                        rawDistance = 0
+                        eligible = false
+                        didBeginTransition = false
+                        pullRequiresConfirmation = false
+                        onEnd(release)
+                    } else {
+                        tracker.cancel()
+                        rawDistance = 0
+                        eligible = false
+                        pullRequiresConfirmation = false
+                    }
                     return event
                 }
                 guard abs(dy) >= abs(dx) else {
-                    tracker.cancel()
+                    cancelTracking(notify: true)
                     return event
                 }
-                tracker.add(vertical: dy)
+                // If the gesture began at the top but the page scrolled away
+                // first, wait until it is back at the top before pulling the
+                // player out of the page.
+                if !didBeginTransition, !isAtTop {
+                    rawDistance = 0
+                    return event
+                }
+                rawDistance = max(0, rawDistance + dy)
+                let active = tracker.update(rawDistance: rawDistance, at: event.timestamp)
+                if active, !didBeginTransition {
+                    didBeginTransition = true
+                    onBegin(pullRequiresConfirmation)
+                }
+                if didBeginTransition {
+                    onUpdate(tracker.progress, tracker.velocity)
+                }
                 return event
             }
 
-            guard inside, isAtTop, dy > 0, abs(dy) >= abs(dx) else {
-                tracker.cancel()
-                return event
-            }
-            if !tracker.isTracking { tracker.begin(atTop: true) }
-            tracker.add(vertical: PullToRefreshTracker.wheelStep)
-            if tracker.isTriggered {
-                trigger()
+            if !tracker.isTracking {
+                guard inside, isAtTop, dy > 0, abs(dy) >= abs(dx) else { return event }
+                tracker.begin(at: event.timestamp)
+                rawDistance = 0
+                eligible = true
+                didBeginTransition = false
+                pullRequiresConfirmation = WatchPullTriggerPolicy.requiresConfirmation(
+                    topEntryTime: topEntryTime,
+                    now: CACurrentMediaTime()
+                )
             } else {
-                scheduleWheelReset()
+                guard inside, dy > 0, abs(dy) >= abs(dx) else {
+                    cancelTracking(notify: true)
+                    return event
+                }
             }
+            rawDistance += PullToRefreshTracker.wheelStep
+            let active = tracker.update(rawDistance: rawDistance, at: event.timestamp)
+            if active {
+                if !didBeginTransition {
+                    didBeginTransition = true
+                    onBegin(pullRequiresConfirmation)
+                }
+                onUpdate(tracker.progress, tracker.velocity)
+            }
+            scheduleWheelReset()
             return event
         }
 
@@ -854,6 +1182,12 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard isEnabled, let view, let window = view.window, event.window === window else { return event }
+            guard !SearchOverlayScrollGate.isActive else {
+                wheelResetTask?.cancel()
+                wheelResetTask = nil
+                cancelPull()
+                return event
+            }
             let location = view.convert(event.locationInWindow, from: nil)
             let inside = view.bounds.contains(location)
             let dx = event.scrollingDeltaX

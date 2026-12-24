@@ -51,29 +51,88 @@ struct SwifTubeCoreTests {
         #expect(SearchFilter(hd: true).encode() == "EgIgAQ==")
     }
 
-    // MARK: Minimal title-bar layout
+    @Test func singleInstanceLockRejectsSecondAcquirerUntilReleased() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftube-lock-tests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("instance.lock")
 
-    @Test func minimalTitleBarReclaimsTopBarHeight() {
-        var data = AppSettingsData()
-        #expect(!data.isMinimalTitleBar)
-        data.setMinimalTitleBar(true)
-        #expect(data.isMinimalTitleBar)
-        #expect(TopBarView.resolvedHeight(for: data) == 0)
-        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.minimalChromeAnchorHeight)
+        var first: SingleInstanceLock?
+        if case .acquired(let lock) = SingleInstanceLock.acquire(at: url) {
+            first = lock
+        } else {
+            Issue.record("Expected first lock acquisition to succeed")
+        }
+        #expect(first != nil)
+
+        if case .alreadyHeld = SingleInstanceLock.acquire(at: url) {
+            // expected: another holder owns the lock
+        } else {
+            Issue.record("Expected second lock acquisition to report alreadyHeld")
+        }
+
+        first = nil
+        if case .acquired(let reacquired) = SingleInstanceLock.acquire(at: url) {
+            _ = reacquired
+        } else {
+            Issue.record("Expected lock to be released after the holder went away")
+        }
+    }
+
+    @Test func tabScrollRangeNormalizesOffsetsAndDetectsReachability() {
+        let plain = TabScrollRange(documentHeight: 1200, viewportHeight: 600)
+        #expect(plain.minimumRawY == 0)
+        #expect(plain.maximumRawY == 600)
+        #expect(plain.maxOffset == 600)
+        #expect(plain.normalizedOffset(forRawY: 250) == 250)
+        #expect(plain.normalizedOffset(forRawY: -40) == 0)
+        #expect(plain.normalizedOffset(forRawY: 900) == 600)
+        #expect(plain.rawOffset(forNormalized: 250) == 250)
+        #expect(plain.rawOffset(forNormalized: 900) == 600)
+        #expect(plain.canReach(600))
+        #expect(!plain.canReach(900))
+        #expect(plain.isReached(250, rawY: 250.5))
+        #expect(!plain.isReached(250, rawY: 0))
+
+        let inset = TabScrollRange(documentHeight: 1200, viewportHeight: 600, topInset: 44, bottomInset: 20)
+        #expect(inset.minimumRawY == -44)
+        #expect(inset.maximumRawY == 620)
+        #expect(inset.maxOffset == 664)
+        #expect(inset.normalizedOffset(forRawY: -44) == 0)
+        #expect(inset.rawOffset(forNormalized: 0) == -44)
+        #expect(inset.rawOffset(forNormalized: 100) == 56)
+        #expect(inset.isReached(100, rawY: 56))
+
+        let short = TabScrollRange(documentHeight: 300, viewportHeight: 600)
+        #expect(short.maxOffset == 0)
+        #expect(short.rawOffset(forNormalized: 200) == 0)
+        #expect(short.canReach(0))
+        #expect(!short.canReach(200))
+    }
+
+    @Test func miniPlayerExpandScrollRequiresPointerInsideMiniPlayer() {
+        let bounds = NSRect(x: 0, y: 0, width: 360, height: 202.5)
+        #expect(MiniPlayerExpandScrollMonitor.isPointerInside(NSPoint(x: 180, y: 100), bounds: bounds))
+        #expect(MiniPlayerExpandScrollMonitor.isPointerInside(NSPoint(x: 0, y: 0), bounds: bounds))
+        #expect(!MiniPlayerExpandScrollMonitor.isPointerInside(NSPoint(x: -1, y: 100), bounds: bounds))
+        #expect(!MiniPlayerExpandScrollMonitor.isPointerInside(NSPoint(x: 361, y: 100), bounds: bounds))
+        #expect(!MiniPlayerExpandScrollMonitor.isPointerInside(NSPoint(x: 180, y: 203), bounds: bounds))
+    }
+
+    @Test @MainActor func singleInstanceGuardSkipsTestHosts() {
+        #expect(!SingleInstanceGuard.shouldEnforce)
+    }
+
+    // MARK: Minimal chrome layout
+
+    @Test func minimalChromeIsAlwaysUsed() {
+        #expect(!AppSettingsData().sidebarIconsOnly)
+        #expect(TopBarView.compactHeight == 36)
         #expect(TopBarView.minimalChromeAnchorHeight == 42)
-        #expect(HomeView.topPadding == TabStripVisibility.height + 8)
-        #expect(TopAreaHoverMonitor.hideDelay >= 0.2 && TopAreaHoverMonitor.hideDelay <= 0.6)
+        #expect(TopBarView.minimalContentTopInset == TabStripVisibility.height + TabStripVisibility.topPadding)
+        #expect(HomeView.topPadding == TabStripVisibility.height + TabStripVisibility.topPadding)
         #expect(HomeView.topPadding == 44)
-
-        data.compactTitleBarHeight = false
-        #expect(!data.isMinimalTitleBar)
-        #expect(TopBarView.resolvedHeight(for: data) == TopBarView.height)
-        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.height)
-
-        data = AppSettingsData()
-        data.compactTitleBarHeight = true
-        #expect(TopBarView.resolvedHeight(for: data) == TopBarView.compactHeight)
-        #expect(TopBarView.chromeAnchorHeight(for: data) == TopBarView.compactHeight)
+        #expect(TopAreaHoverMonitor.hideDelay >= 0.2 && TopAreaHoverMonitor.hideDelay <= 0.6)
     }
 
     // MARK: Sidebar navigation
@@ -100,12 +159,25 @@ struct SwifTubeCoreTests {
         reopened.toggle()
         #expect(reopened.visible)
         #expect(!reopened.autoCollapsed)
+        // A manual sidebar reveal on a watch page survives watch-to-watch
+        // navigation instead of being auto-collapsed again.
         reopened.move(from: .watch(videoID: "v1"), to: .watch(videoID: "v2"))
-        #expect(!reopened.visible)
-        #expect(reopened.autoCollapsed)
-        reopened.toggle()
-        reopened.move(from: .watch(videoID: "v2"), to: .home)
         #expect(reopened.visible)
+        #expect(!reopened.autoCollapsed)
+        reopened.toggle()
+        #expect(!reopened.visible)
+        reopened.move(from: .watch(videoID: "v2"), to: .home)
+        #expect(!reopened.visible)
+        #expect(!reopened.autoCollapsed)
+
+        var autoHidden = SidebarNavigationState(visible: true)
+        autoHidden.move(from: .home, to: .watch(videoID: "v1"))
+        autoHidden.move(from: .watch(videoID: "v1"), to: .watch(videoID: "v2"))
+        #expect(!autoHidden.visible)
+        #expect(autoHidden.autoCollapsed)
+        autoHidden.move(from: .watch(videoID: "v2"), to: .home)
+        #expect(autoHidden.visible)
+        #expect(!autoHidden.autoCollapsed)
     }
 
     // MARK: Watch sidebar responsive layout
@@ -118,6 +190,97 @@ struct SwifTubeCoreTests {
         #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1131, isTheater: true) == WatchSidebarLayout.compactWidth)
         #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1200, isTheater: false) == WatchSidebarLayout.regularWidth)
         #expect(WatchSidebarLayout.sidebarWidth(contentWidth: 1440, isTheater: true) == WatchSidebarLayout.theaterWidth)
+    }
+
+    @Test func watchWideLayoutSlidesColumnsBetweenNormalAndTheater() {
+        // Normal: player + details in the left column, Up Next sidebar on the right.
+        let normal = WatchWideLayoutMath.frames(
+            width: 1400,
+            sidebarWidth: 360,
+            playerHeight: 555.75,
+            detailsHeight: 500,
+            sidebarHeight: 630,
+            isTheater: false,
+            isFullScreenTheater: false
+        )
+        #expect(normal.player == CGRect(x: 14, y: 14, width: 988, height: 555.75))
+        #expect(normal.details == CGRect(x: 14, y: 587.75, width: 988, height: 500))
+        #expect(normal.sidebar == CGRect(x: 1026, y: 14, width: 360, height: 630))
+        #expect(normal.totalHeight == 14 + 555.75 + 18 + 500)
+        #expect(normal.background == .zero)
+
+        // Theater: full-width player above the details and Up Next columns.
+        let theater = WatchWideLayoutMath.frames(
+            width: 1400,
+            sidebarWidth: 370,
+            playerHeight: 787.5,
+            detailsHeight: 500,
+            sidebarHeight: 600,
+            isTheater: true,
+            isFullScreenTheater: false
+        )
+        #expect(theater.player == CGRect(x: 0, y: 0, width: 1400, height: 787.5))
+        #expect(theater.details == CGRect(x: 14, y: 809.5, width: 976, height: 500))
+        #expect(theater.sidebar == CGRect(x: 1016, y: 809.5, width: 370, height: 600))
+        #expect(theater.totalHeight == 809.5 + 600)
+        #expect(theater.background == CGRect(x: 0, y: 787.5, width: 1400, height: 622))
+        #expect(theater.details.minY > normal.details.minY)
+        #expect(theater.sidebar.minY > normal.sidebar.minY)
+
+        // Full-screen theater keeps the row backing covering the bottom inset.
+        let fullScreen = WatchWideLayoutMath.frames(
+            width: 1400,
+            sidebarWidth: 370,
+            playerHeight: 787.5,
+            detailsHeight: 500,
+            sidebarHeight: 600,
+            isTheater: true,
+            isFullScreenTheater: true
+        )
+        #expect(fullScreen.totalHeight == 809.5 + 600 + 40)
+        #expect(fullScreen.background == CGRect(x: 0, y: 787.5, width: 1400, height: 662))
+    }
+
+    @Test func theaterPagePointerOnlyCountsNonVideoPageArea() {
+        let page = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let video = CGRect(x: 0, y: 0, width: 1000, height: 562.5)
+        #expect(TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 700), pageBounds: page, videoFrame: video
+        ))
+        // Cursor in the video still lets the page fade to black.
+        #expect(!TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 200), pageBounds: page, videoFrame: video
+        ))
+        // Cursor outside the page/window does not hold the page awake.
+        #expect(!TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: -5, y: 700), pageBounds: page, videoFrame: video
+        ))
+        #expect(!TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 900), pageBounds: page, videoFrame: video
+        ))
+        // A scrolled/offscreen video frame only excludes its visible position.
+        let scrolledVideo = CGRect(x: 0, y: -400, width: 1000, height: 562.5)
+        #expect(!TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 100), pageBounds: page, videoFrame: scrolledVideo
+        ))
+        #expect(TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 300), pageBounds: page, videoFrame: scrolledVideo
+        ))
+        // Before a frame is measured, the whole page counts as page.
+        #expect(TheaterPagePointerPolicy.isOverPage(
+            point: CGPoint(x: 300, y: 100), pageBounds: page, videoFrame: .zero
+        ))
+    }
+
+    @Test func theaterPageFadeDarknessClampsAndHonorsActiveState() {
+        #expect(TheaterPageFadeTiming.opacity(isFaded: false, darkness: 1) == 0)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: false, darkness: 0.4) == 0)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 0.35) == 0.35)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 0) == 0)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 1) == 1)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: -0.2) == 0)
+        #expect(TheaterPageFadeTiming.opacity(isFaded: true, darkness: 1.8) == 1)
+        #expect(AppSettingsData().theaterFadeDarkness == 0.0)
     }
 
     // MARK: Shorts shelf metadata
@@ -175,11 +338,10 @@ struct SwifTubeCoreTests {
 
         // The watch page sidebar clears the floating minimal title bar.
         #expect(TopBarView.minimalContentTopInset == 44)
-        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: false, isFullScreenTheater: false, isNarrow: false) == 30)
-        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: true, isFullScreenTheater: false, isNarrow: false) == 44)
-        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: true, isFullScreenTheater: true, isNarrow: false) == 22)
-        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: true, isTheater: false, isFullScreenTheater: false, isNarrow: true) == 0)
-        #expect(WatchSidebarLayout.sidebarTopPadding(isMinimalTitleBar: false, isTheater: false, isFullScreenTheater: false, isNarrow: false) == 0)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: false, isFullScreenTheater: false, isNarrow: false) == 30)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: true, isFullScreenTheater: false, isNarrow: false) == 44)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: true, isFullScreenTheater: true, isNarrow: false) == 22)
+        #expect(WatchSidebarLayout.sidebarTopPadding(isTheater: false, isFullScreenTheater: false, isNarrow: true) == 0)
         #expect(AppWindowMetrics.minHeight == 360)
     }
 
@@ -238,15 +400,6 @@ struct SwifTubeCoreTests {
         #expect(try! JSONDecoder().decode(AppSettingsData.self, from: data).middleClickTabOpening == .background)
     }
 
-    @Test func pinchGestureTransitionsBetweenFullAndMiniPlayer() {
-        #expect(PlayerPinchGesture.wantsMiniPlayer(magnification: 0.85))
-        #expect(!PlayerPinchGesture.wantsMiniPlayer(magnification: 0.95))
-        #expect(!PlayerPinchGesture.wantsMiniPlayer(magnification: 1.0))
-        #expect(PlayerPinchGesture.wantsFullPlayer(magnification: 1.15))
-        #expect(!PlayerPinchGesture.wantsFullPlayer(magnification: 1.05))
-        #expect(!PlayerPinchGesture.wantsFullPlayer(magnification: 1.0))
-    }
-
     @Test func browserTabMiniPlayerLandingSkipsTrailingPlayerRoutes() {
         var tab = BrowserTab(path: [.home, .search(query: "swift"), .watch(videoID: "a"), .watch(videoID: "b")],
                              cachedTitle: "Watch B")
@@ -266,6 +419,40 @@ struct SwifTubeCoreTests {
         #expect(shortsTrail.miniPlayerLandingRoute == .home)
     }
 
+    @Test @MainActor func tabScrollMemoryKeepsOffsetsPerTabAndRoute() {
+        let memory = TabScrollMemory()
+        let tabA = UUID()
+        let tabB = UUID()
+        let aHome = TabScrollKey(tabID: tabA, route: .home)
+        let aChannel = TabScrollKey(tabID: tabA, route: .channel(channelID: "UC1"))
+        let bHome = TabScrollKey(tabID: tabB, route: .home)
+
+        #expect(memory.offset(for: aHome) == 0)
+        memory.setOffset(420.5, for: aHome)
+        memory.setOffset(118, for: aChannel)
+        memory.setOffset(75, for: bHome)
+        #expect(memory.offset(for: aHome) == 420.5)
+        #expect(memory.offset(for: aChannel) == 118)
+        #expect(memory.offset(for: bHome) == 75)
+
+        memory.setOffset(-30, for: aHome)
+        #expect(memory.offset(for: aHome) == 0)
+        memory.setOffset(.nan, for: aHome)
+        #expect(memory.offset(for: aHome) == 0)
+        memory.setOffset(90, for: aHome)
+
+        memory.removeTab(tabA)
+        #expect(memory.offset(for: aHome) == 0)
+        #expect(memory.offset(for: aChannel) == 0)
+        #expect(memory.offset(for: bHome) == 75)
+
+        memory.setOffset(200, for: aHome)
+        memory.setOffset(75, for: bHome)
+        memory.removeOffsets(for: .home)
+        #expect(memory.offset(for: aHome) == 0)
+        #expect(memory.offset(for: bHome) == 0)
+    }
+
     @Test func softVerticalScrollEdgesOnlyFadeAtOverflowingEdges() {
         #expect(SoftVerticalScrollEdges.state(contentOffsetY: 0, contentInsetTop: 0,
                                               contentSizeHeight: 900, containerHeight: 600) == .init(top: false, bottom: true))
@@ -280,36 +467,24 @@ struct SwifTubeCoreTests {
     }
 
     @Test func sidebarIconsOnlyNarrowsSidebar() {
-        var data = AppSettingsData()
-        #expect(SidebarLayout.width(for: data) == SidebarLayout.regularWidth)
-        data.setMinimalTitleBar(true)
+        let data = AppSettingsData()
         #expect(SidebarLayout.width(for: data) == SidebarLayout.minimalWidth)
-        data.sidebarIconsOnly = true
-        #expect(SidebarLayout.width(for: data) == SidebarLayout.iconsOnlyWidth)
+        var iconsOnly = data
+        iconsOnly.sidebarIconsOnly = true
+        #expect(SidebarLayout.width(for: iconsOnly) == SidebarLayout.iconsOnlyWidth)
         #expect(SidebarLayout.iconsOnlyWidth == 80)
         #expect(SidebarLayout.iconButtonSize == 40)
 
         // Icons-only rows center their icon column beneath the yellow traffic
-        // light in every titlebar mode (and under the custom full-screen one).
-        let regular = AppSettingsData()
-        #expect(AppWindowMetrics.trafficLightCenterX(for: regular, isWindowFullScreen: false) == 49)
-        #expect(SidebarLayout.iconsOnlyRowPadding(for: regular) == (19, 1))
-        var compact = AppSettingsData()
-        compact.compactTitleBarHeight = true
-        #expect(AppWindowMetrics.trafficLightCenterX(for: compact, isWindowFullScreen: false) == 41)
-        #expect(SidebarLayout.iconsOnlyRowPadding(for: compact) == (11, 9))
-        var minimal = AppSettingsData()
-        minimal.setMinimalTitleBar(true)
-        #expect(AppWindowMetrics.trafficLightCenterX(for: minimal, isWindowFullScreen: false) == 44)
-        #expect(SidebarLayout.iconsOnlyRowPadding(for: minimal) == (14, 6))
-        #expect(AppWindowMetrics.trafficLightCenterX(for: minimal, isWindowFullScreen: true) == 44)
-        #expect(SidebarLayout.iconsOnlyRowPadding(for: minimal, isWindowFullScreen: true) == (14, 6))
-        for settings in [regular, compact, minimal] {
-            let padding = SidebarLayout.iconsOnlyRowPadding(for: settings)
-            let rowCenter = padding.leading + SidebarLayout.iconsOnlyRowWidth / 2
-            #expect(rowCenter == AppWindowMetrics.trafficLightCenterX(for: settings, isWindowFullScreen: false))
-            #expect(padding.leading + padding.trailing == SidebarLayout.iconsOnlyHorizontalPadding * 2)
-        }
+        // light (and under the custom full-screen one).
+        #expect(AppWindowMetrics.trafficLightCenterX(isWindowFullScreen: false) == 44)
+        #expect(SidebarLayout.iconsOnlyRowPadding() == (14, 6))
+        #expect(AppWindowMetrics.trafficLightCenterX(isWindowFullScreen: true) == 44)
+        #expect(SidebarLayout.iconsOnlyRowPadding(isWindowFullScreen: true) == (14, 6))
+        let padding = SidebarLayout.iconsOnlyRowPadding()
+        let rowCenter = padding.leading + SidebarLayout.iconsOnlyRowWidth / 2
+        #expect(rowCenter == AppWindowMetrics.trafficLightCenterX(isWindowFullScreen: false))
+        #expect(padding.leading + padding.trailing == SidebarLayout.iconsOnlyHorizontalPadding * 2)
 
         #expect(SettingsSection.appearance.title == "Appearance")
         #expect(!SettingsSection.allCases.contains { $0.title == "Visual Settings" })
@@ -406,60 +581,35 @@ struct SwifTubeCoreTests {
 
         // Native full screen keeps traffic lights visible on Home and reveals
         // them on title-bar hover elsewhere.
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: true))
-        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true))
-        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: true))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: false, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: true))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: true))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false))
         #expect(!AppWindowMetrics.showsTrafficLightBackdrop(isDark: true, isTopAreaHovering: false))
         #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: true, isTopAreaHovering: true))
         #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: false, isTopAreaHovering: false))
         #expect(AppWindowMetrics.showsTrafficLightBackdrop(isDark: false, isTopAreaHovering: true))
         // Video pages collapse the sidebar: lights hide until top-band hover.
-        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: false, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
-        #expect(AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
-        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: true))
-        #expect(!AppWindowMetrics.showsTitleBarControls(isMinimalTitleBar: true, isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true, isSidebarVisible: false))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: false, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: false, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
+        #expect(AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: true, isHomePage: false, isSidebarVisible: false))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: false, isSidebarVisible: true))
+        #expect(!AppWindowMetrics.showsTitleBarControls(isWindowFullScreen: true, isTopAreaHovering: false, isHomePage: true, isSidebarVisible: false))
     }
 
-    @Test func tabStripHoverBandsFollowTitleBarHeight() {
-        var data = AppSettingsData()
-        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.height)
+    @Test func tabStripHoverBandsUseMinimalChrome() {
         #expect(
             TabStripVisibility.hoverRevealedBand(
-                restBand: TopBarView.hoverRestBand(for: data),
-                topBarHeight: TopBarView.resolvedHeight(for: data)
-            ) == TopBarView.height + TabStripVisibility.height
-        )
-
-        data.compactTitleBarHeight = true
-        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.compactHeight)
-        #expect(
-            TabStripVisibility.hoverRevealedBand(
-                restBand: TopBarView.hoverRestBand(for: data),
-                topBarHeight: TopBarView.resolvedHeight(for: data)
-            ) == TopBarView.compactHeight + TabStripVisibility.height
-        )
-
-        data.setMinimalTitleBar(true)
-        #expect(TopBarView.resolvedHeight(for: data) == 0)
-        #expect(TopBarView.hoverRestBand(for: data) == TopBarView.compactHeight)
-        #expect(
-            TabStripVisibility.hoverRevealedBand(
-                restBand: TopBarView.hoverRestBand(for: data),
-                topBarHeight: TopBarView.resolvedHeight(for: data)
+                restBand: TopBarView.compactHeight,
+                topBarHeight: 0
             ) == TabStripVisibility.height
         )
 
         // Tabs stay anchored near the traffic lights regardless of sidebar
         // width/visibility or full-screen mode.
-        for width in [SidebarLayout.iconsOnlyWidth, SidebarLayout.minimalWidth, SidebarLayout.regularWidth] {
+        for width in [SidebarLayout.iconsOnlyWidth, SidebarLayout.minimalWidth] {
             #expect(TabStripVisibility.leadingInset(sidebarWidth: width) == TabStripVisibility.trafficLightLeadingInset)
             #expect(TabStripVisibility.contentLeadingOffset(sidebarWidth: width) == TabStripVisibility.trafficLightLeadingInset + TabStripVisibility.horizontalPadding)
         }
@@ -3281,4 +3431,294 @@ final class ConcurrencyStubProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+@Suite("Player transition model")
+@MainActor
+struct PlayerTransitionModelTests {
+    private func expectRect(_ rect: CGRect, _ expected: CGRect, accuracy: CGFloat = 0.01) {
+        #expect(abs(rect.minX - expected.minX) <= accuracy)
+        #expect(abs(rect.minY - expected.minY) <= accuracy)
+        #expect(abs(rect.width - expected.width) <= accuracy)
+        #expect(abs(rect.height - expected.height) <= accuracy)
+    }
+
+    @Test func miniDockIsBottomTrailing16By9AndClamped() {
+        let stage = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let mini = PlayerStageGeometry.miniRect(in: stage)
+        expectRect(mini.rect, CGRect(x: 622, y: 479.5, width: 360, height: 202.5))
+        #expect(mini.corners == .uniform(13))
+        #expect(abs(mini.rect.width / mini.rect.height - 16.0 / 9.0) < 0.0001)
+
+        let narrowStage = CGRect(x: 0, y: 0, width: 300, height: 400)
+        let narrow = PlayerStageGeometry.miniRect(in: narrowStage)
+        expectRect(narrow.rect, CGRect(x: 18, y: 400 - 18 - 264 / (16.0 / 9.0), width: 264, height: 264 / (16.0 / 9.0)))
+        #expect(narrow.rect.maxX <= narrowStage.maxX - 18 + 0.01)
+
+        let tiny = PlayerStageGeometry.miniRect(in: CGRect(x: 0, y: 0, width: 20, height: 20))
+        #expect(tiny.rect.width == 0)
+        #expect(tiny.rect.height == 0)
+    }
+
+    @Test func interpolationMorphsRectAndPerCornerRadii() {
+        let source = PlayerSurfaceRect(rect: CGRect(x: 10, y: 20, width: 400, height: 225), corners: .uniform(14))
+        let target = PlayerSurfaceRect(rect: CGRect(x: 600, y: 500, width: 360, height: 202.5), corners: .theater(bottomRadius: 17))
+        let mid = PlayerStageGeometry.interpolate(source, target, progress: 0.5)
+        expectRect(mid.rect, CGRect(x: 305, y: 260, width: 380, height: 213.75))
+        #expect(abs(mid.corners.topLeading - 7) < 0.001)
+        #expect(abs(mid.corners.bottomLeading - 15.5) < 0.001)
+        #expect(abs(mid.corners.bottomTrailing - 15.5) < 0.001)
+
+        #expect(PlayerStageGeometry.interpolate(source, target, progress: -3).rect == source.rect)
+        let clamped = PlayerStageGeometry.interpolate(source, target, progress: 4)
+        #expect(clamped.rect == target.rect)
+        #expect(clamped.corners == target.corners)
+    }
+
+    @Test func peekAndClosePreviewGeometry() {
+        let stage = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let mini = PlayerStageGeometry.miniRect(in: stage)
+        #expect(PlayerStageGeometry.peekRect(from: mini, amount: 0).rect == mini.rect)
+
+        let peek = PlayerStageGeometry.peekRect(from: mini, amount: 1)
+        let expectedWidth = mini.rect.width * 1.06
+        let expectedHeight = mini.rect.height * 1.06
+        #expect(abs(peek.rect.width - expectedWidth) < 0.01)
+        #expect(abs(peek.rect.height - expectedHeight) < 0.01)
+        #expect(abs(peek.rect.maxX - mini.rect.maxX) < 0.01)
+        #expect(peek.rect.minY < mini.rect.minY)
+        #expect(peek.rect.maxY < mini.rect.maxY)
+        #expect(peek.rect.width / peek.rect.height > 1.77)
+
+        let close = PlayerStageGeometry.closeRect(from: mini, progress: 1)
+        #expect(abs(close.rect.width - mini.rect.width * 0.9) < 0.01)
+        #expect(abs(close.rect.height - mini.rect.height * 0.9) < 0.01)
+        #expect(abs(close.rect.maxX - mini.rect.maxX) < 0.01)
+        #expect(abs(close.rect.maxY - mini.rect.maxY) < 0.01)
+        #expect(PlayerStageGeometry.closeRect(from: mini, progress: 0).rect == mini.rect)
+    }
+
+    @Test func rubberProgressIsLinearThenCapped() {
+        #expect(PlayerStageGeometry.rubberProgress(distance: -10, fullTravel: 160) == 0)
+        #expect(PlayerStageGeometry.rubberProgress(distance: 0, fullTravel: 160) == 0)
+        #expect(abs(PlayerStageGeometry.rubberProgress(distance: 80, fullTravel: 160) - 0.5) < 0.0001)
+        #expect(PlayerStageGeometry.rubberProgress(distance: 160, fullTravel: 160) == 1)
+        let overscrolled = PlayerStageGeometry.rubberProgress(distance: 640, fullTravel: 160)
+        #expect(overscrolled > 1)
+        #expect(overscrolled <= PlayerStageGeometry.progressLimit)
+        #expect(PlayerStageGeometry.rubberProgress(distance: 100, fullTravel: 0) == 0)
+    }
+
+    @Test func offscreenPlayerUsesVisibleEdgeProxy() {
+        let stage = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let visible = CGRect(x: 100, y: 60, width: 400, height: 225)
+        #expect(PlayerStageGeometry.visibleAnchorRect(visible, in: stage) == visible)
+
+        let mostlyVisible = CGRect(x: 100, y: -100, width: 400, height: 225)
+        #expect(PlayerStageGeometry.visibleAnchorRect(mostlyVisible, in: stage) == mostlyVisible)
+
+        let above = CGRect(x: 100, y: -300, width: 400, height: 225)
+        let topProxy = PlayerStageGeometry.visibleAnchorRect(above, in: stage)
+        #expect(topProxy.minY == 14)
+        #expect(topProxy.minX >= 14)
+        #expect(abs(topProxy.width / topProxy.height - 16.0 / 9.0) < 0.001)
+        #expect(stage.contains(topProxy))
+
+        let below = CGRect(x: 100, y: 800, width: 400, height: 225)
+        let bottomProxy = PlayerStageGeometry.visibleAnchorRect(below, in: stage)
+        #expect(abs(bottomProxy.maxY - (stage.maxY - 14)) < 0.01)
+        #expect(stage.contains(bottomProxy))
+        #expect(abs(bottomProxy.width / bottomProxy.height - 16.0 / 9.0) < 0.001)
+    }
+
+    @Test func fallbackInlineAnchorFitsStageAndKeepsAspect() {
+        for stage in [CGRect(x: 0, y: 0, width: 1400, height: 900),
+                      CGRect(x: 0, y: 0, width: 800, height: 600),
+                      CGRect(x: 0, y: 0, width: 540, height: 360)] {
+            let anchor = PlayerStageGeometry.fallbackInlineRect(in: stage)
+            #expect(anchor.rect.width > 1)
+            #expect(anchor.rect.height > 1)
+            #expect(stage.contains(anchor.rect))
+            #expect(abs(anchor.rect.width / anchor.rect.height - 16.0 / 9.0) < 0.001)
+            #expect(anchor.corners == .uniform(PlayerStageGeometry.inlineCornerRadius))
+        }
+    }
+
+    @Test func cornerPathRespectsFrameAndFlip() {
+        let rect = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let radii = PlayerCornerRadii(topLeading: 0, topTrailing: 8, bottomLeading: 12, bottomTrailing: 20)
+        let path = radii.path(in: rect)
+        let flipped = radii.path(in: rect, verticallyFlipped: true)
+        #expect(path.boundingBoxOfPath.width == 120)
+        #expect(path.boundingBoxOfPath.height == 80)
+        #expect(flipped.boundingBoxOfPath.width == 120)
+        #expect(flipped.boundingBoxOfPath.height == 80)
+        #expect(radii.clamped(to: CGRect(x: 0, y: 0, width: 10, height: 6)).bottomTrailing == 3)
+        #expect(PlayerCornerRadii.zero.isZero)
+        #expect(PlayerCornerRadii.zero.path(in: rect).boundingBoxOfPath == rect)
+    }
+
+    @Test func springSolverConvergesWithVelocityContinuityAndStableSteps() {
+        var solver = PlayerSpringSolver(position: 0, velocity: 0, target: 1, spec: .programmaticMinimize)
+        var settled = false
+        var steps = 0
+        while !settled, steps < 300 {
+            settled = solver.advance(by: 1.0 / 120.0)
+            steps += 1
+        }
+        #expect(settled)
+        #expect(solver.position == 1)
+        #expect(solver.velocity == 0)
+        #expect(steps < 150)
+
+        var moving = PlayerSpringSolver(position: 0, velocity: 4, target: 1, spec: .programmaticRestore)
+        var still = PlayerSpringSolver(position: 0, velocity: 0, target: 1, spec: .programmaticRestore)
+        for _ in 0..<6 {
+            _ = moving.advance(by: 0.008)
+            _ = still.advance(by: 0.008)
+        }
+        #expect(moving.position > still.position)
+
+        var stable = PlayerSpringSolver(position: 0, velocity: 0, target: 1, spec: .programmaticRestore)
+        for dt in [0.001, 0.05, 0.0001, 0.2, 0.016, 0.5, 0.001, 0.5] {
+            _ = stable.advance(by: dt)
+            #expect(stable.position.isFinite)
+            #expect(stable.velocity.isFinite)
+        }
+        #expect(PlayerSpringSpec.cancel.response >= 0.25)
+        #expect(PlayerSpringSpec.programmaticMinimize.stiffness > 0)
+        #expect(PlayerSpringSpec.theater.stiffness > 0)
+        #expect(PlayerSpringSpec.theater.dampingFraction > 0.8)
+    }
+
+    @Test func gestureTrackerProjectsVelocityAndCommits() {
+        var tracker = PlayerGestureTracker(fullTravel: 160, activationDistance: 4, commitThreshold: 0.45, projectionHorizon: 0.14)
+        tracker.begin(at: 0)
+        let belowDeadZone = tracker.update(rawDistance: 2, at: 0.1)
+        #expect(!belowDeadZone)
+        #expect(tracker.progress > 0)
+        let firstPull = tracker.update(rawDistance: 40, at: 0.2)
+        #expect(firstPull)
+        #expect(tracker.isActive)
+        #expect(abs(tracker.progress - 0.25) < 0.0001)
+        let secondPull = tracker.update(rawDistance: 80, at: 0.3)
+        #expect(secondPull)
+        #expect(abs(tracker.velocity - 2.43125) < 0.01)
+        let flick = tracker.end(at: 0.3)
+        #expect(abs(flick.progress - 0.5) < 0.0001)
+        #expect(flick.projected > 0.7)
+        #expect(flick.shouldCommit)
+        #expect(!tracker.isTracking)
+
+        tracker.begin(at: 0)
+        let slowPull = tracker.update(rawDistance: 64, at: 0.1)
+        #expect(slowPull)
+        let slow = tracker.end(at: 0.1)
+        #expect(!slow.shouldCommit)
+        #expect(slow.velocity == 0)
+
+        tracker.begin(at: 0)
+        let stalePull = tracker.update(rawDistance: 32, at: 0.1)
+        #expect(stalePull)
+        let stale = tracker.end(at: 0.4)
+        #expect(stale.velocity == 0)
+        #expect(!stale.shouldCommit)
+
+        tracker.begin(at: 0)
+        let cancelPull = tracker.update(rawDistance: 10, at: 0.05)
+        #expect(cancelPull)
+        tracker.cancel()
+        let cancelled = tracker.end(at: 0.06)
+        #expect(!cancelled.shouldCommit)
+        #expect(cancelled.progress == 0)
+
+        tracker.begin(at: 0)
+        let overPull = tracker.update(rawDistance: 1600, at: 0.1)
+        #expect(overPull)
+        #expect(tracker.progress <= PlayerStageGeometry.progressLimit)
+        #expect(tracker.progress > 1)
+    }
+
+    @Test func playbackSpeedOptionsFormatAndStepCorrectly() {
+        #expect(PlaybackSpeed.options == [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5])
+        #expect(PlaybackSpeed.label(1) == "1×")
+        #expect(PlaybackSpeed.label(1.25) == "1.25×")
+        #expect(PlaybackSpeed.label(1.75) == "1.75×")
+        #expect(PlaybackSpeed.label(2) == "2×")
+        #expect(PlaybackSpeed.label(2.25) == "2.25×")
+        #expect(PlaybackSpeed.label(2.5) == "2.5×")
+        #expect(PlaybackSpeed.nearest(to: 2.2) == 2.25)
+        #expect(PlaybackSpeed.nearest(to: 0.1) == 0.25)
+        #expect(PlaybackSpeed.nearest(to: 9) == 2.5)
+    }
+
+    @Test func searchOverlayGateReferenceCountsOwners() {
+        let a = UUID()
+        let b = UUID()
+        #expect(!SearchOverlayScrollGate.isActive)
+        SearchOverlayScrollGate.setActive(true, id: a)
+        #expect(SearchOverlayScrollGate.isActive)
+        SearchOverlayScrollGate.setActive(true, id: b)
+        SearchOverlayScrollGate.setActive(false, id: a)
+        #expect(SearchOverlayScrollGate.isActive)
+        SearchOverlayScrollGate.setActive(false, id: b)
+        #expect(!SearchOverlayScrollGate.isActive)
+        SearchOverlayScrollGate.setActive(false, id: b)
+        #expect(!SearchOverlayScrollGate.isActive)
+    }
+
+    @Test func theaterPinchGestureDetectsZoomInAndOut() {
+        #expect(!TheaterPinchGesture.wantsTheater(magnification: 1.0))
+        #expect(!TheaterPinchGesture.wantsTheater(magnification: 1.1))
+        #expect(TheaterPinchGesture.wantsTheater(magnification: 1.12))
+        #expect(TheaterPinchGesture.wantsTheater(magnification: 1.2))
+        #expect(!TheaterPinchGesture.wantsExitTheater(magnification: 1.0))
+        #expect(!TheaterPinchGesture.wantsExitTheater(magnification: 0.9))
+        #expect(TheaterPinchGesture.wantsExitTheater(magnification: 0.88))
+        #expect(TheaterPinchGesture.wantsExitTheater(magnification: 0.8))
+    }
+
+    @Test func watchPullConfirmationRequiresSecondBumpWithinWindow() {
+        var gate = WatchPullConfirmationGate()
+        #expect(gate.armedUntil == nil)
+
+        // Idle top: a deliberate pull minimizes on the first try.
+        let idleFirst = gate.shouldMinimize(at: 5, requiresConfirmation: false, window: 3)
+        #expect(idleFirst)
+        #expect(gate.armedUntil == nil)
+
+        // Just reached top: first pull arms+bounces, second confirms.
+        let first = gate.shouldMinimize(at: 10, requiresConfirmation: true, window: 3)
+        #expect(!first)
+        #expect(gate.armedUntil == 13)
+        // Second pull confirms even after its own recent-top window passed.
+        let second = gate.shouldMinimize(at: 12.9, requiresConfirmation: false, window: 3)
+        #expect(second)
+        #expect(gate.armedUntil == nil)
+
+        // Expired arm: recent-top pull re-arms rather than confirming.
+        let expiredRecent = gate.shouldMinimize(at: 17, requiresConfirmation: true, window: 3)
+        #expect(!expiredRecent)
+        #expect(gate.armedUntil == 20)
+        // Expired arm + idle-top pull minimizes immediately and clears arm.
+        let idleAfterExpiry = gate.shouldMinimize(at: 21, requiresConfirmation: false, window: 3)
+        #expect(idleAfterExpiry)
+        #expect(gate.armedUntil == nil)
+
+        let rearmed = gate.shouldMinimize(at: 25, requiresConfirmation: true, window: 3)
+        #expect(!rearmed)
+        gate.cancel()
+        #expect(gate.armedUntil == nil)
+        let afterCancel = gate.shouldMinimize(at: 26, requiresConfirmation: true, window: 3)
+        #expect(!afterCancel)
+    }
+
+    @Test func watchPullTriggerPolicyOnlyGuardsRecentTopEntry() {
+        #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: nil, now: 100))
+        #expect(WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100))
+        #expect(WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.25))
+        #expect(WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.5))
+        #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 100.51))
+        #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 99.9))
+    }
 }
