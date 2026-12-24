@@ -5,7 +5,7 @@
 <h1 align="center">SwifTube</h1>
 
 <p align="center">
-  <strong>A native macOS YouTube client, written in Swift.</strong><br>
+  <strong>A native macOS YouTube client, written in Swift 6.</strong><br>
   AVFoundation playback, a Liquid Glass interface, browser-style tabs and a floating mini player — no Electron.
 </p>
 
