@@ -649,7 +649,9 @@ struct SaveToPlaylistSheet: View {
                             .padding(.bottom, 2)
                     }
 
-                    ForEach(app.library.playlists) { playlist in
+                    ForEach(app.library.playlists.filter {
+                        !(app.account.isSignedIn && $0.systemKey == "watch_later")
+                    }) { playlist in
                         let saved = playlist.items.contains { $0.id == video.id }
                         Button {
                             let added = app.library.toggleInPlaylist(playlist.id, video: video)

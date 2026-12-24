@@ -67,6 +67,58 @@ struct SidebarView: View {
             : 10
     }
 
+    private var watchLaterRoute: Route? {
+        AccountPlaylistShortcut.watchLaterRoute(
+            signedIn: app.account.isSignedIn,
+            localPlaylistID: app.library.watchLaterID
+        )
+    }
+
+    private var isWatchLaterSelected: Bool {
+        if app.route == watchLaterRoute { return true }
+        guard app.account.isSignedIn,
+              let local = app.library.watchLaterID else { return false }
+        return app.route == .localPlaylist(local)
+    }
+
+    private var favoritesRoute: Route? {
+        if app.account.isSignedIn,
+           let id = AccountPlaylistShortcut.favoritesID(in: app.account.cachedAccountPlaylists) {
+            return .remotePlaylist(playlistID: id)
+        }
+        return app.library.favoritesID.map { .localPlaylist($0) }
+    }
+
+    private func openFavorites() {
+        if app.account.isSignedIn,
+           app.account.cachedAccountPlaylists.isEmpty,
+           AccountPlaylistShortcut.favoritesID(in: app.account.cachedAccountPlaylists) == nil {
+            let localID = app.library.favoritesID
+            if let localID {
+                app.goRoot(.localPlaylist(localID))
+            }
+            Task { @MainActor in
+                await app.account.refreshAccountPlaylistsIfNeeded()
+                guard app.account.isSignedIn,
+                      let localID,
+                      app.route == .localPlaylist(localID),
+                      let remoteID = AccountPlaylistShortcut.favoritesID(in: app.account.cachedAccountPlaylists)
+                else { return }
+                app.goRoot(.remotePlaylist(playlistID: remoteID))
+            }
+            return
+        }
+        openFavoritesRoute()
+    }
+
+    private func openFavoritesRoute() {
+        if let id = AccountPlaylistShortcut.favoritesID(in: app.account.cachedAccountPlaylists) {
+            app.goRoot(.remotePlaylist(playlistID: id))
+        } else if let local = app.library.favoritesID {
+            app.goRoot(.localPlaylist(local))
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Sits beside the titlebar traffic lights, aligned with the Home
@@ -94,14 +146,14 @@ struct SidebarView: View {
                     SidebarRow(symbol: "list.bullet.rectangle", title: "Playlists", selected: app.route == .playlists, iconsOnly: iconsOnly) {
                         app.goRoot(.playlists)
                     }
-                    if let watchLater = app.library.watchLaterID {
-                        SidebarRow(symbol: "clock", title: "Watch later", selected: app.route == .localPlaylist(watchLater), iconsOnly: iconsOnly) {
-                            app.goRoot(.localPlaylist(watchLater))
+                    if let watchLater = watchLaterRoute {
+                        SidebarRow(symbol: "clock", title: "Watch later", selected: isWatchLaterSelected, iconsOnly: iconsOnly) {
+                            app.goRoot(watchLater)
                         }
                     }
-                    if let favorites = app.library.favoritesID {
-                        SidebarRow(symbol: "hand.thumbsup", title: "Favorites", selected: app.route == .localPlaylist(favorites), iconsOnly: iconsOnly) {
-                            app.goRoot(.localPlaylist(favorites))
+                    if let favorites = favoritesRoute {
+                        SidebarRow(symbol: "hand.thumbsup", title: "Favorites", selected: app.route == favorites, iconsOnly: iconsOnly) {
+                            openFavorites()
                         }
                     }
                     SidebarRow(symbol: "arrow.down.circle", title: "Downloads", selected: app.route == .downloads, iconsOnly: iconsOnly) {
@@ -161,6 +213,9 @@ struct SidebarView: View {
             }
         }
         .ignoresSafeArea()
+        .task(id: app.account.isSignedIn ? (app.account.accountKey ?? "account") : "guest") {
+            await app.account.refreshAccountPlaylistsIfNeeded()
+        }
     }
 }
 

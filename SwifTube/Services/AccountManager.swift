@@ -110,6 +110,9 @@ final class AccountManager {
     private(set) var isSyncing = false
     private(set) var isImportingHistory = false
     private(set) var lastSyncSummary: String?
+    /// Cached YouTube playlists for the signed-in account, used by sidebar
+    /// shortcuts (Watch later / Favorites) before the Playlists page opens.
+    private(set) var cachedAccountPlaylists: [PlaylistItem] = []
 
     /// Called after a sign-in completes or the active account changes.
     @ObservationIgnored var onAccountActivated: (() -> Void)?
@@ -118,6 +121,9 @@ final class AccountManager {
 
     @ObservationIgnored private var activeStored: StoredCredential?
     @ObservationIgnored private var savedStored: [StoredCredential] = []
+    @ObservationIgnored private var cachedAccountPlaylistsIdentity: String?
+    @ObservationIgnored private var accountPlaylistsTask: Task<[PlaylistItem]?, Never>?
+    @ObservationIgnored private var accountPlaylistsTaskIdentity: String?
     @ObservationIgnored private let credentials: AccountCredentialStore
     @ObservationIgnored private var signInTask: Task<Void, Never>?
     @ObservationIgnored private var signInAttempt = 0
@@ -214,6 +220,10 @@ final class AccountManager {
     private func publish() {
         account = activeStored?.account
         otherAccounts = savedStored.map(\.account)
+        if cachedAccountPlaylistsIdentity != activeIdentity {
+            cachedAccountPlaylists = []
+            cachedAccountPlaylistsIdentity = nil
+        }
     }
 
     // MARK: Sign-in
@@ -744,8 +754,43 @@ final class AccountManager {
 
     /// The signed-in account's playlists (own and saved), incl. Watch later and Liked.
     func myPlaylists() async throws -> [PlaylistItem] {
+        let identity = activeIdentity
         let response = try await authorizedCall("browse", body: ["browseId": "FEplaylist_aggregation"])
-        return AccountParsing.parseAccountPlaylists(response)
+        let playlists = AccountParsing.parseAccountPlaylists(response)
+        if let identity, activeIdentity == identity {
+            cachedAccountPlaylists = playlists
+            cachedAccountPlaylistsIdentity = identity
+        }
+        return playlists
+    }
+
+    /// Loads the account's playlists once per signed-in identity for sidebar
+    /// shortcuts. Concurrent callers share one request; network errors keep
+    /// the local shortcuts as a fallback.
+    func refreshAccountPlaylistsIfNeeded() async {
+        guard isSignedIn, let identity = activeIdentity else {
+            cachedAccountPlaylists = []
+            cachedAccountPlaylistsIdentity = nil
+            accountPlaylistsTask = nil
+            accountPlaylistsTaskIdentity = nil
+            return
+        }
+        if cachedAccountPlaylistsIdentity == identity { return }
+        if let task = accountPlaylistsTask, accountPlaylistsTaskIdentity == identity {
+            _ = await task.value
+            return
+        }
+        let task = Task<[PlaylistItem]?, Never> { [weak self] in
+            guard let self else { return nil }
+            return try? await self.myPlaylists()
+        }
+        accountPlaylistsTask = task
+        accountPlaylistsTaskIdentity = identity
+        _ = await task.value
+        if accountPlaylistsTaskIdentity == identity {
+            accountPlaylistsTask = nil
+            accountPlaylistsTaskIdentity = nil
+        }
     }
 
     /// A playlist as the signed-in account sees it (works for private/unlisted ones).

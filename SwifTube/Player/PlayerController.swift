@@ -113,6 +113,20 @@ final class PlayerController {
     @ObservationIgnored private var servicesTask: Task<Void, Never>?
     @ObservationIgnored private var captionTask: Task<Void, Never>?
     @ObservationIgnored private var skipToastTask: Task<Void, Never>?
+    @ObservationIgnored private var stallWatchTask: Task<Void, Never>?
+    @ObservationIgnored private let displaySleepPrevention = DisplaySleepPrevention()
+    @ObservationIgnored private var stallDetector = StreamStallDetector()
+    @ObservationIgnored private var recoveryPhase: StreamRecoveryPhase = .idle
+    @ObservationIgnored private var recoveryAttempts = 0
+    @ObservationIgnored private var recoveryShouldPlay = false
+    @ObservationIgnored private var recoverySeekTarget: Double?
+    @ObservationIgnored private var recoveryItemDeadline: Date?
+    @ObservationIgnored private var wakeStallWindowEnd = Date.distantPast
+    @ObservationIgnored private var activeItemWasReady = false
+    @ObservationIgnored private var playbackIntent = false {
+        didSet { displaySleepPrevention.setPreventing(playbackIntent) }
+    }
+    @ObservationIgnored private var workspaceWakeObserver: NSObjectProtocol?
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var activePiPController: AVPictureInPictureController?
     @ObservationIgnored private var pipDelegate: PiPDelegate?
@@ -307,7 +321,21 @@ final class PlayerController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isPlaying = status == .playing
-                self.isBuffering = status == .waitingToPlayAtSpecifiedRate
+                self.isBuffering = status == .waitingToPlayAtSpecifiedRate || self.recoveryPhase != .idle
+                if status == .playing {
+                    self.playbackIntent = true
+                } else if status == .paused,
+                          PlaybackIntentPolicy.shouldClearExternalPause(
+                              recoveryIdle: self.recoveryPhase == .idle,
+                              pendingAutoplayAfterSeek: self.pendingAutoplayAfterSeek,
+                              isApplyingPendingSeek: self.isApplyingPendingSeek,
+                              hasPendingSeek: self.pendingSeek != nil,
+                              itemReady: self.player.currentItem?.status == .readyToPlay
+                          ) {
+                    self.playbackIntent = false
+                    self.isBuffering = false
+                    self.stallDetector.reset()
+                }
                 self.updateNowPlaying()
                 if status == .paused { self.persistProgress(force: true) }
                 if status == .playing || status == .paused, self.settings.data.historyEnabled, let id = self.videoID {
@@ -331,6 +359,12 @@ final class PlayerController {
                 guard let self, let item, item === self.player.currentItem else { return }
                 self.handlePlaybackEnded()
             }
+        }
+
+        workspaceWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleSystemWake() }
         }
     }
 
@@ -389,7 +423,8 @@ final class PlayerController {
 
     // MARK: - Loading
 
-    func load(videoID: String, playlistID: String?, mode: PlaybackMode = .watch, startAt: Double? = nil) {
+    func load(videoID: String, playlistID: String?, mode: PlaybackMode = .watch,
+              startAt: Double? = nil, forceStreamRefresh: Bool = false) {
         if self.videoID == videoID, mode == self.mode, phase == .ready, startAt == nil {
             // Re-opening the same video keeps it playing inline; if it was floating
             // in Picture in Picture, dock it again without restarting playback.
@@ -412,12 +447,23 @@ final class PlayerController {
         servicesTask?.cancel()
         captionTask?.cancel()
         skipToastTask?.cancel()
+        stallWatchTask?.cancel()
+        stallWatchTask = nil
         autoPiPTask?.cancel()
         autoPiPTask = nil
         spacePiPTask?.cancel()
         spacePiPTask = nil
         dockPiPTask?.cancel()
         dockPiPTask = nil
+        stallDetector.reset()
+        recoveryPhase = .idle
+        recoveryAttempts = 0
+        recoveryShouldPlay = false
+        recoverySeekTarget = nil
+        recoveryItemDeadline = nil
+        wakeStallWindowEnd = .distantPast
+        activeItemWasReady = false
+        playbackIntent = false
 
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -501,7 +547,7 @@ final class PlayerController {
                 let ytDlp = YtDlpLocator.locate(custom: settings.data.ytDlpPath)
                 let info = try await StreamResolver.shared.resolve(
                     videoID: videoID, auth: auth, ytDlpPath: ytDlp,
-                    preferHDR: settings.data.preferHDR
+                    preferHDR: settings.data.preferHDR, forceRefresh: forceStreamRefresh
                 )
                 guard !Task.isCancelled, self.loadToken == token else { return }
                 self.installStream(info, token: token)
@@ -615,6 +661,7 @@ final class PlayerController {
                 guard let self, self.loadToken == token, item === self.player.currentItem else { return }
                 switch status {
                 case .readyToPlay:
+                    self.activeItemWasReady = true
                     self.phase = .ready
                     self.updateDurationFromItem()
                     if self.captionsEnabled, self.selectedCaptionID == nil,
@@ -623,7 +670,7 @@ final class PlayerController {
                     }
                     self.resumePlaybackIfNeeded(for: item)
                 case .failed:
-                    self.fail(error?.localizedDescription ?? "Playback failed.")
+                    self.handleItemFailure(error)
                 default:
                     break
                 }
@@ -658,6 +705,7 @@ final class PlayerController {
                         self.playImmediately()
                     } else {
                         self.isPlaying = false
+                        self.finishRecoveryAfterItemReady(playing: false)
                     }
                 }
             }
@@ -669,6 +717,7 @@ final class PlayerController {
                 playImmediately()
             } else {
                 isPlaying = false
+                finishRecoveryAfterItemReady(playing: false)
             }
         }
     }
@@ -676,6 +725,8 @@ final class PlayerController {
     private func replaceItem(with prepared: PreparedItem, token: Int) {
         readySeekGeneration &+= 1
         isApplyingPendingSeek = false
+        activeItemWasReady = false
+        stallDetector.reset()
         playlistLoader = prepared.loader
         itemStatusObservation?.invalidate()
         itemStatusObservation = observeStatus(of: prepared.item, token: token)
@@ -701,6 +752,7 @@ final class PlayerController {
             currentTime = max(0, target)
         }
         pendingAutoplayAfterSeek = true
+        playbackIntent = true
         player.pause()
         replaceItem(with: prepared, token: token)
 
@@ -712,6 +764,7 @@ final class PlayerController {
         }
         updateNowPlaying()
         startAuxiliaryRequests(videoID: info.videoID, token: token)
+        startStallWatch(token: token)
     }
 
     private func startAuxiliaryRequests(videoID: String, token: Int) {
@@ -761,24 +814,49 @@ final class PlayerController {
         errorMessage = message
         isBuffering = false
         isPlaying = false
+        playbackIntent = false
         pendingSeek = nil
         pendingAutoplayAfterSeek = false
         isApplyingPendingSeek = false
         readySeekGeneration &+= 1
+        stallWatchTask?.cancel()
+        stallWatchTask = nil
+        stallDetector.reset()
+        recoveryPhase = .idle
+        recoveryShouldPlay = false
+        recoverySeekTarget = nil
+        recoveryItemDeadline = nil
     }
 
     func retry() {
         guard let videoID else { return }
         let resume = currentTime > 1 ? currentTime : nil
-        load(videoID: videoID, playlistID: playlistID, mode: mode, startAt: resume)
+        load(videoID: videoID, playlistID: playlistID, mode: mode, startAt: resume,
+             forceStreamRefresh: true)
     }
 
     // MARK: - Playback controls
 
     func play() {
         guard player.currentItem != nil else { return }
+        if recoveryPhase != .idle {
+            playbackIntent = true
+            recoveryShouldPlay = true
+            if recoveryPhase == .awaitingItem {
+                pendingAutoplayAfterSeek = true
+                if let item = player.currentItem, item.status == .readyToPlay,
+                   pendingSeek == nil, !isApplyingPendingSeek {
+                    playImmediately()
+                    return
+                }
+            }
+            isBuffering = true
+            updateNowPlaying()
+            return
+        }
         if player.currentItem?.status != .readyToPlay || pendingSeek != nil || isApplyingPendingSeek {
             pendingAutoplayAfterSeek = true
+            playbackIntent = true
             isPlaying = true
             updateNowPlaying()
             return
@@ -791,21 +869,37 @@ final class PlayerController {
     }
 
     private func playImmediately() {
+        playbackIntent = true
         player.playImmediately(atRate: Float(speed))
         isPlaying = true
+        finishRecoveryAfterItemReady(playing: true)
         updateNowPlaying()
     }
 
     func pause() {
+        playbackIntent = false
+        recoveryShouldPlay = false
         pendingAutoplayAfterSeek = false
+        recoveryItemDeadline = nil
+        if recoveryPhase == .resolving {
+            resolveTask?.cancel()
+            recoveryPhase = .idle
+            recoverySeekTarget = nil
+            stallDetector.reset()
+        } else if recoveryPhase == .awaitingItem {
+            recoveryPhase = .idle
+            recoverySeekTarget = nil
+            stallDetector.reset()
+        }
         player.pause()
         isPlaying = false
+        isBuffering = false
         persistProgress(force: true)
         updateNowPlaying()
     }
 
     func togglePlayPause() {
-        if isPlaying || pendingAutoplayAfterSeek
+        if playbackIntent || isPlaying || pendingAutoplayAfterSeek
             || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
             pause()
         } else {
@@ -819,7 +913,21 @@ final class PlayerController {
         let clamped = min(max(0, target), upper)
         activeSkipToast = nil
         let shouldPlay = playAfter
-            ?? (isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate || pendingAutoplayAfterSeek)
+            ?? (playbackIntent || isPlaying
+                || player.timeControlStatus == .waitingToPlayAtSpecifiedRate || pendingAutoplayAfterSeek)
+        playbackIntent = shouldPlay
+        stallDetector.reset()
+
+        if recoveryPhase == .resolving {
+            recoverySeekTarget = clamped
+            recoveryShouldPlay = shouldPlay
+            currentTime = clamped
+            updateNowPlaying()
+            return
+        }
+        if recoveryPhase == .awaitingItem {
+            recoveryShouldPlay = shouldPlay
+        }
 
         // Before the replacement item is ready, remember the target instead of
         // issuing a seek AVPlayer may drop (or that would run before ready).
@@ -851,6 +959,9 @@ final class PlayerController {
                 self.pendingAutoplayAfterSeek = false
                 if playAfter {
                     self.playImmediately()
+                } else {
+                    self.isPlaying = false
+                    self.finishRecoveryAfterItemReady(playing: false)
                 }
             }
         }
@@ -894,6 +1005,10 @@ final class PlayerController {
     }
 
     func setQuality(_ variant: VideoVariant?) {
+        guard recoveryPhase == .idle else {
+            onToast?("Refreshing stream…")
+            return
+        }
         guard let info = streamInfo else {
             onToast?("Quality unavailable")
             return
@@ -929,12 +1044,14 @@ final class PlayerController {
             return
         }
         let resume = pendingSeek ?? currentTime
-        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let shouldPlay = playbackIntent || isPlaying
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             || pendingAutoplayAfterSeek
         let token = loadToken
         isUsingDefaultQuality = false
         pendingSeek = resume
         pendingAutoplayAfterSeek = shouldPlay
+        playbackIntent = shouldPlay
         player.pause()
         if !shouldPlay { isPlaying = false }
         replaceItem(with: prepared, token: token)
@@ -946,17 +1063,19 @@ final class PlayerController {
     /// the user toggles HDR playback in Settings. Explicit quality picks stay
     /// put until the user changes them.
     func refreshHDRPlaybackMode() {
-        guard phase == .ready, let info = streamInfo else { return }
+        guard recoveryPhase == .idle, phase == .ready, let info = streamInfo else { return }
         if selectedVariantID != nil, !isUsingDefaultQuality { return }
         guard let prepared = prepareItem(for: info, manual: nil,
                                          respectDefaultQuality: isUsingDefaultQuality) else { return }
         if prepared.selectedVariantID == selectedVariantID, prepared.isHDR == isHDRPlaybackActive { return }
         let resume = pendingSeek ?? currentTime
-        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let shouldPlay = playbackIntent || isPlaying
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             || pendingAutoplayAfterSeek
         let token = loadToken
         pendingSeek = resume
         pendingAutoplayAfterSeek = shouldPlay
+        playbackIntent = shouldPlay
         player.pause()
         if !shouldPlay { isPlaying = false }
         replaceItem(with: prepared, token: token)
@@ -1026,7 +1145,8 @@ final class PlayerController {
     func skipSegment(_ segment: SponsorSegment, report: Bool = true) {
         skipHandledIDs.insert(segment.id)
         skipIgnoredIDs.remove(segment.id)
-        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let shouldPlay = playbackIntent || isPlaying
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if report, settings.data.sponsorBlockNotify {
             SponsorBlockService.reportViewed(server: settings.data.sponsorBlockServer, uuid: segment.uuid)
             showSkipToast(SponsorSkipToast(kind: .skipped, segment: segment, message: "Skipped \(segment.categoryName.lowercased())"))
@@ -1045,7 +1165,8 @@ final class PlayerController {
         skipIgnoredIDs.insert(segment.id)
         skipHandledIDs.remove(segment.id)
         activeSkipToast = nil
-        let shouldPlay = isPlaying || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let shouldPlay = playbackIntent || isPlaying
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         seek(to: segment.start + 0.1, playAfter: shouldPlay)
     }
 
@@ -1168,6 +1289,7 @@ final class PlayerController {
 
     private func handlePlaybackEnded() {
         isPlaying = false
+        playbackIntent = false
         currentTime = duration
         persistProgress(force: true)
         if isLooping || mode == .short {
@@ -1177,6 +1299,218 @@ final class PlayerController {
             updateNowPlaying()
             onAutoplayEnd?()
         }
+    }
+
+    // MARK: - Stale stream recovery
+
+    /// Polls playback independently of AVPlayer's time observer, which can
+    /// stop firing while a waiting item never makes progress.
+    private func startStallWatch(token: Int) {
+        stallWatchTask?.cancel()
+        stallDetector.reset()
+        stallWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.loadToken == token else { return }
+                self.evaluateStallWatchdog()
+            }
+        }
+    }
+
+    /// A Mac waking from sleep often finds an expired HLS URL stranded in
+    /// `waitingToPlayAtSpecifiedRate`. Restart the watch with a short timeout
+    /// so a stale stream is refreshed in seconds rather than buffering forever.
+    private func handleSystemWake() {
+        guard phase == .ready, videoID != nil, player.currentItem != nil else { return }
+        let status = player.timeControlStatus
+        isPlaying = status == .playing
+        if recoveryPhase == .idle {
+            isBuffering = status == .waitingToPlayAtSpecifiedRate
+        }
+        wakeStallWindowEnd = Date().addingTimeInterval(StreamRecoveryPolicy.wakeWindow)
+        stallDetector.reset()
+        if let item = player.currentItem, item.status == .failed {
+            handleItemFailure(item.error)
+            return
+        }
+        guard recoveryPhase == .idle, playbackIntent else { return }
+        startStallWatch(token: loadToken)
+    }
+
+    private func evaluateStallWatchdog(now: Date = Date()) {
+        if recoveryPhase == .awaitingItem {
+            if let deadline = recoveryItemDeadline, now >= deadline {
+                player.pause()
+                fail("The refreshed video stream timed out. Try again.")
+            }
+            return
+        }
+        guard phase == .ready, recoveryPhase == .idle, let item = player.currentItem,
+              streamInfo != nil, videoID != nil else { return }
+        if item.status == .failed {
+            handleItemFailure(item.error)
+            return
+        }
+        guard item.status == .readyToPlay, pendingSeek == nil,
+              !isApplyingPendingSeek, !pendingAutoplayAfterSeek else {
+            stallDetector.reset()
+            return
+        }
+        let rawTime = player.currentTime().seconds
+        let playbackTime = rawTime.isFinite ? max(0, rawTime) : currentTime
+        let timeout = StreamRecoveryPolicy.timeout(now: now, wakeWindowEndsAt: wakeStallWindowEnd)
+        let update = stallDetector.update(playbackTime: playbackTime, wantsPlayback: playbackIntent,
+                                          now: now, timeout: timeout)
+        switch update {
+        case .progressing(let healthyDuration):
+            if recoveryAttempts > 0,
+               healthyDuration >= StreamRecoveryPolicy.healthyPlaybackDuration {
+                recoveryAttempts = 0
+            }
+        case .timedOut:
+            recoverFromStaleStream()
+        case .idle, .stalled:
+            break
+        }
+    }
+
+    private func handleItemFailure(_ error: Error?) {
+        let message = error?.localizedDescription ?? "Playback failed."
+        switch recoveryPhase {
+        case .resolving:
+            return
+        case .awaitingItem:
+            fail(message)
+        case .idle:
+            guard activeItemWasReady, streamInfo != nil else {
+                fail(message)
+                return
+            }
+            guard StreamRecoveryPolicy.canStartRefreshCycle(completedCycles: recoveryAttempts) else {
+                fail("The video stream expired and could not be refreshed. Try again.")
+                return
+            }
+            recoverFromStaleStream()
+        }
+    }
+
+    /// Re-resolves the video through the network (bypassing the stream cache),
+    /// rebuilds the player item at the saved position, and resumes in the same
+    /// play/pause state and quality selection.
+    private func recoverFromStaleStream() {
+        guard phase == .ready, recoveryPhase == .idle, let videoID,
+              let oldInfo = streamInfo else { return }
+        guard StreamRecoveryPolicy.canStartRefreshCycle(completedCycles: recoveryAttempts) else {
+            fail("The video stream expired and could not be refreshed. Try again.")
+            return
+        }
+        recoveryAttempts += 1
+        let oldVariant = selectedVariantID.flatMap { id in
+            oldInfo.variants.first { $0.url == id }
+        }
+        let token = loadToken
+        let shouldPlay = playbackIntent
+        recoveryShouldPlay = shouldPlay
+        recoverySeekTarget = nil
+        recoveryItemDeadline = nil
+        recoveryPhase = .resolving
+        stallDetector.reset()
+        playbackIntent = shouldPlay
+        isBuffering = true
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+
+        resolveTask?.cancel()
+        resolveTask = Task { [weak self] in
+            guard let self else { return }
+            var lastError: Error?
+            for attempt in 0..<StreamRecoveryPolicy.maxResolutionAttempts {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .seconds(StreamRecoveryPolicy.resolutionRetryDelay))
+                    guard !Task.isCancelled, self.loadToken == token,
+                          self.recoveryPhase == .resolving else { return }
+                }
+                do {
+                    let auth = await AccountManager.shared.playbackAuth()
+                    let ytDlp = YtDlpLocator.locate(custom: self.settings.data.ytDlpPath)
+                    let info = try await StreamResolver.shared.resolve(
+                        videoID: videoID, auth: auth, ytDlpPath: ytDlp,
+                        preferHDR: self.settings.data.preferHDR, forceRefresh: true
+                    )
+                    guard !Task.isCancelled, self.loadToken == token,
+                          self.recoveryPhase == .resolving else { return }
+                    self.installRecoveredStream(info, previousManualVariant: oldVariant, token: token)
+                    return
+                } catch {
+                    lastError = error
+                    guard !Task.isCancelled, self.loadToken == token,
+                          self.recoveryPhase == .resolving else { return }
+                }
+            }
+            guard !Task.isCancelled, self.loadToken == token,
+                  self.recoveryPhase == .resolving else { return }
+            let detail = lastError?.localizedDescription
+            let message = detail.map { "The video stream expired and could not be refreshed. \($0)" }
+                ?? "The video stream expired and could not be refreshed. Check your connection and try again."
+            self.fail(message)
+        }
+    }
+
+    private func installRecoveredStream(_ info: StreamInfo,
+                                        previousManualVariant: VideoVariant?,
+                                        token: Int) {
+        guard loadToken == token, recoveryPhase == .resolving,
+              videoID == info.videoID else {
+            if loadToken == token, recoveryPhase == .resolving {
+                fail("The refreshed video stream did not match this video. Try again.")
+            }
+            return
+        }
+        let resume = max(0, recoverySeekTarget ?? pendingSeek ?? currentTime)
+        let shouldPlay = recoveryShouldPlay
+        let usesDefaultQuality = isUsingDefaultQuality
+        let manual = usesDefaultQuality
+            ? nil
+            : StreamResolver.matchingVariant(for: previousManualVariant, in: info.variants)
+        let prepared = prepareItem(for: info, manual: manual,
+                                   respectDefaultQuality: usesDefaultQuality && manual == nil)
+            ?? prepareItem(for: info, manual: nil, respectDefaultQuality: false)
+        guard let prepared else {
+            fail("The refreshed video stream could not be played. Try again.")
+            return
+        }
+        streamInfo = info
+        captionTracks = info.captions
+        isUsingDefaultQuality = usesDefaultQuality && manual == nil
+            && prepared.selectedVariantID != nil
+        pendingSeek = resume
+        pendingAutoplayAfterSeek = shouldPlay
+        playbackIntent = shouldPlay
+        currentTime = resume
+        loadedTime = 0
+        errorMessage = nil
+        recoveryPhase = .awaitingItem
+        recoverySeekTarget = nil
+        recoveryShouldPlay = shouldPlay
+        recoveryItemDeadline = Date().addingTimeInterval(StreamRecoveryPolicy.itemReadyTimeout)
+        if !shouldPlay { isPlaying = false }
+        isBuffering = shouldPlay
+        replaceItem(with: prepared, token: token)
+        phase = .ready
+        updateNowPlaying()
+        startStallWatch(token: token)
+    }
+
+    private func finishRecoveryAfterItemReady(playing: Bool) {
+        guard recoveryPhase == .awaitingItem else { return }
+        recoveryPhase = .idle
+        recoverySeekTarget = nil
+        recoveryShouldPlay = false
+        recoveryItemDeadline = nil
+        if !playing { isPlaying = false }
+        isBuffering = playing && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        stallDetector.reset()
     }
 
     // MARK: - History & Now Playing
@@ -1640,7 +1974,10 @@ final class PlayerController {
         spacePiPTask = nil
         dockPiPTask?.cancel()
         dockPiPTask = nil
+        stallWatchTask?.cancel()
+        stallWatchTask = nil
         stop()
+        displaySleepPrevention.setPreventing(false)
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -1652,6 +1989,10 @@ final class PlayerController {
         if let hdrEligibilityObserver {
             NotificationCenter.default.removeObserver(hdrEligibilityObserver)
             self.hdrEligibilityObserver = nil
+        }
+        if let workspaceWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceWakeObserver)
+            self.workspaceWakeObserver = nil
         }
         timeControlObservation?.invalidate()
         timeControlObservation = nil
@@ -1694,6 +2035,8 @@ final class PlayerController {
         servicesTask?.cancel()
         captionTask?.cancel()
         skipToastTask?.cancel()
+        stallWatchTask?.cancel()
+        stallWatchTask = nil
         autoPiPTask?.cancel()
         spacePiPTask?.cancel()
         dockPiPTask?.cancel()
@@ -1709,6 +2052,15 @@ final class PlayerController {
         pendingSeek = nil
         isApplyingPendingSeek = false
         readySeekGeneration &+= 1
+        playbackIntent = false
+        stallDetector.reset()
+        recoveryPhase = .idle
+        recoveryAttempts = 0
+        recoveryShouldPlay = false
+        recoverySeekTarget = nil
+        recoveryItemDeadline = nil
+        wakeStallWindowEnd = .distantPast
+        activeItemWasReady = false
         videoID = nil
         playlistID = nil
         watchInfo = nil
@@ -1749,6 +2101,148 @@ final class PlayerController {
         }
     }
 
+}
+
+private enum StreamRecoveryPhase {
+    case idle
+    case resolving
+    case awaitingItem
+}
+
+/// Decides when a `.paused` AVPlayer status came from outside the controller
+/// (for example the Picture in Picture window's play/pause button) rather than
+/// one of our intentional transient pauses during item replacement/recovery.
+enum PlaybackIntentPolicy {
+    static func shouldClearExternalPause(recoveryIdle: Bool,
+                                         pendingAutoplayAfterSeek: Bool,
+                                         isApplyingPendingSeek: Bool,
+                                         hasPendingSeek: Bool,
+                                         itemReady: Bool) -> Bool {
+        recoveryIdle && !pendingAutoplayAfterSeek && !isApplyingPendingSeek
+            && !hasPendingSeek && itemReady
+    }
+}
+
+/// Holds a single `ProcessInfo` activity while playback is active so macOS
+/// does not put the display to sleep during a video (including in PiP).
+@MainActor
+final class DisplaySleepPrevention {
+    typealias BeginActivity = (String) -> NSObjectProtocol
+    typealias EndActivity = (NSObjectProtocol) -> Void
+
+    static let reason = "SwifTube video playback"
+    static let options: ProcessInfo.ActivityOptions = [.userInitiated, .idleDisplaySleepDisabled]
+
+    private let beginActivity: BeginActivity
+    private let endActivity: EndActivity
+    private var activity: NSObjectProtocol?
+
+    var isPreventingSleep: Bool { activity != nil }
+
+    init(
+        beginActivity: @escaping BeginActivity = { reason in
+            ProcessInfo.processInfo.beginActivity(options: DisplaySleepPrevention.options, reason: reason)
+        },
+        endActivity: @escaping EndActivity = { activity in
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+    ) {
+        self.beginActivity = beginActivity
+        self.endActivity = endActivity
+    }
+
+    func setPreventing(_ shouldPrevent: Bool) {
+        if shouldPrevent {
+            guard activity == nil else { return }
+            activity = beginActivity(Self.reason)
+        } else if let activity {
+            endActivity(activity)
+            self.activity = nil
+        }
+    }
+}
+
+/// Tunable policy for detecting and recovering an expired/stalled stream.
+enum StreamRecoveryPolicy {
+    /// Continuous lack of playback progress before refreshing during normal use.
+    static let stallTimeout: TimeInterval = 8
+    /// Shorter timeout right after system wake, when cached HLS URLs are most
+    /// likely to have expired while the Mac slept.
+    static let wakeStallTimeout: TimeInterval = 3
+    /// How long after waking the shorter stall timeout applies.
+    static let wakeWindow: TimeInterval = 20
+    /// Maximum refresh cycles before surfacing the failure screen. A cycle
+    /// includes resolving and rebuilding the player item.
+    static let maxRefreshCycles = 2
+    /// Resolution attempts per refresh cycle (for a network that is still
+    /// coming back after wake).
+    static let maxResolutionAttempts = 2
+    static let resolutionRetryDelay: TimeInterval = 2
+    /// How long a freshly resolved item may remain neither ready nor failed
+    /// before the recovery is surfaced as a timeout instead of spinning forever.
+    static let itemReadyTimeout: TimeInterval = 20
+    /// Playback must make continuous progress this long before another stale
+    /// cycle is allowed later, preventing refresh loops on broken streams.
+    static let healthyPlaybackDuration: TimeInterval = 12
+
+    static func canStartRefreshCycle(completedCycles: Int) -> Bool {
+        completedCycles < maxRefreshCycles
+    }
+
+    static func timeout(now: Date, wakeWindowEndsAt: Date) -> TimeInterval {
+        now < wakeWindowEndsAt ? wakeStallTimeout : stallTimeout
+    }
+}
+
+enum StreamStallStatus: Equatable {
+    case idle
+    case progressing(healthyDuration: TimeInterval)
+    case stalled(elapsed: TimeInterval)
+    case timedOut
+}
+
+/// Independent stall detector fed by the player watchdog. Playback time must
+/// advance by more than `progressEpsilon` to count as progress; otherwise the
+/// item is considered stalled once `timeout` elapses.
+struct StreamStallDetector {
+    static let progressEpsilon: Double = 0.05
+
+    private var lastPlaybackTime: Double?
+    private var stalledSince: Date?
+    private var healthySince: Date?
+
+    init() {}
+
+    mutating func reset() {
+        lastPlaybackTime = nil
+        stalledSince = nil
+        healthySince = nil
+    }
+
+    mutating func update(playbackTime: Double, wantsPlayback: Bool, now: Date,
+                         timeout: TimeInterval) -> StreamStallStatus {
+        guard wantsPlayback else {
+            reset()
+            return .idle
+        }
+        guard let last = lastPlaybackTime else {
+            lastPlaybackTime = playbackTime
+            stalledSince = now
+            healthySince = nil
+            return .stalled(elapsed: 0)
+        }
+        lastPlaybackTime = playbackTime
+        if playbackTime > last + Self.progressEpsilon {
+            stalledSince = nil
+            if healthySince == nil { healthySince = now }
+            let duration = max(0, now.timeIntervalSince(healthySince ?? now))
+            return .progressing(healthyDuration: duration)
+        }
+        healthySince = nil
+        if stalledSince == nil { stalledSince = now }
+        let elapsed = max(0, now.timeIntervalSince(stalledSince ?? now))
+        return elapsed >= timeout ? .timedOut : .stalled(elapsed: elapsed)
+    }
 }
 
 /// Pure decision logic behind automatic Picture in Picture, kept separate from

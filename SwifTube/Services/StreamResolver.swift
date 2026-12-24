@@ -124,8 +124,12 @@ final class StreamResolver: @unchecked Sendable {
     // MARK: - Public API
 
     func resolve(videoID: String, auth: PlaybackAuth? = nil, ytDlpPath: String? = nil,
-                 preferHDR: Bool = true) async throws -> StreamInfo {
-        if let cached = await cache.get(videoID) { return cached }
+                 preferHDR: Bool = true, forceRefresh: Bool = false) async throws -> StreamInfo {
+        if forceRefresh {
+            await cache.remove(videoID)
+        } else if let cached = await cache.get(videoID) {
+            return cached
+        }
 
         var errors: [String] = []
         var attempts: [(String, () async throws -> StreamInfo)] = [
@@ -698,6 +702,26 @@ final class StreamResolver: @unchecked Sendable {
         var isHDR: Bool
     }
 
+    /// Maps a manual quality pick onto a freshly resolved stream. Refreshed
+    /// manifests contain new signed URLs, so match by the rendition's format
+    /// rather than its expired URL.
+    static func matchingVariant(for previous: VideoVariant?, in variants: [VideoVariant]) -> VideoVariant? {
+        guard let previous else { return nil }
+        let playable = variants.filter { isVariantPlayable($0) }
+        if let exact = playable.first(where: {
+            $0.height == previous.height
+                && $0.fps == previous.fps
+                && $0.isHDR == previous.isHDR
+                && $0.videoCodec.caseInsensitiveCompare(previous.videoCodec) == .orderedSame
+        }) {
+            return exact
+        }
+        guard let sameQuality = playable.filter({
+            $0.height == previous.height && $0.isHDR == previous.isHDR
+        }).max(by: { $0.bandwidth < $1.bandwidth }) else { return nil }
+        return sameQuality
+    }
+
     /// Chooses the playable variant pool for Auto/manual playback. Auto uses
     /// HDR-only variants when HDR is enabled, the display is HDR-capable and
     /// at least one decodable HDR rendition exists; otherwise it uses SDR (or
@@ -1025,6 +1049,12 @@ actor StreamCache {
             return nil
         }
         return entry.info
+    }
+
+    /// Drops a cached manifest so a stale signed URL is never served again.
+    func remove(_ videoID: String) {
+        entries.removeValue(forKey: videoID)
+        order.removeAll { $0 == videoID }
     }
 
     func put(_ videoID: String, info: StreamInfo) {

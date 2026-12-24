@@ -199,10 +199,12 @@ enum AppWindowMetrics {
         !isDark || isTopAreaHovering
     }
 
-    /// The root viewport behind a full-screen theater video must be black so
-    /// its antialiased corner clip cannot reveal a light rim around the video.
+    /// The root viewport uses the theme/page background (including in light
+    /// full-screen theater) so a transparent inline shell during the normal →
+    /// theater transition never reveals a black backdrop behind the video.
+    /// Only the backing outside the rounded root clip stays black.
     static func usesBlackViewportBackground(isDark: Bool, isTheater: Bool, isWindowFullScreen: Bool) -> Bool {
-        isDark || (isWindowFullScreen && isTheater)
+        isDark
     }
 
     // MARK: Traffic-light alignment
@@ -300,10 +302,10 @@ struct RootView: View {
         // corner backing matches the white window so no black wedges show.
         // Windowed theater lets the native window mask round the full-bleed
         // video directly, avoiding a light antialias hairline at the top
-        // corners. In full-screen theater the root viewport stays rounded, but
-        // its backing must be black: a white background inside the clip bleeds
-        // through the antialiased corners as a visible light rim around the
-        // black video.
+        // corners. In full-screen theater the root viewport keeps its rounded
+        // clip with the black corner backing outside it, while the viewport
+        // itself stays on the theme background so the normal-to-theater morph
+        // never exposes a black backdrop behind the video.
         let isFullScreenTheater = isWindowFullScreen && app.isWatchTheater
         let viewportBackground: Color = AppWindowMetrics.usesBlackViewportBackground(
             isDark: theme.isDark,
@@ -526,7 +528,11 @@ struct RootView: View {
         case .playlists:
             PlaylistsView()
         case .localPlaylist(let id):
-            LocalPlaylistDetailView(playlistID: id)
+            if app.account.isSignedIn, id == app.library.watchLaterID {
+                RemotePlaylistView(playlistID: AccountPlaylistShortcut.watchLaterID)
+            } else {
+                LocalPlaylistDetailView(playlistID: id)
+            }
         case .downloads:
             DownloadsView()
         case .settings(let section):

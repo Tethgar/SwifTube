@@ -46,6 +46,31 @@ enum WatchSidebarLayout {
     }
 }
 
+/// Aligns the Subscribe/bell control's leading edge with an action pill below
+/// the channel row, skipping to the next pill when the account block is wide.
+enum WatchSubscriptionAlignment {
+    static let minimumGap: CGFloat = 12
+
+    static func spacing(channelWidth: CGFloat,
+                        controlWidth: CGFloat,
+                        rowWidth: CGFloat,
+                        actionPillLeadingEdges: [CGFloat],
+                        minimumGap: CGFloat = minimumGap) -> CGFloat {
+        guard channelWidth > 1 else { return minimumGap }
+        let channelEnd = channelWidth + minimumGap
+        let edges = actionPillLeadingEdges.sorted()
+        guard let alignedEdge = edges.first(where: { edge in
+            guard edge >= channelEnd else { return false }
+            // Never pick a pill origin that leaves the Subscribe/bell control
+            // hanging past the right edge of the details column.
+            return rowWidth <= 1 || edge + controlWidth <= rowWidth + 0.5
+        }) else {
+            return minimumGap
+        }
+        return max(minimumGap, alignedEdge - channelWidth)
+    }
+}
+
 private enum WatchNarrowSection: String, CaseIterable, Identifiable {
     case comments
     case upNext
@@ -56,6 +81,63 @@ private enum WatchNarrowSection: String, CaseIterable, Identifiable {
         case .upNext: return "Up Next"
         case .comments: return "Comments"
         }
+    }
+}
+
+private struct WatchSectionPicker: View {
+    @Binding var selection: WatchNarrowSection
+    @Environment(\.theme) private var theme
+
+    private let segmentWidth: CGFloat = 96
+    private let segmentHeight: CGFloat = 30
+    private let inset: CGFloat = 3
+    private let segmentSpacing: CGFloat = 2
+
+    var body: some View {
+        glassContainer(spacing: segmentSpacing) {
+            HStack(spacing: segmentSpacing) {
+                ForEach(Array(WatchNarrowSection.allCases.enumerated()), id: \.element.id) { index, section in
+                    let selected = selection == section
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { selection = section }
+                    } label: {
+                        Text(section.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(selected ? Color.white : theme.textPrimary)
+                            .frame(width: segmentWidth, height: segmentHeight)
+                            .background {
+                                if selected {
+                                    Capsule(style: .continuous)
+                                        .fill(Color.clear)
+                                        .glassSurface(
+                                            in: Capsule(style: .continuous),
+                                            tint: theme.accent,
+                                            interactive: true,
+                                            fallbackFill: theme.accent
+                                        )
+                                }
+                            }
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityValue("\(index + 1) of \(WatchNarrowSection.allCases.count)")
+                }
+            }
+            .padding(inset)
+            .glassSurface(
+                in: Capsule(style: .continuous),
+                interactive: false,
+                fallbackFill: theme.chip,
+                fallbackStroke: theme.hairline,
+                fallbackShadow: theme.shadow,
+                fallbackShadowRadius: 10,
+                fallbackShadowY: 4
+            )
+        }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Show Up Next or Comments")
     }
 }
 
@@ -421,6 +503,11 @@ struct WatchView: View {
     @Environment(\.theme) private var theme
     @State private var isTheater: Bool
     @State private var narrowSection: WatchNarrowSection = .upNext
+    @State private var showNotificationMenu = false
+    @State private var channelInfoWidth: CGFloat = 0
+    @State private var detailsRowWidth: CGFloat = 0
+    @State private var subscriptionControlWidth: CGFloat = 0
+    @State private var actionPillLeadingEdges: [CGFloat] = []
     @State private var descriptionExpanded = false
     @State private var chaptersExpanded = false
     @State private var showingAllChapters = false
@@ -560,10 +647,11 @@ struct WatchView: View {
         )
     }
 
-    /// In full-screen minimal-titlebar theater the root viewport is clipped over
-    /// a black backing. Keep white (or the dark theme background) behind the
-    /// player's rounded bottom corners without bringing white up to the top
-    /// corners, where it would bleed through the root clip's antialiased edge.
+    /// In full-screen minimal-titlebar theater the root viewport is clipped with
+    /// rounded corners. Give the player's rounded bottom corners their page-
+    /// matching backing without painting an opaque shell behind the whole
+    /// player, since the surface is hosted in the stage overlay while the
+    /// normal-to-theater morph is in flight.
     private func theaterPlayer(showsTheaterButton: Bool = true) -> some View {
         playerSurface(corners: theaterCorners, showsTheaterButton: showsTheaterButton)
             .clipShape(theaterPlayerClip)
@@ -702,6 +790,7 @@ struct WatchView: View {
                     descriptionExpanded = false
                     chaptersExpanded = false
                     showingAllChapters = false
+                    showNotificationMenu = false
                     narrowSection = .upNext
                     resetRelatedPagination(to: nil)
                     likeState = nil
@@ -758,7 +847,10 @@ struct WatchView: View {
                 darkness: theaterFadeDarkness
             )
         }
-        .background(isFullScreenTheater ? Color.black : theme.background)
+        // Keep the theme/page background behind the watch player in every
+        // presentation, including full-screen theater, so the expanding inline
+        // shell never exposes a black backdrop during the theater morph.
+        .background(theme.background)
         .onAppear {
             app.consumePendingWatchTheater()
             app.playerPresentation.notifyInlinePortalReady()
@@ -810,15 +902,7 @@ struct WatchView: View {
             detailsColumn(includeComments: false)
 
             if hasComments {
-                Picker("Show Up Next or Comments", selection: $narrowSection) {
-                    ForEach(WatchNarrowSection.allCases) { section in
-                        Text(section.title).tag(section)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .tint(theme.accent)
-                .labelsHidden()
-                .accessibilityLabel("Show Up Next or Comments")
+                WatchSectionPicker(selection: $narrowSection)
             }
 
             if let playlist = player.watchInfo?.playlist, !playlist.items.isEmpty {
@@ -900,6 +984,13 @@ struct WatchView: View {
                 )
             }
         }
+        .coordinateSpace(name: "watchDetails")
+        .onPreferenceChange(ActionPillLeadingEdgesKey.self) { edges in
+            let normalized = Array(Set(edges.map { ($0 * 2).rounded() / 2 })).sorted()
+            if normalized != actionPillLeadingEdges {
+                actionPillLeadingEdges = normalized
+            }
+        }
     }
 
     private var metadataRow: some View {
@@ -935,10 +1026,23 @@ struct WatchView: View {
         .lineLimit(1)
     }
 
+    /// Leading offset between the channel info block and the Subscribe/bell
+    /// control. The control snaps its left edge to the first action pill below
+    /// that clears the account name/subscriber block, jumping to the next pill
+    /// when a long account name would otherwise collide.
+    private var subscriptionAlignmentSpacing: CGFloat {
+        WatchSubscriptionAlignment.spacing(
+            channelWidth: channelInfoWidth,
+            controlWidth: subscriptionControlWidth,
+            rowWidth: detailsRowWidth,
+            actionPillLeadingEdges: actionPillLeadingEdges
+        )
+    }
+
     @ViewBuilder
     private var channelRow: some View {
         if let info = player.watchInfo {
-            HStack(spacing: 12) {
+            HStack(spacing: 0) {
                 Button {
                     app.openChannel(info.channel.id)
                 } label: {
@@ -960,42 +1064,162 @@ struct WatchView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(info.channel.id.isEmpty)
-
-                Spacer(minLength: 10)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { _, width in
+                    let normalized = (width * 2).rounded() / 2
+                    if normalized != channelInfoWidth { channelInfoWidth = normalized }
+                }
 
                 if !info.channel.id.isEmpty {
+                    Color.clear
+                        .frame(width: subscriptionAlignmentSpacing)
+                        .frame(height: 1)
                     let subscribed = app.library.isSubscribed(info.channel.id)
-                    Button {
-                        Task {
-                            let change = await app.toggleSubscription(
-                                channelID: info.channel.id, name: info.channel.name, avatar: info.channel.avatar
+                    if subscribed {
+                        let level = app.library.notificationLevel(for: info.channel.id)
+                        Button {
+                            showNotificationMenu.toggle()
+                        } label: {
+                            Image(systemName: level.buttonSymbol)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(theme.accent)
+                                .frame(width: 36, height: 36)
+                                .glassSurface(
+                                    in: Circle(),
+                                    interactive: true,
+                                    fallbackFill: theme.chip,
+                                    fallbackStroke: theme.hairline
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.width
+                        } action: { _, width in
+                            let normalized = (width * 2).rounded() / 2
+                            if normalized != subscriptionControlWidth { subscriptionControlWidth = normalized }
+                        }
+                        .help("Notifications: \(level.title)")
+                        .accessibilityLabel("Notification settings")
+                        .accessibilityValue(level.title)
+                        .popover(isPresented: $showNotificationMenu, arrowEdge: .bottom) {
+                            notificationMenu(for: info, level: level)
+                        }
+                    } else {
+                        Button {
+                            toggleSubscription(info)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text("Subscribe")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .glassSurface(
+                                in: Capsule(style: .continuous),
+                                tint: theme.accent,
+                                interactive: true,
+                                fallbackFill: theme.accent
                             )
-                            guard change.didChange else { return }
-                            app.showToast(change.isSubscribed ? "Subscribed to \(info.channel.name)" : "Unsubscribed from \(info.channel.name)", style: .success)
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: subscribed ? "checkmark" : "plus")
-                                .font(.system(size: 11.5, weight: .bold))
-                            Text(subscribed ? "Subscribed" : "Subscribe")
-                                .font(.system(size: 13, weight: .semibold))
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.width
+                        } action: { _, width in
+                            let normalized = (width * 2).rounded() / 2
+                            if normalized != subscriptionControlWidth { subscriptionControlWidth = normalized }
                         }
-                        .foregroundStyle(subscribed ? theme.textPrimary : Color.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassSurface(
-                            in: Capsule(style: .continuous),
-                            tint: subscribed ? theme.neutralGlassTint : theme.accent,
-                            interactive: true,
-                            fallbackFill: subscribed ? theme.elevated : theme.accent,
-                            fallbackStroke: subscribed ? theme.border : nil
-                        )
+                        .help("Subscribe to \(info.channel.name)")
                     }
-                    .buttonStyle(.plain)
-                    .help(subscribed ? "Unsubscribe" : "Subscribe to \(info.channel.name)")
+                    Spacer(minLength: 0)
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { _, width in
+                let normalized = (width * 2).rounded() / 2
+                if normalized != detailsRowWidth { detailsRowWidth = normalized }
+            }
         }
+    }
+
+    private func toggleSubscription(_ info: WatchInfo) {
+        let channelID = info.channel.id
+        let name = info.channel.name
+        let avatar = info.channel.avatar
+        Task {
+            let change = await app.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
+            guard change.didChange else { return }
+            app.showToast(change.isSubscribed ? "Subscribed to \(name)" : "Unsubscribed from \(name)", style: .success)
+        }
+    }
+
+    private func notificationMenu(for info: WatchInfo,
+                                  level: SubscriptionNotificationLevel) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(SubscriptionNotificationLevel.allCases) { option in
+                Button {
+                    showNotificationMenu = false
+                    guard level != option else { return }
+                    app.library.setNotificationLevel(option, for: info.channel.id)
+                    app.showToast("\(option.title) notifications for \(info.channel.name)", style: .success)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: option.buttonSymbol)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(level == option ? theme.accent : theme.textSecondary)
+                            .frame(width: 16)
+                        Text(option.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                        Spacer(minLength: 0)
+                        if level == option {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(theme.accent)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(HoverButtonStyle(theme: theme, radius: 6, horizontalPadding: 0,
+                                              verticalPadding: 0, hoverFill: theme.hover))
+            }
+            Divider()
+                .padding(.vertical, 4)
+            Button {
+                showNotificationMenu = false
+                toggleSubscription(info)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 16)
+                    Text("Unsubscribe")
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(theme.danger)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HoverButtonStyle(theme: theme, radius: 6, horizontalPadding: 0,
+                                          verticalPadding: 0, hoverFill: theme.danger.opacity(0.1)))
+        }
+        .padding(6)
+        .frame(minWidth: 210)
+        .environment(app)
+        .environment(\.theme, theme)
+        .tint(theme.accent)
+        .preferredColorScheme(app.settings.resolvedColorScheme)
     }
 
     /// Sends Like/Dislike to the signed-in YouTube account. Tapping the active
@@ -1202,10 +1426,12 @@ struct WatchView: View {
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
                 Toggle(isOn: Binding(get: { app.settings.data.autoplayNext }, set: { app.settings.data.autoplayNext = $0 })) {
-                    Text("Autoplay").font(.system(size: 12, weight: .medium)).foregroundStyle(theme.textSecondary)
+                    Text("Autoplay")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
                 }
                 .toggleStyle(.switch)
-                .controlSize(.mini)
+                .controlSize(.small)
                 .tint(theme.accent)
                 .fixedSize()
             }
@@ -1447,7 +1673,8 @@ private struct WatchActionRow: View {
                     Button {
                         app.reload()
                     } label: {
-                        actionLabel(symbol: "arrow.clockwise", text: "Reload", prominent: false)
+                        actionLabel(symbol: "arrow.clockwise", text: "Reload", prominent: false,
+                                    reportsLeadingEdge: false)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1455,7 +1682,8 @@ private struct WatchActionRow: View {
         }
     }
 
-    private func actionLabel(symbol: String, text: String, prominent: Bool) -> some View {
+    private func actionLabel(symbol: String, text: String, prominent: Bool,
+                             reportsLeadingEdge: Bool = true) -> some View {
         HStack(spacing: 7) {
             Image(systemName: symbol).font(.system(size: 12.5, weight: .semibold))
             Text(text).font(.system(size: 13, weight: .semibold))
@@ -1470,6 +1698,24 @@ private struct WatchActionRow: View {
             fallbackFill: prominent ? theme.accent : theme.chip,
             fallbackStroke: prominent ? nil : theme.hairline
         )
+        .background {
+            if reportsLeadingEdge {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ActionPillLeadingEdgesKey.self,
+                        value: [proxy.frame(in: .named("watchDetails")).minX]
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct ActionPillLeadingEdgesKey: PreferenceKey {
+    static let defaultValue: [CGFloat] = []
+
+    static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) {
+        value.append(contentsOf: nextValue())
     }
 }
 

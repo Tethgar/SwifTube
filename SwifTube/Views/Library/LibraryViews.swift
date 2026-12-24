@@ -554,7 +554,9 @@ struct PlaylistsView: View {
                 }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 22, alignment: .top)], alignment: .leading, spacing: 24) {
-                    ForEach(app.library.playlists) { playlist in
+                    ForEach(app.library.playlists.filter {
+                        !(app.account.isSignedIn && $0.systemKey == "watch_later")
+                    }) { playlist in
                         LocalPlaylistCard(
                             playlist: playlist,
                             onOpen: { app.push(.localPlaylist(playlist.id)) },

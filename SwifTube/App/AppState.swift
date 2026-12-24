@@ -52,6 +52,17 @@ enum Route: Hashable {
     case search(query: String)
 }
 
+extension AccountPlaylistShortcut {
+    /// Watch later follows the signed-in account's YouTube playlist; local
+    /// Watch Later is used only when signed out.
+    static func watchLaterRoute(signedIn: Bool, localPlaylistID: Int64?) -> Route? {
+        if signedIn {
+            return .remotePlaylist(playlistID: watchLaterID)
+        }
+        return localPlaylistID.map { .localPlaylist($0) }
+    }
+}
+
 extension Notification.Name {
     static let focusSearch = Notification.Name("SwifTube.focusSearch")
     static let dismissSearchFocus = Notification.Name("SwifTube.dismissSearchFocus")

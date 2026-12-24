@@ -106,11 +106,32 @@ final class SQLiteDatabase {
     }
 }
 
+enum SubscriptionNotificationLevel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case all
+    case personalized
+    case none
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .personalized: return "Personalized"
+        case .none: return "None"
+        }
+    }
+
+    var buttonSymbol: String {
+        self == .none ? "bell.slash" : "bell"
+    }
+}
+
 struct Subscription: Codable, Hashable, Identifiable, Sendable {
     var channelID: String
     var name: String
     var avatar: String?
     var addedAt: Int
+    var notificationLevel: SubscriptionNotificationLevel = .all
 
     var id: String { channelID }
 }
@@ -162,9 +183,14 @@ final class LibraryStore {
     private func migrate() {
         db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (
-                channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL
+                channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL,
+                notification_level TEXT NOT NULL DEFAULT 'all'
             )
             """)
+        let subscriptionColumns = Set(db.rows("PRAGMA table_info(subscriptions)").compactMap { $0["name"] as? String })
+        if !subscriptionColumns.contains("notification_level") {
+            db.execute("ALTER TABLE subscriptions ADD COLUMN notification_level TEXT NOT NULL DEFAULT 'all'")
+        }
         db.execute("""
             CREATE TABLE IF NOT EXISTS history (
                 video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL,
@@ -224,10 +250,12 @@ final class LibraryStore {
     }
 
     private func reloadSubscriptions() {
-        subscriptions = db.rows("SELECT channel_id, name, avatar, added_at FROM subscriptions ORDER BY name COLLATE NOCASE")
+        subscriptions = db.rows("SELECT channel_id, name, avatar, added_at, notification_level FROM subscriptions ORDER BY name COLLATE NOCASE")
             .compactMap { row in
                 guard let id = row["channel_id"] as? String, let name = row["name"] as? String else { return nil }
-                return Subscription(channelID: id, name: name, avatar: row["avatar"] as? String, addedAt: row["added_at"] as? Int ?? 0)
+                let level = SubscriptionNotificationLevel(rawValue: row["notification_level"] as? String ?? "") ?? .all
+                return Subscription(channelID: id, name: name, avatar: row["avatar"] as? String,
+                                    addedAt: row["added_at"] as? Int ?? 0, notificationLevel: level)
             }
     }
 
@@ -301,12 +329,24 @@ final class LibraryStore {
             return false
         }
         let addedAt = Self.now()
-        db.execute("INSERT OR REPLACE INTO subscriptions(channel_id, name, avatar, added_at) VALUES(?, ?, ?, ?)",
+        db.execute("INSERT OR REPLACE INTO subscriptions(channel_id, name, avatar, added_at, notification_level) VALUES(?, ?, ?, ?, 'all')",
                    [channelID, name, avatar, addedAt])
         subscriptions.append(Subscription(channelID: channelID, name: name, avatar: avatar, addedAt: addedAt))
         sortSubscriptions()
         subscriptionsRevision &+= 1
         return true
+    }
+
+    func notificationLevel(for channelID: String) -> SubscriptionNotificationLevel {
+        subscriptions.first { $0.channelID == channelID }?.notificationLevel ?? .all
+    }
+
+    func setNotificationLevel(_ level: SubscriptionNotificationLevel, for channelID: String) {
+        guard let index = subscriptions.firstIndex(where: { $0.channelID == channelID }),
+              subscriptions[index].notificationLevel != level else { return }
+        db.execute("UPDATE subscriptions SET notification_level = ? WHERE channel_id = ?", [level.rawValue, channelID])
+        subscriptions[index].notificationLevel = level
+        subscriptionsRevision &+= 1
     }
 
     func updateSubscription(channelID: String, name: String, avatar: String?) {

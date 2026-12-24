@@ -107,6 +107,28 @@ struct PlaylistItem: Codable, Hashable, Identifiable, Sendable {
     var firstVideoID: String?
 }
 
+/// Maps the sidebar's built-in shortcuts to the signed-in account's YouTube
+/// playlists. Watch later has the fixed YouTube id `WL`; Favorites is an
+/// account playlist whose id can vary (`FL…` for legacy accounts), so it is
+/// resolved from the account's playlist list.
+enum AccountPlaylistShortcut {
+    static let watchLaterID = "WL"
+    static let likedVideosID = "LL"
+
+    static func favoritesID(in playlists: [PlaylistItem]) -> String? {
+        if let legacy = playlists.first(where: { !$0.id.isEmpty && $0.id.hasPrefix("FL") }) {
+            return legacy.id
+        }
+        return playlists.first { playlist in
+            guard !playlist.id.isEmpty,
+                  playlist.id != watchLaterID,
+                  playlist.id != likedVideosID else { return false }
+            return playlist.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Favorites") == .orderedSame
+        }?.id
+    }
+}
+
 enum FeedItem: Hashable, Identifiable, Sendable {
     case video(VideoItem)
     case channel(ChannelItem)

@@ -183,6 +183,30 @@ struct SwifTubeCoreTests {
 
     // MARK: Watch sidebar responsive layout
 
+    @Test func subscriptionPillSnapsToNextActionPillOrigin() {
+        let edges: [CGFloat] = [0, 156, 302, 470, 640]
+        func spacing(_ channelWidth: CGFloat, edges: [CGFloat] = edges,
+                     controlWidth: CGFloat = 40, rowWidth: CGFloat = 1400) -> CGFloat {
+            WatchSubscriptionAlignment.spacing(
+                channelWidth: channelWidth, controlWidth: controlWidth,
+                rowWidth: rowWidth, actionPillLeadingEdges: edges
+            )
+        }
+        // Channel block ends before the second pill: snap to its left edge.
+        #expect(spacing(200) == 102)
+        #expect(spacing(280) == 22)
+        // A longer account name no longer clears the next pill and jumps right.
+        #expect(spacing(291) == 179)
+        #expect(spacing(100) == 56)
+        // Unsorted input and fallback when no pill origin clears the account.
+        #expect(spacing(291, edges: edges.reversed()) == 179)
+        #expect(spacing(700) == 12)
+        #expect(spacing(0) == 12)
+        // A target pill that would push the control past the row is skipped.
+        #expect(spacing(291, controlWidth: 100, rowWidth: 580) == 179)
+        #expect(spacing(291, controlWidth: 100, rowWidth: 560) == 12)
+    }
+
     @Test func watchSidebarSwitchesToCompactLayout() {
         #expect(WatchSidebarLayout.isCompact(contentWidth: 1131))
         #expect(WatchSidebarLayout.isCompact(contentWidth: 1199))
@@ -351,11 +375,14 @@ struct SwifTubeCoreTests {
         let blackViewport = AppWindowMetrics.usesBlackViewportBackground
         #expect(AppWindowMetrics.viewportCornerRadius == 17)
 
-        // Full-screen theater rounds the viewport below the menu bar in both themes
-        // and uses a black backdrop so the antialiased edge does not show a light rim.
+        // Full-screen theater rounds the viewport below the menu bar in both themes.
         #expect(radius(false, true, true) == AppWindowMetrics.viewportCornerRadius)
         #expect(radius(true, true, true) == AppWindowMetrics.viewportCornerRadius)
-        #expect(blackViewport(false, true, true))
+
+        // The viewport itself stays on the theme/page background (light mode
+        // must not flash black behind the player while expanding to theater);
+        // the black backing outside the rounded root clip handles the corners.
+        #expect(!blackViewport(false, true, true))
         #expect(blackViewport(true, true, true))
         #expect(!blackViewport(false, true, false))
 
@@ -1638,6 +1665,184 @@ struct SwifTubeCoreTests {
         let expiredV3 = await cache.get("v3")
         #expect(expiredV2 == nil, "entries expire after the TTL")
         #expect(expiredV3 == nil, "entries expire after the TTL")
+
+        await cache.put("fresh", info: info("fresh"))
+        await cache.remove("fresh")
+        let removed = await cache.get("fresh")
+        #expect(removed == nil, "forced refreshes discard the stale cached manifest")
+    }
+}
+
+@Suite("Stale stream recovery")
+struct StreamRecoveryTests {
+    @Test func stallDetectorTimesOutWithoutProgress() {
+        var detector = StreamStallDetector()
+        let start = Date(timeIntervalSince1970: 1000)
+        #expect(detector.update(playbackTime: 10, wantsPlayback: true, now: start, timeout: 8)
+                == .stalled(elapsed: 0))
+        let stillStalled = detector.update(playbackTime: 10.01, wantsPlayback: true,
+                                           now: start.addingTimeInterval(7.9), timeout: 8)
+        guard case .stalled(let elapsed) = stillStalled else {
+            Issue.record("Expected stalled before timeout")
+            return
+        }
+        #expect(abs(elapsed - 7.9) < 0.001)
+        #expect(detector.update(playbackTime: 10.01, wantsPlayback: true,
+                                now: start.addingTimeInterval(8), timeout: 8) == .timedOut)
+    }
+
+    @Test func stallDetectorRequiresMeaningfulProgressAndTracksHealthyDuration() {
+        var detector = StreamStallDetector()
+        let start = Date(timeIntervalSince1970: 2000)
+        #expect(detector.update(playbackTime: 0, wantsPlayback: true, now: start, timeout: 8)
+                == .stalled(elapsed: 0))
+        // Sub-epsilon jitter is not playback progress.
+        #expect(detector.update(playbackTime: 0.04, wantsPlayback: true,
+                                now: start.addingTimeInterval(1), timeout: 8)
+                == .stalled(elapsed: 1))
+        #expect(detector.update(playbackTime: 0.1, wantsPlayback: true,
+                                now: start.addingTimeInterval(2), timeout: 8)
+                == .progressing(healthyDuration: 0))
+        #expect(detector.update(playbackTime: 0.6, wantsPlayback: true,
+                                now: start.addingTimeInterval(3), timeout: 8)
+                == .progressing(healthyDuration: 1))
+        // Stalling clears the healthy streak and starts a fresh stall timer.
+        #expect(detector.update(playbackTime: 0.6, wantsPlayback: true,
+                                now: start.addingTimeInterval(4), timeout: 8)
+                == .stalled(elapsed: 0))
+        #expect(detector.update(playbackTime: 0.7, wantsPlayback: true,
+                                now: start.addingTimeInterval(5), timeout: 8)
+                == .progressing(healthyDuration: 0))
+    }
+
+    @Test func stallDetectorPausedOrResetStateStartsFresh() {
+        var detector = StreamStallDetector()
+        let start = Date(timeIntervalSince1970: 3000)
+        _ = detector.update(playbackTime: 5, wantsPlayback: true, now: start, timeout: 8)
+        #expect(detector.update(playbackTime: 5, wantsPlayback: false,
+                                now: start.addingTimeInterval(20), timeout: 8) == .idle)
+        #expect(detector.update(playbackTime: 5, wantsPlayback: true,
+                                now: start.addingTimeInterval(21), timeout: 8)
+                == .stalled(elapsed: 0))
+        detector.reset()
+        #expect(detector.update(playbackTime: 5, wantsPlayback: true,
+                                now: start.addingTimeInterval(30), timeout: 8)
+                == .stalled(elapsed: 0))
+    }
+
+    @Test func recoveryPolicyBoundsCyclesAndShortensWakeTimeout() {
+        #expect(StreamRecoveryPolicy.canStartRefreshCycle(completedCycles: 0))
+        #expect(StreamRecoveryPolicy.canStartRefreshCycle(completedCycles: 1))
+        #expect(!StreamRecoveryPolicy.canStartRefreshCycle(completedCycles: 2))
+        let wake = Date(timeIntervalSince1970: 4000)
+        let wakeEnd = wake.addingTimeInterval(StreamRecoveryPolicy.wakeWindow)
+        #expect(StreamRecoveryPolicy.timeout(now: wake, wakeWindowEndsAt: wakeEnd)
+                == StreamRecoveryPolicy.wakeStallTimeout)
+        #expect(StreamRecoveryPolicy.timeout(now: wakeEnd.addingTimeInterval(1), wakeWindowEndsAt: wakeEnd)
+                == StreamRecoveryPolicy.stallTimeout)
+        #expect(StreamRecoveryPolicy.wakeStallTimeout < StreamRecoveryPolicy.stallTimeout)
+        #expect(StreamRecoveryPolicy.itemReadyTimeout > 0)
+    }
+
+    @Test func externalPauseOnlyClearsIntentOutsideInternalTransitions() {
+        #expect(PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: true, pendingAutoplayAfterSeek: false,
+            isApplyingPendingSeek: false, hasPendingSeek: false, itemReady: true
+        ))
+        // Internal player.pause() calls during item replacement/recovery must
+        // keep playback intent so the next item resumes.
+        #expect(!PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: false, pendingAutoplayAfterSeek: false,
+            isApplyingPendingSeek: false, hasPendingSeek: false, itemReady: true
+        ))
+        #expect(!PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: true, pendingAutoplayAfterSeek: true,
+            isApplyingPendingSeek: false, hasPendingSeek: false, itemReady: true
+        ))
+        #expect(!PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: true, pendingAutoplayAfterSeek: false,
+            isApplyingPendingSeek: true, hasPendingSeek: false, itemReady: true
+        ))
+        #expect(!PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: true, pendingAutoplayAfterSeek: false,
+            isApplyingPendingSeek: false, hasPendingSeek: true, itemReady: true
+        ))
+        // An item failure also pauses AVPlayer, but stale-stream recovery must
+        // retain intent and resume playback instead of installing a paused item.
+        #expect(!PlaybackIntentPolicy.shouldClearExternalPause(
+            recoveryIdle: true, pendingAutoplayAfterSeek: false,
+            isApplyingPendingSeek: false, hasPendingSeek: false, itemReady: false
+        ))
+    }
+
+    @Test func matchingVariantPreservesManualQualityAcrossRefresh() {
+        func variant(_ url: String, height: Int, fps: Int, bandwidth: Int,
+                     hdr: Bool = false, codec: String = "avc1") -> VideoVariant {
+            VideoVariant(url: url, width: height * 16 / 9, height: height, fps: fps,
+                         bandwidth: bandwidth, codecs: codec, label: "\(height)p",
+                         isHDR: hdr, videoCodec: codec)
+        }
+        let previous = variant("old", height: 1080, fps: 60, bandwidth: 4_000_000)
+        let sameHeight30 = variant("new-30", height: 1080, fps: 30, bandwidth: 9_000_000)
+        let exact = variant("new-60", height: 1080, fps: 60, bandwidth: 3_000_000)
+        let hdr = variant("new-hdr", height: 1080, fps: 60, bandwidth: 9_000_000, hdr: true)
+        let match = StreamResolver.matchingVariant(for: previous,
+                                                   in: [sameHeight30, hdr, exact])
+        #expect(match?.url == "new-60", "same quality, fps and codec wins despite lower bitrate")
+
+        let fallback = StreamResolver.matchingVariant(for: previous,
+                                                      in: [hdr, sameHeight30])
+        #expect(fallback?.url == "new-30", "falls back to highest-bitrate same-height SDR variant")
+        #expect(StreamResolver.matchingVariant(for: previous,
+                                               in: [variant("720", height: 720, fps: 60, bandwidth: 2_000_000)])
+                == nil)
+        #expect(StreamResolver.matchingVariant(for: nil, in: [exact]) == nil)
+    }
+}
+
+@Suite("Display sleep prevention")
+@MainActor
+struct DisplaySleepPreventionTests {
+    private final class ActivityToken: NSObject {}
+
+    @Test func holdsOneActivityOnlyWhilePlaybackIsActive() {
+        var begins = 0
+        var ends = 0
+        var reasons: [String] = []
+        let token = ActivityToken()
+        let prevention = DisplaySleepPrevention(
+            beginActivity: { reason in
+                begins += 1
+                reasons.append(reason)
+                return token
+            },
+            endActivity: { _ in ends += 1 }
+        )
+
+        #expect(!prevention.isPreventingSleep)
+        prevention.setPreventing(true)
+        prevention.setPreventing(true)
+        #expect(prevention.isPreventingSleep)
+        #expect(begins == 1)
+        #expect(ends == 0)
+        #expect(reasons == [DisplaySleepPrevention.reason])
+        #expect(DisplaySleepPrevention.reason == "SwifTube video playback")
+        #expect(DisplaySleepPrevention.options.contains(.userInitiated))
+        #expect(DisplaySleepPrevention.options.contains(.idleDisplaySleepDisabled))
+
+        prevention.setPreventing(false)
+        prevention.setPreventing(false)
+        #expect(!prevention.isPreventingSleep)
+        #expect(begins == 1)
+        #expect(ends == 1)
+
+        prevention.setPreventing(true)
+        #expect(prevention.isPreventingSleep)
+        #expect(begins == 2)
+        #expect(ends == 1)
+        prevention.setPreventing(false)
+        #expect(!prevention.isPreventingSleep)
+        #expect(ends == 2)
     }
 }
 
@@ -1692,6 +1897,38 @@ struct LibraryStoreTests {
         #expect(store.playlists.first { $0.id == custom.id } == nil)
         store.deletePlaylist(favorites)
         #expect(store.favoritesID != nil, "System playlists cannot be deleted")
+    }
+
+    @Test func subscriptionNotificationLevelDefaultsMigratesAndPersists() {
+        let path = NSTemporaryDirectory() + "swiftube-notification-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        do {
+            let legacy = SQLiteDatabase(path: path)
+            legacy.execute("""
+                CREATE TABLE subscriptions (
+                    channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL
+                )
+                """)
+            legacy.execute("INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES('UCOld', 'Old Channel', NULL, 1)")
+        }
+        let store = LibraryStore(path: path)
+        #expect(store.notificationLevel(for: "UCOld") == .all, "legacy rows migrate with default All notifications")
+        store.setNotificationLevel(.personalized, for: "UCOld")
+        #expect(store.notificationLevel(for: "UCOld") == .personalized)
+
+        // Account sync refreshes channel metadata without clobbering the choice.
+        store.applySubscriptionChanges(remove: [], upsert: [
+            (channelID: "UCOld", name: "Renamed Channel", avatar: "https://example.com/a.jpg")
+        ])
+        #expect(store.notificationLevel(for: "UCOld") == .personalized)
+        let reopened = LibraryStore(path: path)
+        #expect(reopened.notificationLevel(for: "UCOld") == .personalized)
+        #expect(reopened.subscriptions.first { $0.channelID == "UCOld" }?.name == "Renamed Channel")
+
+        // Re-subscribing starts with the default notification level again.
+        #expect(reopened.toggleSubscription(channelID: "UCOld", name: "Renamed Channel") == false)
+        #expect(reopened.toggleSubscription(channelID: "UCOld", name: "Renamed Channel") == true)
+        #expect(reopened.notificationLevel(for: "UCOld") == .all)
     }
 
     @Test func subscriptionsHistoryAndSearchPersist() {
@@ -2350,6 +2587,28 @@ struct AccountTests {
         ] }
         """)
         #expect(AccountParsing.parsePlaylistsContaining(containing) == ["PL1": true, "PL2": false])
+    }
+
+    @Test func sidebarPlaylistShortcutsResolveAccountPlaylists() {
+        let liked = PlaylistItem(id: "LL", title: "Favorites")
+        let watchLater = PlaylistItem(id: "WL", title: "Watch later")
+        let custom = PlaylistItem(id: "PLcustom", title: "Favorites")
+        let legacy = PlaylistItem(id: "FLlegacy", title: "Избранное")
+        #expect(AccountPlaylistShortcut.favoritesID(in: [liked, custom, legacy]) == "FLlegacy")
+        #expect(AccountPlaylistShortcut.favoritesID(in: [liked, custom]) == "PLcustom")
+        #expect(AccountPlaylistShortcut.favoritesID(in: [liked, watchLater]) == nil)
+        #expect(AccountPlaylistShortcut.favoritesID(in: [
+            PlaylistItem(id: "PLtrimmed", title: "  favorites  "),
+        ]) == "PLtrimmed")
+        #expect(AccountPlaylistShortcut.watchLaterID == "WL")
+
+        // Watch later switches from the local built-in playlist to the signed-in
+        // account's YouTube Watch later playlist and back when signed out.
+        #expect(AccountPlaylistShortcut.watchLaterRoute(signedIn: true, localPlaylistID: 2)
+                == .remotePlaylist(playlistID: "WL"))
+        #expect(AccountPlaylistShortcut.watchLaterRoute(signedIn: false, localPlaylistID: 2)
+                == .localPlaylist(2))
+        #expect(AccountPlaylistShortcut.watchLaterRoute(signedIn: false, localPlaylistID: nil) == nil)
     }
 
     @Test func accountPlaylistPageParsesEntityMetadata() throws {
