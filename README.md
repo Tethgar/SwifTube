@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="SwifTube" width="112">
+  <img src="docs/swiftube/logo.png" alt="SwifTube" width="112">
 </p>
 
 <h1 align="center">SwifTube</h1>
@@ -22,7 +22,7 @@ SwifTube is a native macOS YouTube client built with SwiftUI, AppKit and AVFound
 
 SwifTube works fully local-first and anonymously. Signing in with a Google account is optional and adds the personal Home feed, subscriptions, likes, playlists, watch-history sync and a signed-in playback fallback for videos anonymous clients refuse. A web view is only used for optional browser sign-in.
 
-The project started as a native macOS rewrite of [Stream Tube](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop). The upstream Rust/GPUI sources and supporting tooling remain in the repository for reference; the macOS client lives in [`SwifTube/`](SwifTube), its tests in [`SwifTubeTests/`](SwifTubeTests), and the Safari Web Extension in [`SwifTubeSafariExtension/`](SwifTubeSafariExtension).
+The project started as a native macOS rewrite of [Stream Tube](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop). The macOS client lives in [`SwifTube/`](SwifTube), its tests in [`SwifTubeTests/`](SwifTubeTests), and the Safari Web Extension in [`SwifTubeSafariExtension/`](SwifTubeSafariExtension).
 
 ---
 
@@ -252,7 +252,7 @@ Downloads require an external yt-dlp binary and are therefore optional; high-res
 
 The optional YouTube branding and dock icon are programmatic look-alikes drawn inside the app — no Google assets are bundled, the installed app remains SwifTube, and this is for personal use only. SwifTube is not affiliated with YouTube or Google.
 
-The original upstream README (Windows, Linux and Android) is preserved at [`UPSTREAM_README.md`](UPSTREAM_README.md). Upstream Rust/GPUI sources and tooling remain in `src/`, `vendor/`, `third_party/`, etc. and are untouched by the macOS build.
+The original upstream Stream Tube project (Windows, Linux and Android) is available at [Avaneesh-Inamdar/Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop); this repository contains the Swift SwifTube client.
 
 ---
 
