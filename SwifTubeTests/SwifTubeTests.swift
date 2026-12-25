@@ -4442,4 +4442,55 @@ struct PlayerTransitionModelTests {
         #expect(!reported.contains(where: { $0 == nil }))
         #expect(reported.allSatisfy { $0 === window })
     }
+
+    @Test @MainActor func windowContentViewContainerClampsOversizedHostAfterResize() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 786, height: 767),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.close() }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 786, height: 767))
+        host.autoresizingMask = [.width, .height]
+        window.contentView = host
+
+        WindowContentViewContainer.installIfNeeded(on: window)
+        let container = window.contentView
+        #expect(container is NonFlippedWindowContentView)
+        #expect(container?.subviews.contains(host) == true)
+
+        func expectHostFits() {
+            guard let container else { return }
+            let bounds = container.bounds
+            #expect(abs(host.frame.minX - bounds.minX) < 0.5)
+            #expect(abs(host.frame.minY - bounds.minY) < 0.5)
+            #expect(abs(host.frame.width - bounds.width) < 0.5)
+            #expect(abs(host.frame.height - bounds.height) < 0.5)
+        }
+
+        for _ in 0..<4 {
+            window.setFrame(NSRect(x: 0, y: 642, width: 786, height: 442), display: false)
+            container?.layoutSubtreeIfNeeded()
+            await Task.yield()
+            expectHostFits()
+
+            window.setFrame(NSRect(x: 0, y: 317, width: 786, height: 767), display: false)
+            container?.layoutSubtreeIfNeeded()
+            await Task.yield()
+            expectHostFits()
+        }
+
+        // Simulate SwiftUI leaving the hosting view taller than the window.
+        host.frame = NSRect(x: 0, y: 0, width: 786, height: 1010)
+        container?.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        expectHostFits()
+
+        // Reinstalling must not wrap the container again or add a second host.
+        WindowContentViewContainer.installIfNeeded(on: window)
+        #expect(window.contentView === container)
+        #expect(container?.subviews.filter { $0 === host }.count == 1)
+        expectHostFits()
+    }
 }

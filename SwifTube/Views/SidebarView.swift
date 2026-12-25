@@ -172,6 +172,7 @@ struct SidebarView: View {
                 .padding(.bottom, 12)
             }
             .softVerticalScrollEdges()
+            .scrollBounceBehavior(.basedOnSize)
 
             SidebarRow(symbol: "gearshape", title: "Settings", selected: app.route.isSettings, iconsOnly: iconsOnly) {
                 if case .settings(let section) = app.route {

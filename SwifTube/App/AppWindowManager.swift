@@ -164,22 +164,123 @@ enum SingleInstanceGuard {
 /// the window's content view is flipped, sending the PiP window below the
 /// video before it snaps into place. Host SwiftUI's view inside a standard
 /// non-flipped container so the window-relative geometry is unambiguous.
-private final class NonFlippedWindowContentView: NSView {
+///
+/// The host is kept rigidly pinned to the container's bounds. Autoresizing
+/// alone can leave the hosting view taller than the window after repeated
+/// Dynamic Theater shrink/expand cycles; because the container is non-flipped
+/// that excess height appears as the whole UI being clipped off the top.
+@MainActor
+final class NonFlippedWindowContentView: NSView {
+    private weak var hostedView: NSView?
+    nonisolated(unsafe) private var layoutObservers: [NSObjectProtocol] = []
+    private var isFittingHost = false
+    private var hostFitScheduled = false
+
     override var isFlipped: Bool { false }
+
+    deinit {
+        layoutObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    func install(host: NSView) {
+        removeLayoutObservers()
+        host.removeFromSuperview()
+        addSubview(host)
+        hostedView = host
+        host.autoresizingMask = [.width, .height]
+        host.postsFrameChangedNotifications = true
+        fitHostedViewToBounds()
+
+        let center = NotificationCenter.default
+        layoutObservers.append(center.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: host,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleHostFit()
+            }
+        })
+        layoutObservers.append(center.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: self.window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.fitHostedViewToBounds()
+            }
+        })
+    }
+
+    func fitHostedViewToBounds() {
+        guard !isFittingHost, let host = hostedView ?? subviews.first else { return }
+        let target = bounds
+        let needsFit = abs(host.frame.minX - target.minX) > 0.5
+            || abs(host.frame.minY - target.minY) > 0.5
+            || abs(host.frame.width - target.width) > 0.5
+            || abs(host.frame.height - target.height) > 0.5
+        guard needsFit else { return }
+        isFittingHost = true
+        defer { isFittingHost = false }
+        host.frame = target
+        host.autoresizingMask = [.width, .height]
+    }
+
+    private func scheduleHostFit() {
+        guard !isFittingHost, !hostFitScheduled else { return }
+        hostFitScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hostFitScheduled = false
+                self.fitHostedViewToBounds()
+            }
+        }
+    }
+
+    private func removeLayoutObservers() {
+        let center = NotificationCenter.default
+        layoutObservers.forEach(center.removeObserver)
+        layoutObservers.removeAll()
+    }
+
+    override func layout() {
+        super.layout()
+        fitHostedViewToBounds()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitHostedViewToBounds()
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        fitHostedViewToBounds()
+    }
 }
 
 @MainActor
 enum WindowContentViewContainer {
     static func installIfNeeded(on window: NSWindow) {
-        guard let host = window.contentView, !(host is NonFlippedWindowContentView) else { return }
+        if let container = window.contentView as? NonFlippedWindowContentView {
+            container.fitHostedViewToBounds()
+            return
+        }
+        guard let host = window.contentView else { return }
         let container = NonFlippedWindowContentView(frame: host.frame)
         container.wantsLayer = true
         container.autoresizingMask = [.width, .height]
         window.contentView = container
-        host.removeFromSuperview()
-        host.frame = container.bounds
-        host.autoresizingMask = [.width, .height]
-        container.addSubview(host)
+        container.install(host: host)
+        container.fitHostedViewToBounds()
+    }
+
+    /// Watchdog hook used after external window-frame changes to verify the
+    /// SwiftUI host still matches the window's content bounds.
+    static func fitIfNeeded(on window: NSWindow?) {
+        guard let container = window?.contentView as? NonFlippedWindowContentView else { return }
+        container.fitHostedViewToBounds()
     }
 }
 

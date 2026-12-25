@@ -371,12 +371,19 @@ private struct TabScrollKeeper: NSViewRepresentable {
         func update(key: TabScrollKey?, memory: TabScrollMemory) {
             self.memory = memory
             if key != self.key {
-                // Leave the old route's saved target intact if it is still
-                // pending; a partial loading offset must not replace it.
-                if pendingRestoreTarget == nil { saveCurrentOffset() }
-                cancelPendingRestore()
-                self.key = key
-                beginRestoreIfConnected()
+                // `routeContent` is keyed by `activeTabID`. During a tab switch
+                // SwiftUI can deliver the new environment tab ID to the old
+                // view just before dismantling it; never rebind that keeper to
+                // the incoming tab (which would corrupt its saved offset).
+                let tabChanged = self.key != nil && key != nil && self.key?.tabID != key?.tabID
+                if !tabChanged {
+                    // Leave the old route's saved target intact if it is still
+                    // pending; a partial loading offset must not replace it.
+                    if pendingRestoreTarget == nil { saveCurrentOffset() }
+                    cancelPendingRestore()
+                    self.key = key
+                    beginRestoreIfConnected()
+                }
             } else if pendingRestoreTarget != nil {
                 applyPendingRestoreIfNeeded()
             }
@@ -502,12 +509,26 @@ private struct TabScrollKeeper: NSViewRepresentable {
             )
         }
 
+        private static let restoreTimeout: TimeInterval = 2.0
+
         private func beginRestoreIfConnected() {
             guard let key, let memory, clipView != nil, scrollView != nil else { return }
             cancelPendingRestore()
             let saved = max(0, memory.offset(for: key))
             savedOffset = saved
             pendingRestoreTarget = saved
+            let generation = restoreGeneration
+            // Never let a restore target that cannot be reached (for example
+            // because the new feed is still growing) hold the page hostage and
+            // snap back every layout change. Release it after a short timeout.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreTimeout) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isDetached,
+                          self.restoreGeneration == generation,
+                          self.pendingRestoreTarget != nil else { return }
+                    self.cancelPendingRestore()
+                }
+            }
             applyPendingRestoreIfNeeded()
         }
 

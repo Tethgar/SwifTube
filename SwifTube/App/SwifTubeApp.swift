@@ -717,6 +717,7 @@ struct WindowConfigurator: NSViewRepresentable {
         private var showsTrafficLightBackdrop: Bool
         private var blackWindowBacking: Bool
         private var appliedChromeVisibility: Bool?
+        private weak var minSizeConfiguredWindow: NSWindow?
         private var hideWorkItem: DispatchWorkItem?
         private var chromeAnimationGeneration = 0
         private weak var capsuleView: TitlebarCapsuleView?
@@ -763,7 +764,13 @@ struct WindowConfigurator: NSViewRepresentable {
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
             window.isMovableByWindowBackground = true
-            window.minSize = NSSize(width: AppWindowMetrics.minWidth, height: AppWindowMetrics.minHeight)
+            // Dynamic Theater temporarily lowers minSize while its window is
+            // collapsed. Only seed the baseline once per window so a SwiftUI
+            // re-render cannot overwrite that temporary constraint mid-flight.
+            if minSizeConfiguredWindow !== window {
+                window.minSize = NSSize(width: AppWindowMetrics.minWidth, height: AppWindowMetrics.minHeight)
+                minSizeConfiguredWindow = window
+            }
             // Keep native window chrome and the transparent title bar in step
             // with the app's color mode instead of the system appearance.
             window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)

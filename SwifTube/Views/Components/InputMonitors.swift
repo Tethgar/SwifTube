@@ -1639,10 +1639,23 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             }
 
             if awaitingShrinkSettle {
-                let settled = shrunkTargetFrame.map { isFrame(window.frame, near: $0) } ?? true
-                if settled || now >= frameSettleDeadline {
+                let target = shrunkTargetFrame
+                let settled = target.map { isFrame(window.frame, near: $0) } ?? true
+                if settled {
                     awaitingShrinkSettle = false
                     lastObservedWindowFrame = window.frame
+                    WindowContentViewContainer.fitIfNeeded(on: window)
+                    notifyPhase(.shrunk)
+                } else if now >= frameSettleDeadline {
+                    // An interrupted animation must never leave the window at
+                    // an intermediate height; snap to the settled target while
+                    // preserving any user move made during the animation.
+                    if let target {
+                        window.setFrame(snapFrame(target, preservingTopOf: window.frame), display: true, animate: false)
+                    }
+                    awaitingShrinkSettle = false
+                    lastObservedWindowFrame = window.frame
+                    WindowContentViewContainer.fitIfNeeded(on: window)
                     notifyPhase(.shrunk)
                 } else {
                     lastObservedWindowFrame = window.frame
@@ -1650,11 +1663,25 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 }
             }
             if awaitingExpandSettle {
-                let settled = expandedFrame.map { isFrame(window.frame, near: $0) } ?? true
-                if settled || now >= frameSettleDeadline {
+                let target = expandedFrame
+                let settled = target.map { isFrame(window.frame, near: $0) } ?? true
+                if settled {
                     awaitingExpandSettle = false
                     restoreAutosaveNameIfNeeded(window: window, save: true)
                     expandedFrame = window.frame
+                    WindowContentViewContainer.fitIfNeeded(on: window)
+                    notifyPhase(.expanded)
+                } else if now >= frameSettleDeadline {
+                    // If AppKit's expand animation was interrupted, re-assert
+                    // the saved size instead of accepting a half-expanded
+                    // window as the new expanded state.
+                    if let target {
+                        window.setFrame(snapFrame(target, preservingTopOf: window.frame), display: true, animate: false)
+                    }
+                    awaitingExpandSettle = false
+                    restoreAutosaveNameIfNeeded(window: window, save: true)
+                    expandedFrame = window.frame
+                    WindowContentViewContainer.fitIfNeeded(on: window)
                     notifyPhase(.expanded)
                 } else {
                     return
@@ -1779,6 +1806,15 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 && abs(frame.height - target.height) <= tolerance
         }
 
+        private func snapFrame(_ target: CGRect, preservingTopOf current: CGRect) -> CGRect {
+            CGRect(
+                x: current.minX,
+                y: current.maxY - target.height,
+                width: target.width,
+                height: target.height
+            )
+        }
+
         @MainActor
         private func videoScreenRect(from view: MonitorView, window: NSWindow) -> CGRect? {
             guard videoFrame.width > 1, videoFrame.height > 1 else { return nil }
@@ -1830,6 +1866,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             expandFrameGeneration += 1
             frameSettleDeadline = CACurrentMediaTime() + 1.0
             window.setFrame(target, display: true, animate: animated)
+            WindowContentViewContainer.fitIfNeeded(on: window)
             notifyPhase(animated ? .shrinking : .shrunk)
         }
 
@@ -1868,12 +1905,14 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                               self.awaitingExpandSettle,
                               self.expandFrameGeneration == generation else { return }
                         self.targetWindow?.setFrame(expanded, display: true, animate: true)
+                        WindowContentViewContainer.fitIfNeeded(on: self.targetWindow)
                     }
                 }
             } else {
                 awaitingExpandSettle = false
                 expandFrameGeneration += 1
                 window.setFrame(expanded, display: true, animate: false)
+                WindowContentViewContainer.fitIfNeeded(on: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = window.frame
                 notifyPhase(.expanded)
@@ -1900,6 +1939,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             }
             window.setFrameAutosaveName(name)
             if save { window.saveFrame(usingName: name) }
+            WindowContentViewContainer.fitIfNeeded(on: window)
             originalAutosaveName = nil
         }
 
@@ -1926,6 +1966,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             // which may be the Dynamic Theater collapsed viewport height.
             // Re-apply the pre-shrunken frame captured before the transition.
             window.setFrame(frame, display: true, animate: false)
+            WindowContentViewContainer.fitIfNeeded(on: window)
             if let name, !name.isEmpty {
                 window.saveFrame(usingName: name)
             }
@@ -1967,6 +2008,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 awaitingExpandSettle = false
                 expandMinSizeIfNeeded(window: window)
                 window.setFrame(expanded, display: true, animate: false)
+                WindowContentViewContainer.fitIfNeeded(on: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = nil
             } else if hadSuspendedState {
