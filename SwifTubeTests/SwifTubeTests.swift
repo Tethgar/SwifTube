@@ -4446,7 +4446,7 @@ struct PlayerTransitionModelTests {
     @Test @MainActor func windowContentViewContainerClampsOversizedHostAfterResize() async throws {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 786, height: 767),
-            styleMask: [.titled],
+            styleMask: [.titled, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -4462,12 +4462,18 @@ struct PlayerTransitionModelTests {
 
         func expectHostFits() {
             guard let container else { return }
+            let contentSize = window.contentRect(forFrameRect: window.frame).size
+            #expect(abs(container.frame.width - contentSize.width) < 0.5)
+            #expect(abs(container.frame.height - contentSize.height) < 0.5)
+            #expect(abs(container.frame.width - window.frame.width) < 0.5)
+            #expect(abs(container.frame.height - window.frame.height) < 0.5)
             let bounds = container.bounds
             #expect(abs(host.frame.minX - bounds.minX) < 0.5)
             #expect(abs(host.frame.minY - bounds.minY) < 0.5)
             #expect(abs(host.frame.width - bounds.width) < 0.5)
             #expect(abs(host.frame.height - bounds.height) < 0.5)
         }
+        expectHostFits()
 
         for _ in 0..<4 {
             window.setFrame(NSRect(x: 0, y: 642, width: 786, height: 442), display: false)
@@ -4485,6 +4491,13 @@ struct PlayerTransitionModelTests {
         host.frame = NSRect(x: 0, y: 0, width: 786, height: 1010)
         container?.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(50))
+        expectHostFits()
+
+        // Even if AppKit frame-change notifications are suppressed, the frame
+        // observation must still re-pin the hosting view.
+        host.postsFrameChangedNotifications = false
+        host.frame = NSRect(x: 0, y: 0, width: 786, height: 1092)
+        try await Task.sleep(for: .milliseconds(100))
         expectHostFits()
 
         // Reinstalling must not wrap the container again or add a second host.
