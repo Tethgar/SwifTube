@@ -911,10 +911,62 @@ enum WatchMiniPlayerPullGesture {
     }
 }
 
+/// Tracks whether the current scroll gesture is still a deliberate pull past
+/// the top of the Watch page. Once the page scrolls away from the top, the
+/// same gesture must not turn into a minimize pull when it reverses back up;
+/// a fresh gesture has to start at the top.
+struct WatchMiniPlayerPullEligibility: Equatable, Sendable {
+    enum Decision: Equatable, Sendable {
+        case ignore
+        case cancelTransition
+        case accumulate
+    }
+
+    private(set) var isEligible = false
+
+    mutating func begin(inside: Bool, atTop: Bool) {
+        isEligible = inside && atTop
+    }
+
+    mutating func reset() {
+        isEligible = false
+    }
+
+    mutating func decide(isAtTop: Bool, didBeginTransition: Bool) -> Decision {
+        guard isEligible else { return .ignore }
+        guard isAtTop else {
+            isEligible = false
+            return didBeginTransition ? .cancelTransition : .ignore
+        }
+        return .accumulate
+    }
+}
+
+extension WatchMiniPlayerPullEligibility {
+    /// True when the event hit-tests inside a nested scroll view (such as the
+    /// Watch sidebar playlist panel) rather than the outer page scroll view.
+    /// Those events belong to the inner list and must not drive the page's
+    /// pull-to-minimize gesture.
+    @MainActor
+    static func containsNestedScrollView(startingAt view: NSView?) -> Bool {
+        var scrollViewCount = 0
+        var current = view
+        while let candidate = current {
+            if candidate is NSScrollView {
+                scrollViewCount += 1
+                if scrollViewCount > 1 { return true }
+            }
+            current = candidate.superview
+        }
+        return false
+    }
+}
+
 /// Watches vertical scroll gestures on the watch page. A gesture that begins
 /// at the top and continues past it drives an interactive minimize of the
 /// video into the mini player. Eligibility (inside + at top) is latched at
-/// gesture start, and momentum never begins a new transition.
+/// gesture start, invalidated as soon as the page leaves the top, and momentum
+/// never begins a new transition.
 struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
     let isEnabled: Bool
     let isAtTop: Bool
@@ -973,7 +1025,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
 
         private var tracker = WatchMiniPlayerPullGesture.makeTracker()
         private var rawDistance: CGFloat = 0
-        private var eligible = false
+        private var eligibility = WatchMiniPlayerPullEligibility()
         private var didBeginTransition = false
         private var pullRequiresConfirmation = false
         private var wheelResetTask: Task<Void, Never>?
@@ -1030,7 +1082,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             self.onUpdate = onUpdate
             self.onEnd = onEnd
             self.onCancel = onCancel
-            if !isEnabled {
+            if !isEnabled || !isAtTop {
                 cancelTracking(notify: true)
             }
         }
@@ -1042,7 +1094,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             let shouldNotify = didBeginTransition
             tracker.cancel()
             rawDistance = 0
-            eligible = false
+            eligibility.reset()
             didBeginTransition = false
             pullRequiresConfirmation = false
             if notify, shouldNotify {
@@ -1057,7 +1109,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             let shouldNotify = didBeginTransition
             let release = tracker.end(at: CACurrentMediaTime())
             rawDistance = 0
-            eligible = false
+            eligibility.reset()
             didBeginTransition = false
             pullRequiresConfirmation = false
             if shouldNotify {
@@ -1076,9 +1128,21 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
         }
 
         @MainActor
+        private func isOverNestedScrollView(_ event: NSEvent, in window: NSWindow) -> Bool {
+            guard let hitView = window.contentView?.hitTest(event.locationInWindow) else {
+                return false
+            }
+            return WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: hitView)
+        }
+
+        @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard event.momentumPhase.isEmpty else { return event }
             guard isEnabled, let view, let window = view.window, event.window === window else {
+                return event
+            }
+            guard !isOverNestedScrollView(event, in: window) else {
+                cancelTracking(notify: true)
                 return event
             }
             guard !SearchOverlayScrollGate.isActive else {
@@ -1102,9 +1166,9 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
                     tracker.cancel()
                     rawDistance = 0
                     didBeginTransition = false
-                    eligible = inside && isAtTop
+                    eligibility.begin(inside: inside, atTop: isAtTop)
                     pullRequiresConfirmation = false
-                    if eligible {
+                    if eligibility.isEligible {
                         pullRequiresConfirmation = WatchPullTriggerPolicy.requiresConfirmation(
                             topEntryTime: topEntryTime,
                             now: CACurrentMediaTime()
@@ -1113,32 +1177,36 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
                     }
                     return event
                 }
-                guard eligible, tracker.isTracking else { return event }
+                guard eligibility.isEligible, tracker.isTracking else { return event }
+                switch eligibility.decide(isAtTop: isAtTop, didBeginTransition: didBeginTransition) {
+                case .ignore:
+                    cancelTracking(notify: false)
+                    return event
+                case .cancelTransition:
+                    rawDistance = 0
+                    cancelTracking(notify: true)
+                    return event
+                case .accumulate:
+                    break
+                }
                 if phase.contains(.ended) {
                     if didBeginTransition {
                         let release = tracker.end(at: event.timestamp)
                         rawDistance = 0
-                        eligible = false
+                        eligibility.reset()
                         didBeginTransition = false
                         pullRequiresConfirmation = false
                         onEnd(release)
                     } else {
                         tracker.cancel()
                         rawDistance = 0
-                        eligible = false
+                        eligibility.reset()
                         pullRequiresConfirmation = false
                     }
                     return event
                 }
                 guard abs(dy) >= abs(dx) else {
                     cancelTracking(notify: true)
-                    return event
-                }
-                // If the gesture began at the top but the page scrolled away
-                // first, wait until it is back at the top before pulling the
-                // player out of the page.
-                if !didBeginTransition, !isAtTop {
-                    rawDistance = 0
                     return event
                 }
                 rawDistance = max(0, rawDistance + dy)
@@ -1157,14 +1225,14 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
                 guard inside, isAtTop, dy > 0, abs(dy) >= abs(dx) else { return event }
                 tracker.begin(at: event.timestamp)
                 rawDistance = 0
-                eligible = true
+                eligibility.begin(inside: true, atTop: true)
                 didBeginTransition = false
                 pullRequiresConfirmation = WatchPullTriggerPolicy.requiresConfirmation(
                     topEntryTime: topEntryTime,
                     now: CACurrentMediaTime()
                 )
             } else {
-                guard inside, dy > 0, abs(dy) >= abs(dx) else {
+                guard inside, isAtTop, dy > 0, abs(dy) >= abs(dx) else {
                     cancelTracking(notify: true)
                     return event
                 }

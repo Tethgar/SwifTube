@@ -4151,6 +4151,56 @@ struct PlayerTransitionModelTests {
         #expect(!WatchPullTriggerPolicy.requiresConfirmation(topEntryTime: 100, now: 99.9))
     }
 
+    @Test func watchMiniPlayerPullEligibilityEndsWhenPageLeavesTop() {
+        var eligibleAtTop = WatchMiniPlayerPullEligibility()
+        eligibleAtTop.begin(inside: true, atTop: true)
+        #expect(eligibleAtTop.isEligible)
+        #expect(eligibleAtTop.decide(isAtTop: true, didBeginTransition: false) == .accumulate)
+
+        // Scrolling down leaves the top and permanently ends this gesture's
+        // pull eligibility; reversing back to the top in the same gesture must
+        // not start a minimize or bypass the recent-top confirmation.
+        #expect(eligibleAtTop.decide(isAtTop: false, didBeginTransition: false) == .ignore)
+        #expect(!eligibleAtTop.isEligible)
+        #expect(eligibleAtTop.decide(isAtTop: true, didBeginTransition: false) == .ignore)
+
+        var offTop = WatchMiniPlayerPullEligibility()
+        offTop.begin(inside: true, atTop: false)
+        #expect(!offTop.isEligible)
+        #expect(offTop.decide(isAtTop: true, didBeginTransition: false) == .ignore)
+
+        var outside = WatchMiniPlayerPullEligibility()
+        outside.begin(inside: false, atTop: true)
+        #expect(!outside.isEligible)
+
+        // If the page leaves the top after a minimize has already started,
+        // the transition is canceled instead of continuing on stale top state.
+        var transition = WatchMiniPlayerPullEligibility()
+        transition.begin(inside: true, atTop: true)
+        #expect(transition.decide(isAtTop: false, didBeginTransition: true) == .cancelTransition)
+        #expect(!transition.isEligible)
+        transition.begin(inside: true, atTop: true)
+        #expect(transition.isEligible)
+        transition.reset()
+        #expect(!transition.isEligible)
+    }
+
+    @Test @MainActor func watchPullMonitorIgnoresEventsOverNestedScrollViews() {
+        let outer = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 1200))
+        outer.documentView = content
+        let inner = NSScrollView(frame: NSRect(x: 500, y: 0, width: 280, height: 260))
+        content.addSubview(inner)
+        let innerContent = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 900))
+        inner.documentView = innerContent
+
+        #expect(!WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: nil))
+        #expect(!WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: content))
+        #expect(!WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: outer))
+        #expect(WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: innerContent))
+        #expect(WatchMiniPlayerPullEligibility.containsNestedScrollView(startingAt: inner))
+    }
+
     @Test func watchMiniPlayerPullRequiresLongerDrag() {
         var tracker = WatchMiniPlayerPullGesture.makeTracker()
         tracker.begin(at: 0)
