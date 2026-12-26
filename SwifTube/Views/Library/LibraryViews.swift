@@ -242,6 +242,173 @@ struct HistoryTimelineGroup: Identifiable {
     var id: String { label }
 }
 
+enum HistorySource: String, CaseIterable, Identifiable {
+    case youTube
+    case local
+
+    var id: String { rawValue }
+    var title: String { self == .youTube ? "YouTube" : "Local" }
+    var symbolName: String { self == .youTube ? "play.rectangle" : "internaldrive" }
+}
+
+@MainActor
+final class WeakNSViewReference {
+    weak var view: NSView?
+}
+
+struct NSViewReferenceReader: NSViewRepresentable {
+    let reference: WeakNSViewReference
+
+    func makeNSView(context: Context) -> ReferenceView {
+        let view = ReferenceView()
+        view.reference = reference
+        return view
+    }
+
+    func updateNSView(_ nsView: ReferenceView, context: Context) {
+        nsView.reference = reference
+        reference.view = nsView
+    }
+
+    final class ReferenceView: NSView {
+        weak var reference: WeakNSViewReference?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                if reference?.view === self { reference?.view = nil }
+            } else {
+                reference?.view = self
+            }
+        }
+    }
+}
+
+/// Dismisses the history search on clicks outside the search control while
+/// allowing the adjacent YouTube/Local source toggle to stay interactive.
+struct HistoryOutsideClickMonitor: NSViewRepresentable {
+    var isActive: Bool
+    var ignoredReference: WeakNSViewReference
+    var onOutsideClick: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        MonitorView()
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        nsView.ignoredReference = ignoredReference
+        nsView.onOutsideClick = onOutsideClick
+        nsView.setActive(isActive)
+    }
+
+    final class MonitorView: NSView {
+        var onOutsideClick: (() -> Void)?
+        var ignoredReference: WeakNSViewReference?
+        nonisolated(unsafe) private var monitor: Any?
+        private var active = false
+
+        func setActive(_ newValue: Bool) {
+            guard newValue != active else { return }
+            active = newValue
+            if active {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                    guard let self, let window = self.window, event.window === window else { return event }
+                    let hit = self.convert(self.bounds, to: nil)
+                    if hit.contains(event.locationInWindow) { return event }
+                    if let ignored = self.ignoredReference?.view, ignored.window === window {
+                        let ignoredFrame = ignored.convert(ignored.bounds, to: nil)
+                        if ignoredFrame.contains(event.locationInWindow) { return event }
+                    }
+                    let callback = self.onOutsideClick
+                    DispatchQueue.main.async { callback?() }
+                    return event
+                }
+            } else if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { setActive(false) }
+        }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
+
+/// Chooses which history rows appear in the History list. YouTube is the
+/// default source; local mode exposes the exact in-app watch timestamps kept
+/// for resume/progress even when a video also appears in YouTube history.
+enum HistoryVisibility {
+    static func entries(_ history: [HistoryEntry], source: HistorySource) -> [HistoryEntry] {
+        switch source {
+        case .youTube:
+            return history.filter(\.isImported)
+        case .local:
+            return history.enumerated().compactMap { index, entry -> (Int, HistoryEntry)? in
+                guard let localWatchedAt = entry.localWatchedAt else { return nil }
+                var display = entry
+                display.watchedAt = localWatchedAt
+                display.isImported = false
+                display.importedPrecision = nil
+                display.importedDateLabel = nil
+                return (index, display)
+            }.sorted { lhs, rhs in
+                if lhs.1.watchedAt != rhs.1.watchedAt {
+                    return lhs.1.watchedAt > rhs.1.watchedAt
+                }
+                return lhs.0 < rhs.0
+            }.map(\.1)
+        }
+    }
+}
+
+/// Case- and diacritic-insensitive History search across video titles and
+/// channel names. Every whitespace-separated term must match.
+enum HistorySearch {
+    static func filter(_ entries: [HistoryEntry], query: String) -> [HistoryEntry] {
+        let terms = query
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard !terms.isEmpty else { return entries }
+        return entries.filter { entry in
+            let haystack = "\(entry.video.title) \(entry.video.channelName)"
+            return terms.allSatisfy { term in
+                haystack.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+    }
+}
+
+/// Slices the History list into fixed-size pages (10 videos by default, up to
+/// 100). Pure so page clamping and boundaries can be unit tested.
+enum HistoryPagination {
+    static let defaultPageSize = 10
+    static let maxPageSize = 100
+    static let pageSizeOptions = [10, 25, 50, 100]
+
+    struct Page {
+        let entries: [HistoryEntry]
+        let index: Int
+        let pageCount: Int
+    }
+
+    static func page(_ entries: [HistoryEntry], pageSize requestedSize: Int = defaultPageSize,
+                     requestedIndex: Int) -> Page {
+        guard !entries.isEmpty else { return Page(entries: [], index: 0, pageCount: 0) }
+        let size = min(max(requestedSize, 1), maxPageSize)
+        let pageCount = (entries.count + size - 1) / size
+        let index = min(max(requestedIndex, 0), pageCount - 1)
+        let start = index * size
+        let end = min(start + size, entries.count)
+        return Page(entries: Array(entries[start..<end]), index: index, pageCount: pageCount)
+    }
+}
+
 /// Buckets history entries into the History page's timeline sections. Kept
 /// pure so grouping and ordering can be tested without rendering SwiftUI.
 enum HistoryTimeline {
@@ -283,87 +450,140 @@ private enum HistoryDisplayRow: Identifiable {
 }
 
 struct HistoryView: View {
+    nonisolated static let defaultHeaderHeight: CGFloat = 36
+    /// Minimum footer width that can fit the page-size cluster, centered sync
+    /// pill, and pagination cluster on one line without overlapping.
+    nonisolated static let inlineFooterMinWidth: CGFloat = 560
+
+    /// Offset for the pull-to-refresh pill below the measured History header.
+    nonisolated static func refreshIndicatorOffset(headerHeight: CGFloat) -> CGFloat {
+        (headerHeight > 1 ? headerHeight : defaultHeaderHeight) + 10
+    }
+
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
-    @State private var showClearConfirmation = false
     @State private var syncingHistory = false
     @State private var didAutoRepairHistory = false
     @State private var timelineNow = Date()
+    @State private var requestedPage = 0
+    @State private var pageSize = HistoryPagination.defaultPageSize
+    @State private var showPageSizeMenu = false
+    @State private var searchText = ""
+    @State private var searchExpanded = false
+    @State private var historySource: HistorySource = .youTube
+    @State private var sourceToggleReference = WeakNSViewReference()
+    @State private var isAtTop = true
+    @State private var pullProgress: CGFloat = 0
+    @State private var headerHeight: CGFloat = HistoryView.defaultHeaderHeight
+    @State private var footerWidth: CGFloat = 0
+    @FocusState private var searchFocused: Bool
 
     private var syncingDisplayed: Bool {
         syncingHistory || app.account.isImportingHistory
     }
 
+    private var showsRefreshIndicator: Bool {
+        pullProgress > 0 || syncingHistory
+    }
+
+    private var canPullToRefresh: Bool {
+        app.account.isSignedIn && !syncingDisplayed && !app.account.isSyncing
+    }
+
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var unfilteredHistory: [HistoryEntry] {
+        HistoryVisibility.entries(app.library.history, source: historySource)
+    }
+
+    private var visibleHistory: [HistoryEntry] {
+        HistorySearch.filter(unfilteredHistory, query: searchText)
+    }
+
+    private var page: HistoryPagination.Page {
+        HistoryPagination.page(visibleHistory, pageSize: pageSize, requestedIndex: requestedPage)
+    }
+
     private var groups: [HistoryTimelineGroup] {
-        HistoryTimeline.groups(app.library.history, now: timelineNow)
+        HistoryTimeline.groups(page.entries, now: timelineNow)
     }
 
     var body: some View {
-        ScrollView(.vertical) {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .center) {
-                    PageHeader(
-                        title: "History",
-                        subtitle: historySubtitle
-                    )
+                    PageHeader(title: "History")
                     Spacer()
-                    if app.account.isSignedIn {
-                        Button {
-                            syncFromAccount()
-                        } label: {
-                            HStack(spacing: 6) {
-                                if syncingDisplayed {
-                                    ProgressView().controlSize(.mini).tint(theme.textPrimary)
-                                } else {
-                                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 12, weight: .semibold))
-                                }
-                                Text(syncingDisplayed ? "Syncing…" : "Sync from YouTube").font(.system(size: 13, weight: .semibold))
-                            }
-                            .foregroundStyle(theme.textPrimary)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .glassSurface(
-                                in: Capsule(style: .continuous),
-                                interactive: true,
-                                fallbackFill: theme.chip,
-                                fallbackStroke: theme.hairline
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(app.account.isSyncing || syncingDisplayed)
-                        .help("Import watch history from your signed-in YouTube account")
+                    HStack(spacing: 10) {
+                        historySourceToggle
+                        historySearchControl
                     }
-                    if !app.library.history.isEmpty {
-                        Button {
-                            showClearConfirmation = true
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "trash").font(.system(size: 12, weight: .semibold))
-                                Text("Clear History").font(.system(size: 13, weight: .semibold))
-                            }
-                            .foregroundStyle(theme.textSecondary)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .glassSurface(
-                                in: Capsule(style: .continuous),
-                                interactive: true,
-                                fallbackFill: theme.chip,
-                                fallbackStroke: theme.hairline
-                            )
-                        }
-                        .buttonStyle(.plain)
+                    .fixedSize()
+                    .layoutPriority(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { _, height in
+                    if height > 1, abs(headerHeight - height) > 0.5 {
+                        headerHeight = height
                     }
                 }
+                .overlay(alignment: .top) {
+                    if showsRefreshIndicator {
+                        PullToRefreshPill(pullProgress: pullProgress, isRefreshing: syncingHistory)
+                            .offset(y: Self.refreshIndicatorOffset(headerHeight: headerHeight))
+                            .transition(
+                                .asymmetric(
+                                    insertion: .offset(y: -12)
+                                        .combined(with: .scale(scale: 0.72, anchor: .top))
+                                        .combined(with: .opacity),
+                                    removal: .offset(y: -8)
+                                        .combined(with: .scale(scale: 0.82, anchor: .top))
+                                        .combined(with: .opacity)
+                                )
+                            )
+                    }
+                }
+                .animation(.spring(response: 0.38, dampingFraction: 0.56, blendDuration: 0.12),
+                           value: showsRefreshIndicator)
+                .zIndex(1)
 
-                if app.library.history.isEmpty {
+                if unfilteredHistory.isEmpty {
+                    if historySource == .youTube {
+                        EmptyStateView(
+                            symbol: "clock.arrow.circlepath",
+                            title: app.account.isSignedIn ? "No synced watch history" : "No YouTube watch history",
+                            message: app.account.isSignedIn
+                                ? "Your YouTube account's watch history syncs automatically when SwifTube opens and when you view History. Use the YouTube / Local toggle above to view local watch history."
+                                : "Sign in to sync YouTube watch history, or use the YouTube / Local toggle above to view local watch history.",
+                            actionTitle: app.account.isSignedIn ? "Sync from YouTube" : "Find something to watch",
+                            action: { if app.account.isSignedIn { syncFromAccount() } else { app.goRoot(.home) } }
+                        )
+                        .frame(minHeight: 380)
+                    } else {
+                        EmptyStateView(
+                            symbol: "clock.arrow.circlepath",
+                            title: "No local watch history",
+                            message: "Videos you play in SwifTube will show up here with exact watch times and resume progress.",
+                            actionTitle: "Find something to watch",
+                            action: { app.goRoot(.home) }
+                        )
+                        .frame(minHeight: 380)
+                    }
+                } else if visibleHistory.isEmpty {
                     EmptyStateView(
-                        symbol: "clock.arrow.circlepath",
-                        title: "No watch history",
-                        message: app.account.isSignedIn
-                            ? "Videos you play will show up here with your progress, ready to resume. Your YouTube account's watch history syncs automatically when SwifTube opens and when you view History."
-                            : "Videos you play will show up here with your progress, ready to resume.",
-                        actionTitle: app.account.isSignedIn ? "Sync from YouTube" : "Find something to watch",
-                        action: { if app.account.isSignedIn { syncFromAccount() } else { app.goRoot(.home) } }
+                        symbol: "magnifyingglass",
+                        title: "No matching videos",
+                        message: "No videos in your \(historySource == .youTube ? "YouTube" : "local") history match \"\(trimmedSearchText)\".",
+                        actionTitle: "Clear Search",
+                        action: {
+                            searchText = ""
+                            searchFocused = true
+                        }
                     )
                     .frame(minHeight: 380)
                 } else {
@@ -382,12 +602,58 @@ struct HistoryView: View {
                         }
                     }
                 }
+                if !unfilteredHistory.isEmpty {
+                    historyBottomControls
+                }
             }
             .padding(.horizontal, 26)
             .padding(.top, TopBarView.minimalContentTopInset)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .id("historyTop")
             .preserveTabScrollPosition(.history)
+            }
+            .onChange(of: page.index) { _, _ in
+                proxy.scrollTo("historyTop", anchor: .top)
+            }
+            .onChange(of: pageSize) { _, _ in
+                proxy.scrollTo("historyTop", anchor: .top)
+            }
+            .onChange(of: searchText) { _, _ in
+                proxy.scrollTo("historyTop", anchor: .top)
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top <= 1
+            } action: { _, atTop in
+                if atTop != isAtTop { isAtTop = atTop }
+            }
+            .background(
+                HomePullToRefreshMonitor(
+                    isEnabled: canPullToRefresh,
+                    isAtTop: isAtTop,
+                    onPull: { pullProgress = $0 },
+                    onRefresh: { syncFromAccount() }
+                )
+            )
+        }
+        .onDisappear {
+            historySource = .youTube
+        }
+        .onChange(of: app.account.accountKey) { _, _ in
+            requestedPage = 0
+            collapseSearch()
+            historySource = .youTube
+        }
+        .onChange(of: app.account.isSignedIn) { _, _ in
+            requestedPage = 0
+            collapseSearch()
+            historySource = .youTube
+        }
+        .onChange(of: searchText) { _, _ in requestedPage = 0 }
+        .onChange(of: historySource) { _, _ in requestedPage = 0 }
+        .onChange(of: page.pageCount) { _, newCount in
+            let lastPage = max(0, newCount - 1)
+            if requestedPage > lastPage { requestedPage = lastPage }
         }
         .task {
             timelineNow = Date()
@@ -410,15 +676,6 @@ struct HistoryView: View {
             didAutoRepairHistory = true
             if !syncingHistory { syncFromAccount() }
         }
-        .confirmationDialog("Clear your entire watch history?", isPresented: $showClearConfirmation) {
-            Button("Clear History", role: .destructive) {
-                app.library.clearHistory()
-                app.showToast("Watch history cleared", style: .success)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This removes all locally saved videos and resume positions. It cannot be undone.")
-        }
     }
 
     private var displayRows: [HistoryDisplayRow] {
@@ -430,13 +687,311 @@ struct HistoryView: View {
         return rows
     }
 
-    private var historySubtitle: String {
-        let count = app.library.history.count
-        if count == 0 {
-            return app.account.isSignedIn ? "Videos you watch here and on YouTube appear here" : "Videos you watch appear here"
+    private var syncFromYouTubeButton: some View {
+        Button {
+            syncFromAccount()
+        } label: {
+            HStack(spacing: 7) {
+                if syncingDisplayed {
+                    ProgressView().controlSize(.mini).tint(theme.textPrimary)
+                } else {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                Text(syncingDisplayed ? "Syncing…" : "Sync from YouTube")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(theme.textPrimary)
+            .padding(.horizontal, 13)
+            .frame(height: 36)
+            .glassSurface(
+                in: Capsule(style: .continuous),
+                interactive: true,
+                fallbackFill: theme.chip,
+                fallbackStroke: theme.hairline
+            )
+            .contentShape(Capsule(style: .continuous))
         }
-        let base = "\(count) video\(count == 1 ? "" : "s")"
-        return app.account.isSignedIn ? "\(base) · synced with your YouTube account" : "\(base) · stored only on this Mac"
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(app.account.isSyncing || syncingDisplayed)
+        .help(syncingDisplayed ? "Syncing YouTube watch history" : "Sync watch history from YouTube")
+        .accessibilityLabel("Sync from YouTube")
+    }
+
+    private var historySearchControl: some View {
+        HStack(spacing: 6) {
+            if searchExpanded {
+                TextField(historySource == .youTube ? "Search YouTube history" : "Search local history", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.textPrimary)
+                    .focused($searchFocused)
+                    .frame(maxWidth: .infinity)
+                    .onExitCommand {
+                        collapseSearch()
+                    }
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            Button {
+                if searchExpanded {
+                    collapseSearch()
+                } else {
+                    withAnimation(.easeInOut(duration: 0.2)) { searchExpanded = true }
+                    DispatchQueue.main.async { searchFocused = true }
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(searchExpanded ? theme.accent : theme.textPrimary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(searchExpanded ? "Close history search" : "Search history")
+            .accessibilityLabel("Search history")
+        }
+        .padding(.leading, searchExpanded ? 12 : 4)
+        .padding(.trailing, searchExpanded ? 6 : 4)
+        .frame(width: searchExpanded ? 200 : 36, height: 36)
+        .glassSurface(
+            in: Capsule(style: .continuous),
+            interactive: true,
+            fallbackFill: theme.chip,
+            fallbackStroke: theme.hairline
+        )
+        .clipShape(Capsule(style: .continuous))
+        .animation(.easeInOut(duration: 0.2), value: searchExpanded)
+        .background(
+            HistoryOutsideClickMonitor(isActive: searchExpanded, ignoredReference: sourceToggleReference) {
+                collapseSearch()
+            }
+        )
+    }
+
+    private func collapseSearch() {
+        searchText = ""
+        withAnimation(.easeInOut(duration: 0.2)) {
+            searchExpanded = false
+        }
+        searchFocused = false
+    }
+
+    private var historySourceToggle: some View {
+        HStack(spacing: 2) {
+            historySourceSegment(.youTube)
+            historySourceSegment(.local)
+        }
+        .padding(3)
+        .glassSurface(
+            in: Capsule(style: .continuous),
+            interactive: false,
+            fallbackFill: theme.chip,
+            fallbackStroke: theme.hairline
+        )
+        .fixedSize()
+        .background(NSViewReferenceReader(reference: sourceToggleReference))
+    }
+
+    private func historySourceSegment(_ source: HistorySource) -> some View {
+        let isSelected = historySource == source
+        return Button {
+            guard historySource != source else { return }
+            historySource = source
+            requestedPage = 0
+            if searchExpanded {
+                DispatchQueue.main.async { searchFocused = true }
+            }
+        } label: {
+            Group {
+                if searchExpanded {
+                    Image(systemName: source.symbolName)
+                        .font(.system(size: 13, weight: .semibold))
+                } else {
+                    Text(source.title)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+            }
+            .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+            .padding(.horizontal, searchExpanded ? 10 : 14)
+            .padding(.vertical, 7)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? theme.hover : Color.clear)
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(source == .youTube ? "Show YouTube watch history" : "Show local watch history")
+        .accessibilityLabel(source == .youTube ? "Show YouTube watch history" : "Show local watch history")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var historyBottomControls: some View {
+        Group {
+            if footerWidth > 0, footerWidth < Self.inlineFooterMinWidth {
+                VStack(spacing: 16) {
+                    HStack(spacing: 12) {
+                        pageSizeControl
+                        Spacer(minLength: 12)
+                        if page.pageCount > 1 {
+                            paginationButtons
+                        }
+                    }
+                    if app.account.isSignedIn {
+                        syncFromYouTubeButton
+                    }
+                }
+            } else {
+                HStack(spacing: 12) {
+                    pageSizeControl
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if app.account.isSignedIn {
+                        syncFromYouTubeButton
+                    }
+                    HStack(spacing: 0) {
+                        if page.pageCount > 1 {
+                            paginationButtons
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { _, width in
+            if abs(footerWidth - width) > 0.5 {
+                footerWidth = width
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private var pageSizeControl: some View {
+        HStack(spacing: 8) {
+            Text("Videos per page")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textSecondary)
+            Button {
+                showPageSizeMenu.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("\(pageSize)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .glassSurface(
+                    in: Capsule(style: .continuous),
+                    interactive: true,
+                    fallbackFill: theme.chip,
+                    fallbackStroke: theme.hairline
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Choose how many videos to show per page")
+            .popover(isPresented: $showPageSizeMenu, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(HistoryPagination.pageSizeOptions, id: \.self) { size in
+                        Button {
+                            pageSize = size
+                            requestedPage = 0
+                            showPageSizeMenu = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("\(size) videos per page")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(theme.textPrimary)
+                                Spacer(minLength: 12)
+                                if size == pageSize {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(theme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(6)
+                .frame(minWidth: 170)
+            }
+        }
+    }
+
+    private var paginationButtons: some View {
+        HStack(spacing: 12) {
+            Button {
+                requestedPage = page.index - 1
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .frame(width: 36, height: 36)
+                    .glassSurface(
+                        in: Capsule(style: .continuous),
+                        interactive: true,
+                        fallbackFill: theme.chip,
+                        fallbackStroke: theme.hairline
+                    )
+                    .clipShape(Capsule(style: .continuous))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(page.index == 0)
+            .opacity(page.index == 0 ? 0.4 : 1)
+            .help("Previous page")
+            .accessibilityLabel("Previous page")
+
+            Text("Page \(page.index + 1) of \(page.pageCount)")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+
+            Button {
+                requestedPage = page.index + 1
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .frame(width: 36, height: 36)
+                    .glassSurface(
+                        in: Capsule(style: .continuous),
+                        interactive: true,
+                        fallbackFill: theme.chip,
+                        fallbackStroke: theme.hairline
+                    )
+                    .clipShape(Capsule(style: .continuous))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(page.index >= page.pageCount - 1)
+            .opacity(page.index >= page.pageCount - 1 ? 0.4 : 1)
+            .help("Next page")
+            .accessibilityLabel("Next page")
+        }
     }
 
     private func syncFromAccount() {

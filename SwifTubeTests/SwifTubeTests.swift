@@ -936,6 +936,17 @@ struct SwifTubeCoreTests {
         #expect(PlayerScrubBar.chapter(at: 10, in: lateStart) == nil)
     }
 
+    @Test func scrubBarTooltipFormatsPreviewTime() {
+        #expect(PlayerScrubBar.previewTimeText(fraction: 0, duration: 120) == "0:00")
+        #expect(PlayerScrubBar.previewTimeText(fraction: 0.5, duration: 120) == "1:00")
+        #expect(PlayerScrubBar.previewTimeText(fraction: 1, duration: 3723.9) == "1:02:03")
+        #expect(PlayerScrubBar.previewTimeText(fraction: 1.5, duration: 60) == "1:00")
+        #expect(PlayerScrubBar.previewTimeText(fraction: -1, duration: 60) == "0:00")
+        #expect(PlayerScrubBar.previewTimeText(fraction: nil, duration: 60) == nil)
+        #expect(PlayerScrubBar.previewTimeText(fraction: 0.5, duration: 0) == nil)
+        #expect(PlayerScrubBar.previewTimeText(fraction: 0.5, duration: .nan) == nil)
+    }
+
     @Test func scrubBarHeatmapSmoothingAndVisibility() {
         let markers = [
             HeatMarker(start: 0, duration: 20, intensity: 0),
@@ -3501,7 +3512,7 @@ struct AccountTests {
         #expect(store.mergeRemoteSearchHistory(["remote newest"]) == 0)
     }
 
-    @Test @MainActor func remoteHistoryDayDatesMarkImportedAndRepairLegacy() {
+    @Test @MainActor func remoteHistoryDayDatesMarkImportedAndRepairLegacy() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = Calendar.current.timeZone
         func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
@@ -3518,6 +3529,7 @@ struct AccountTests {
         let local = VideoItem(id: "localVid001", title: "Local", durationSeconds: 200)
         store.recordHistory(video: local, progress: 42, duration: 200)
         let localBefore = store.historyEntry(for: local.id)!
+        #expect(localBefore.localWatchedAt == localBefore.watchedAt)
 
         // Old-style imported rows with artificial one-hour-ago timestamps.
         let importedAt = localBefore.watchedAt - 86_400
@@ -3535,27 +3547,314 @@ struct AccountTests {
             remote("newVid00001", day: day), remote("localVid001", day: day),
         ]
         let merged = store.mergeRemoteHistory(entries, importedAt: localBefore.watchedAt + 10)
-        #expect(merged == 5, "four legacy repairs + one new import")
-        for id in ["legacyA0001", "legacyB0001", "legacyC0001", "legacyD0001", "newVid00001"] {
+        #expect(merged == 6, "four legacy repairs + local promotion + one new import")
+        for id in ["legacyA0001", "legacyB0001", "legacyC0001", "legacyD0001", "newVid00001", "localVid001"] {
             let entry = store.historyEntry(for: id)!
             #expect(entry.isImported)
             #expect(entry.watchedAt >= day && entry.watchedAt < day + 86_400)
             #expect(TimeFormat.historyDayLabel(for: entry.watchedAt, now: Date(timeIntervalSince1970: TimeInterval(localBefore.watchedAt)),
                                               calendar: calendar) == "Dec 16")
         }
-        // A genuinely local watch keeps its exact timestamp and relative label.
+        // A locally watched video that also appears in YouTube history is
+        // promoted to the imported timeline while keeping its resume progress.
         let localAfter = store.historyEntry(for: local.id)!
-        #expect(localAfter.watchedAt == localBefore.watchedAt)
-        #expect(!localAfter.isImported)
         #expect(localAfter.progress == 42)
+        #expect(localAfter.duration == 200)
+        #expect(localAfter.localWatchedAt == localBefore.watchedAt)
+        // Legacy/date-less rows are promoted for YouTube mode but must not
+        // gain fabricated local timestamps or appear in Local history.
+        let legacyAfter = try #require(store.historyEntry(for: "legacyA0001"))
+        #expect(legacyAfter.isImported)
+        #expect(legacyAfter.localWatchedAt == nil)
+        #expect(HistoryVisibility.entries(store.history, source: .local).map(\.video.id) == [local.id])
         // Re-syncing the same day is a no-op (no repeated timestamp churn).
         #expect(store.mergeRemoteHistory(entries, importedAt: localBefore.watchedAt + 20) == 0)
 
         let reopened = LibraryStore(path: path)
         #expect(reopened.historyEntry(for: "legacyA0001")?.isImported == true)
         #expect(reopened.historyEntry(for: "newVid00001")?.isImported == true)
-        #expect(reopened.historyEntry(for: local.id)?.isImported == false)
+        #expect(reopened.historyEntry(for: local.id)?.isImported == true)
+        #expect(reopened.historyEntry(for: local.id)?.progress == 42)
+        #expect(reopened.historyEntry(for: local.id)?.localWatchedAt == localBefore.watchedAt)
+        #expect(reopened.historyEntry(for: "legacyA0001")?.localWatchedAt == nil)
         #expect(reopened.historyEntry(for: "legacyA0001")?.watchedAt == store.historyEntry(for: "legacyA0001")?.watchedAt)
+    }
+
+    @Test func remoteHistoryAnchorsSyncedDayEntriesBelowLocalWatches() throws {
+        let (store, path) = makeStore()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let calendar = Calendar.current
+        let todayStart = Int(calendar.startOfDay(for: Date()).timeIntervalSince1970)
+        let local = VideoItem(id: "localVid001", title: "Local", durationSeconds: 300)
+        let raw = SQLiteDatabase(path: path)
+        let localJSON = String(data: try JSONEncoder().encode(local), encoding: .utf8)!
+        #expect(raw.execute(
+            "INSERT INTO history(video_id, json, watched_at, progress, duration, is_imported) VALUES(?, ?, ?, ?, ?, 0)",
+            [local.id, localJSON, todayStart + 12 * 3600, 42.0, 300.0]
+        ))
+        store.reloadAll()
+
+        let syncedOne = VideoItem(id: "syncedOne01", title: "Synced one", durationSeconds: 600)
+        let syncedTwo = VideoItem(id: "syncedTwo01", title: "Synced two", durationSeconds: 300)
+        let firstSync = [
+            RemoteHistoryEntry(video: syncedOne, progress: 120, watchedDay: todayStart),
+            RemoteHistoryEntry(video: syncedTwo, progress: 30, watchedDay: todayStart),
+        ]
+        let importedAt = todayStart + 18 * 3600
+        #expect(store.mergeRemoteHistory(firstSync, importedAt: importedAt) == 2)
+
+        let localEntry = try #require(store.historyEntry(for: local.id))
+        let one = try #require(store.historyEntry(for: syncedOne.id))
+        let two = try #require(store.historyEntry(for: syncedTwo.id))
+        #expect(localEntry.watchedAt == todayStart + 12 * 3600)
+        #expect(one.watchedAt < localEntry.watchedAt)
+        #expect(two.watchedAt < localEntry.watchedAt)
+        #expect(one.watchedAt > two.watchedAt)
+        #expect(one.watchedAt >= todayStart)
+
+        let groups = HistoryTimeline.groups(
+            store.history,
+            now: Date(timeIntervalSince1970: TimeInterval(importedAt)),
+            calendar: calendar
+        )
+        #expect(groups.first?.label == "Today")
+        #expect(groups.first?.entries.map(\.video.id) == [local.id, syncedOne.id, syncedTwo.id])
+
+        let syncedNew = VideoItem(id: "syncedNew01", title: "Synced new", durationSeconds: 60)
+        let secondSync = [
+            RemoteHistoryEntry(video: syncedNew, watchedDay: todayStart),
+            firstSync[0],
+            firstSync[1],
+        ]
+        #expect(store.mergeRemoteHistory(secondSync, importedAt: importedAt + 60) == 1)
+        #expect(store.history.prefix(4).map(\.video.id) == [
+            local.id, syncedNew.id, syncedOne.id, syncedTwo.id,
+        ])
+        #expect(store.mergeRemoteHistory(secondSync, importedAt: importedAt + 120) == 0)
+        #expect(store.history.prefix(4).map(\.video.id) == [
+            local.id, syncedNew.id, syncedOne.id, syncedTwo.id,
+        ])
+    }
+
+    @Test func historyMigrationClustersExistingImportedEntriesBelowLocalWatches() throws {
+        let (store, path) = makeStore()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let calendar = Calendar.current
+        let todayStart = Int(calendar.startOfDay(for: Date()).timeIntervalSince1970)
+        let raw = SQLiteDatabase(path: path)
+        #expect(raw.execute("DELETE FROM kv WHERE key = 'history_timeline_cluster_v1'"))
+        #expect(raw.execute("DELETE FROM kv WHERE key = 'history_local_reference_v1'"))
+
+        func insert(_ video: VideoItem, watchedAt: Int, imported: Bool) throws {
+            let json = String(data: try JSONEncoder().encode(video), encoding: .utf8)!
+            #expect(raw.execute(
+                "INSERT INTO history(video_id, json, watched_at, progress, duration, is_imported) VALUES(?, ?, ?, ?, ?, ?)",
+                [video.id, json, watchedAt, 10.0, 300.0, imported ? 1 : 0]
+            ))
+        }
+        let local = VideoItem(id: "localVid002", title: "Local")
+        let olderSynced = VideoItem(id: "syncedOld01", title: "Older synced")
+        let newerSynced = VideoItem(id: "syncedNew02", title: "Newer synced")
+        try insert(local, watchedAt: todayStart + 12 * 3600, imported: false)
+        try insert(olderSynced, watchedAt: todayStart + 17 * 3600, imported: true)
+        try insert(newerSynced, watchedAt: todayStart + 18 * 3600, imported: true)
+
+        let reopened = LibraryStore(path: path)
+        let localEntry = try #require(reopened.historyEntry(for: local.id))
+        let older = try #require(reopened.historyEntry(for: olderSynced.id))
+        let newer = try #require(reopened.historyEntry(for: newerSynced.id))
+        #expect(localEntry.watchedAt == todayStart + 12 * 3600)
+        #expect(localEntry.localWatchedAt == todayStart + 12 * 3600)
+        #expect(newer.watchedAt < localEntry.watchedAt)
+        #expect(older.watchedAt < localEntry.watchedAt)
+        #expect(newer.watchedAt > older.watchedAt)
+        #expect(reopened.history.prefix(3).map(\.video.id) == [
+            local.id, newerSynced.id, olderSynced.id,
+        ])
+        #expect(reopened.kvValue(forKey: "history_timeline_cluster_v1") == "1")
+        #expect(reopened.kvValue(forKey: "history_local_reference_v1") == "1")
+
+        let again = LibraryStore(path: path)
+        #expect(again.historyEntry(for: newerSynced.id)?.watchedAt == newer.watchedAt)
+        #expect(again.historyEntry(for: olderSynced.id)?.watchedAt == older.watchedAt)
+    }
+
+    @Test @MainActor func historySourceSeparatesYouTubeAndLocalHistory() throws {
+        let (store, path) = makeStore()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let local = VideoItem(id: "localOnly01", title: "Local only", durationSeconds: 120)
+        let imported = VideoItem(id: "imported001", title: "Imported", durationSeconds: 120)
+        store.recordHistory(video: local, progress: 30, duration: 120)
+        let localEntryBefore = try #require(store.historyEntry(for: local.id))
+        #expect(localEntryBefore.localWatchedAt == localEntryBefore.watchedAt)
+        let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        #expect(store.mergeRemoteHistory([
+            RemoteHistoryEntry(video: imported, watchedDay: day),
+        ], importedAt: day + 3600) == 1)
+
+        let youTube = HistoryVisibility.entries(store.history, source: .youTube)
+        #expect(youTube.map(\.video.id) == [imported.id])
+        let localOnly = HistoryVisibility.entries(store.history, source: .local)
+        #expect(localOnly.map(\.video.id) == [local.id])
+        #expect(localOnly.first?.watchedAt == localEntryBefore.watchedAt)
+        #expect(localOnly.first?.isImported == false)
+        #expect(localOnly.first?.importedPrecision == nil)
+        // Local-visible views keep the local progress reference.
+        #expect(store.historyEntry(for: local.id)?.progress == 30)
+
+        // A video present in both sources appears in YouTube mode at its
+        // imported day and in Local mode at its exact local watch time.
+        #expect(store.mergeRemoteHistory([
+            RemoteHistoryEntry(video: local, watchedDay: day),
+        ], importedAt: day + 4000) == 1)
+        let both = try #require(store.historyEntry(for: local.id))
+        #expect(both.isImported)
+        #expect(both.localWatchedAt == localEntryBefore.watchedAt)
+        #expect(both.progress == 30)
+        #expect(Set(HistoryVisibility.entries(store.history, source: .youTube).map(\.video.id)) == [
+            local.id, imported.id,
+        ])
+        let localAfterPromotion = try #require(
+            HistoryVisibility.entries(store.history, source: .local).first { $0.video.id == local.id }
+        )
+        #expect(localAfterPromotion.watchedAt == localEntryBefore.watchedAt)
+        #expect(localAfterPromotion.isImported == false)
+    }
+
+    @Test func historySearchFiltersByTitleAndChannel() {
+        let entries = [
+            HistoryEntry(
+                video: VideoItem(id: "searchVid01", title: "Café Cooking Show", channelName: "Chef Penguin"),
+                watchedAt: 1_800_000_030, progress: 0, duration: 0
+            ),
+            HistoryEntry(
+                video: VideoItem(id: "searchVid02", title: "Memory Prices", channelName: "TechAltar"),
+                watchedAt: 1_800_000_020, progress: 0, duration: 0
+            ),
+            HistoryEntry(
+                video: VideoItem(id: "searchVid03", title: "Cooking Live", channelName: "Sizzlek Street Food"),
+                watchedAt: 1_800_000_010, progress: 0, duration: 0
+            ),
+        ]
+        #expect(HistorySearch.filter(entries, query: "   ").map(\.video.id) == [
+            "searchVid01", "searchVid02", "searchVid03",
+        ])
+        #expect(HistorySearch.filter(entries, query: "cafe").map(\.video.id) == ["searchVid01"])
+        #expect(HistorySearch.filter(entries, query: "COOKING").map(\.video.id) == ["searchVid01", "searchVid03"])
+        #expect(HistorySearch.filter(entries, query: "cooking penguin").map(\.video.id) == ["searchVid01"])
+        #expect(HistorySearch.filter(entries, query: "techaltar").map(\.video.id) == ["searchVid02"])
+        #expect(HistorySearch.filter(entries, query: "CAFÉ").map(\.video.id) == ["searchVid01"])
+        #expect(HistorySearch.filter(entries, query: "does not exist").isEmpty)
+
+        let localOnly = HistoryEntry(
+            video: VideoItem(id: "hiddenLocal", title: "Hidden Local Cooking"),
+            watchedAt: 1_800_000_000, progress: 0, duration: 0,
+            localWatchedAt: 1_800_000_000
+        )
+        let imported = HistoryEntry(
+            video: VideoItem(id: "importedOne", title: "Imported Cooking"),
+            watchedAt: 1_800_000_000, progress: 0, duration: 0, isImported: true
+        )
+        let youTubeVisible = HistoryVisibility.entries([localOnly, imported], source: .youTube)
+        #expect(HistorySearch.filter(youTubeVisible, query: "cooking").map(\.video.id) == ["importedOne"])
+        #expect(HistorySearch.filter(youTubeVisible, query: "hidden").isEmpty)
+        let localVisible = HistoryVisibility.entries([localOnly, imported], source: .local)
+        #expect(HistorySearch.filter(localVisible, query: "hidden").map(\.video.id) == ["hiddenLocal"])
+        #expect(HistorySearch.filter(localVisible, query: "cooking").map(\.video.id) == ["hiddenLocal"])
+        let cafeEntry = HistoryEntry(
+            video: VideoItem(id: "accentTitle", title: "Cafe Cooking"),
+            watchedAt: 1_800_000_000, progress: 0, duration: 0
+        )
+        #expect(HistorySearch.filter([cafeEntry], query: "café").map(\.video.id) == ["accentTitle"])
+    }
+
+    @Test func historyPaginationDefaultsToTenAndCapsPageSizeAtHundred() {
+        let entries = (0..<101).map { index in
+            HistoryEntry(
+                video: VideoItem(id: "pagination", title: "Video \(index)"),
+                watchedAt: 1_800_000_000 - index,
+                progress: 0,
+                duration: 0
+            )
+        }
+        let first = HistoryPagination.page(entries, pageSize: HistoryPagination.defaultPageSize, requestedIndex: 0)
+        #expect(first.index == 0)
+        #expect(first.pageCount == 11)
+        #expect(first.entries.count == 10)
+        #expect(first.entries.first?.video.title == "Video 0")
+        #expect(first.entries.last?.video.title == "Video 9")
+
+        let clampedLow = HistoryPagination.page(entries, requestedIndex: -4)
+        #expect(clampedLow.index == 0)
+        let clampedHigh = HistoryPagination.page(entries, requestedIndex: 99)
+        #expect(clampedHigh.index == 10)
+        #expect(clampedHigh.entries.count == 1)
+        #expect(clampedHigh.entries.first?.video.title == "Video 100")
+
+        let twentyFive = HistoryPagination.page(entries, pageSize: 25, requestedIndex: 1)
+        #expect(twentyFive.pageCount == 5)
+        #expect(twentyFive.entries.count == 25)
+        #expect(twentyFive.entries.first?.video.title == "Video 25")
+
+        let maxed = HistoryPagination.page(entries, pageSize: 500, requestedIndex: 0)
+        #expect(maxed.pageCount == 2)
+        #expect(maxed.entries.count == 100)
+        #expect(maxed.entries.first?.video.title == "Video 0")
+        let maxedSecond = HistoryPagination.page(entries, pageSize: 500, requestedIndex: 1)
+        #expect(maxedSecond.index == 1)
+        #expect(maxedSecond.entries.count == 1)
+        #expect(maxedSecond.entries.first?.video.title == "Video 100")
+
+        let hundred = Array(entries.prefix(100))
+        let exactLast = HistoryPagination.page(hundred, pageSize: 10, requestedIndex: 9)
+        #expect(exactLast.pageCount == 10)
+        #expect(exactLast.entries.count == 10)
+        #expect(exactLast.entries.last?.video.title == "Video 99")
+        let tiny = HistoryPagination.page(entries, pageSize: 0, requestedIndex: 0)
+        #expect(tiny.entries.count == 1)
+        #expect(tiny.pageCount == 101)
+
+        #expect(HistoryPagination.pageSizeOptions.allSatisfy { $0 > 0 && $0 <= HistoryPagination.maxPageSize })
+        #expect(HistoryPagination.pageSizeOptions.contains(10))
+        #expect(HistoryPagination.pageSizeOptions.contains(100))
+
+        let empty = HistoryPagination.page([], requestedIndex: 0)
+        #expect(empty.pageCount == 0)
+        #expect(empty.entries.isEmpty)
+    }
+
+    @Test @MainActor func recordHistoryUpdatesImportedResumeProgressWithoutMovingTimeline() throws {
+        let (store, path) = makeStore()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        let imported = VideoItem(id: "imported002", title: "Imported", durationSeconds: 300)
+        #expect(store.mergeRemoteHistory([
+            RemoteHistoryEntry(video: imported, watchedDay: day),
+        ], importedAt: day + 1800) == 1)
+        let before = try #require(store.historyEntry(for: imported.id))
+        #expect(before.localWatchedAt == nil)
+
+        store.recordHistory(video: imported, progress: 123, duration: 300)
+        let after = try #require(store.historyEntry(for: imported.id))
+        #expect(after.watchedAt == before.watchedAt)
+        #expect(after.isImported)
+        #expect(after.importedPrecision == before.importedPrecision)
+        #expect(after.importedDateLabel == before.importedDateLabel)
+        #expect(after.progress == 123)
+        #expect(after.duration == 300)
+        #expect(after.localWatchedAt != nil)
+        #expect(store.history.first?.video.id == imported.id)
+        let localEntry = try #require(HistoryVisibility.entries(store.history, source: .local).first)
+        #expect(localEntry.watchedAt == after.localWatchedAt)
+        #expect(localEntry.progress == 123)
+
+        let reopened = LibraryStore(path: path)
+        let persisted = try #require(reopened.historyEntry(for: imported.id))
+        #expect(persisted.watchedAt == before.watchedAt)
+        #expect(persisted.isImported)
+        #expect(persisted.localWatchedAt == after.localWatchedAt)
+        #expect(persisted.progress == 123)
+        #expect(persisted.duration == 300)
     }
 
     // MARK: Persistence & multi-account
@@ -4984,6 +5283,16 @@ struct PlayerTransitionModelTests {
         #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 36) == 46)
         #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 42) == 52)
         #expect(HomeView.refreshIndicatorOffset(chipBarHeight: -8) == 46)
+    }
+
+    @Test func historyRefreshIndicatorSitsBelowHeader() {
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 0) == 46)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 0.5) == 46)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 1) == 46)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 1.5) == 11.5)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 36) == 46)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: 42) == 52)
+        #expect(HistoryView.refreshIndicatorOffset(headerHeight: -8) == 46)
     }
 
     @Test @MainActor func windowAccessorIgnoresTransientReparenting() async throws {

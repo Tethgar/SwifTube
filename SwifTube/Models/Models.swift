@@ -359,6 +359,10 @@ struct HistoryEntry: Codable, Hashable, Identifiable, Sendable {
     /// Imported entries only have day-level watch dates from YouTube history
     /// sections, so their row shows a day label instead of a fake relative hour.
     var isImported: Bool = false
+    /// Exact timestamp of the most recent in-app watch, retained as a reference
+    /// for resume/progress and for the local-history view even when the row is
+    /// promoted to a YouTube-imported timeline entry.
+    var localWatchedAt: Int? = nil
     /// Non-nil when the source section only identified a week or month.
     var importedPrecision: HistoryDatePrecision? = nil
     /// Raw section text used only when a header could not be mapped to a day,

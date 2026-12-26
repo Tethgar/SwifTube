@@ -204,6 +204,8 @@ final class LibraryStore {
 
     static let defaultMaxHistoryEntries = 5000
     static let maxSeenShorts = 5000
+    private static let historyTimelineClusterKey = "history_timeline_cluster_v1"
+    private static let historyLocalReferenceKey = "history_local_reference_v1"
 
     init(path: String? = nil, maxHistoryEntries: Int = LibraryStore.defaultMaxHistoryEntries) {
         let resolvedPath: String
@@ -243,6 +245,8 @@ final class LibraryStore {
         migrate()
         seedSystemPlaylists()
         reloadAll()
+        normalizeImportedHistoryTimelineIfNeeded()
+        backfillLocalWatchTimestampsIfNeeded()
     }
 
     private func migrate() {
@@ -260,13 +264,16 @@ final class LibraryStore {
             CREATE TABLE IF NOT EXISTS history (
                 video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL,
                 progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0,
-                is_imported INTEGER NOT NULL DEFAULT 0, imported_precision TEXT,
-                imported_date_label TEXT
+                is_imported INTEGER NOT NULL DEFAULT 0, local_watched_at INTEGER,
+                imported_precision TEXT, imported_date_label TEXT
             )
             """)
         let historyColumns = Set(db.rows("PRAGMA table_info(history)").compactMap { $0["name"] as? String })
         if !historyColumns.contains("is_imported") {
             db.execute("ALTER TABLE history ADD COLUMN is_imported INTEGER NOT NULL DEFAULT 0")
+        }
+        if !historyColumns.contains("local_watched_at") {
+            db.execute("ALTER TABLE history ADD COLUMN local_watched_at INTEGER")
         }
         if !historyColumns.contains("imported_precision") {
             db.execute("ALTER TABLE history ADD COLUMN imported_precision TEXT")
@@ -334,7 +341,8 @@ final class LibraryStore {
 
     private func reloadHistory() {
         history = db.rows("""
-            SELECT json, watched_at, progress, duration, is_imported, imported_precision, imported_date_label
+            SELECT json, watched_at, progress, duration, is_imported, local_watched_at,
+                   imported_precision, imported_date_label
             FROM history ORDER BY watched_at DESC, rowid DESC
             """)
             .compactMap { row in
@@ -347,6 +355,7 @@ final class LibraryStore {
                     progress: row["progress"] as? Double ?? 0,
                     duration: row["duration"] as? Double ?? 0,
                     isImported: (row["is_imported"] as? Int ?? 0) != 0,
+                    localWatchedAt: row["local_watched_at"] as? Int,
                     importedPrecision: precision,
                     importedDateLabel: row["imported_date_label"] as? String
                 )
@@ -359,6 +368,87 @@ final class LibraryStore {
         historyIndex.removeAll(keepingCapacity: true)
         for (index, entry) in history.enumerated() {
             historyIndex[entry.video.id] = index
+        }
+    }
+
+    private static func startOfDay(for timestamp: Int, calendar: Calendar) -> Int {
+        Int(calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(timestamp))).timeIntervalSince1970)
+    }
+
+    /// Imported history only carries day-level dates. Keep those rows at the
+    /// start of their watched day (preserving YouTube's newest-first order)
+    /// instead of at sync/end-of-day timestamps that made them sort above
+    /// exact local watches on the same day.
+    private func normalizeImportedHistoryTimelineIfNeeded() {
+        guard kvValue(forKey: Self.historyTimelineClusterKey) == nil else { return }
+        let calendar = Calendar.current
+        var grouped: [Int: [Int]] = [:]
+        for (index, entry) in history.enumerated() where entry.isImported {
+            let day = Self.startOfDay(for: entry.watchedAt, calendar: calendar)
+            grouped[day, default: []].append(index)
+        }
+        var changedRows: [(id: String, watchedAt: Int)] = []
+        for (day, indices) in grouped {
+            let sorted = indices.sorted { lhs, rhs in
+                if history[lhs].watchedAt != history[rhs].watchedAt {
+                    return history[lhs].watchedAt > history[rhs].watchedAt
+                }
+                return lhs < rhs
+            }
+            let count = sorted.count
+            for (rank, index) in sorted.enumerated() {
+                let stamp = day + max(1, count - rank)
+                if history[index].watchedAt != stamp {
+                    changedRows.append((history[index].video.id, stamp))
+                }
+            }
+        }
+        if !changedRows.isEmpty {
+            let applied = db.transaction({
+                for row in changedRows {
+                    db.execute("UPDATE history SET watched_at = ? WHERE video_id = ?", [row.watchedAt, row.id])
+                }
+            })
+            guard applied else {
+                libraryLogger.error("Failed to normalize imported history timeline")
+                return
+            }
+        }
+        setKV("1", forKey: Self.historyTimelineClusterKey)
+        if !changedRows.isEmpty {
+            reloadHistory()
+            historyRevision &+= 1
+        }
+    }
+
+    /// Older databases stored local watches only in `watched_at` when the row
+    /// was not imported. Backfill `local_watched_at` so the History source
+    /// toggle can show exact local watch times even after a row is promoted to
+    /// a YouTube-imported timeline entry.
+    private func backfillLocalWatchTimestampsIfNeeded() {
+        guard kvValue(forKey: Self.historyLocalReferenceKey) == nil else { return }
+        let legacyIDs = Self.legacyImportedIDs(in: history)
+        let updates: [(id: String, watchedAt: Int)] = history.compactMap { entry in
+            guard !entry.isImported, entry.localWatchedAt == nil,
+                  !legacyIDs.contains(entry.video.id) else { return nil }
+            return (entry.video.id, entry.watchedAt)
+        }
+        if !updates.isEmpty {
+            let applied = db.transaction({
+                for update in updates {
+                    db.execute("UPDATE history SET local_watched_at = ? WHERE video_id = ?",
+                               [update.watchedAt, update.id])
+                }
+            })
+            guard applied else {
+                libraryLogger.error("Failed to backfill local history timestamps")
+                return
+            }
+        }
+        setKV("1", forKey: Self.historyLocalReferenceKey)
+        if !updates.isEmpty {
+            reloadHistory()
+            historyRevision &+= 1
         }
     }
 
@@ -623,9 +713,42 @@ final class LibraryStore {
     func recordHistory(video: VideoItem, progress: Double, duration: Double) {
         if video.isShort { markShortSeen(video.id) }
         guard let json = encode(video) else { return }
-        let watchedAt = Self.now()
+        let localWatchedAt = Self.now()
+        // Videos already present in YouTube-imported history keep their
+        // timeline slot and day-level label; local playback only updates the
+        // resume/progress reference and the local-history timestamp.
+        if let existingIndex = historyIndex[video.id],
+           history.indices.contains(existingIndex),
+           history[existingIndex].isImported {
+            var updated = history[existingIndex]
+            updated.video = video
+            updated.progress = progress
+            updated.duration = duration
+            updated.localWatchedAt = localWatchedAt
+            guard db.execute(
+                "UPDATE history SET json = ?, progress = ?, duration = ?, local_watched_at = ? WHERE video_id = ?",
+                [json, progress, duration, localWatchedAt, video.id]
+            ) else {
+                libraryLogger.error("Failed to update history progress for \(video.id, privacy: .private)")
+                return
+            }
+            history[existingIndex] = updated
+            if let box = progressBoxes[video.id] {
+                if box.progress != progress { box.progress = progress }
+                if box.duration != duration { box.duration = duration }
+            }
+            historyRevision &+= 1
+            return
+        }
+        let watchedAt = localWatchedAt
         let isNew = historyIndex[video.id] == nil
-        let entry = HistoryEntry(video: video, watchedAt: watchedAt, progress: progress, duration: duration)
+        let entry = HistoryEntry(
+            video: video,
+            watchedAt: watchedAt,
+            progress: progress,
+            duration: duration,
+            localWatchedAt: localWatchedAt
+        )
         var nextHistory = history
         if let existingIndex = historyIndex[video.id], nextHistory.indices.contains(existingIndex) {
             nextHistory.remove(at: existingIndex)
@@ -639,8 +762,9 @@ final class LibraryStore {
         }
         guard db.transaction({
             db.execute("""
-                INSERT OR REPLACE INTO history(video_id, json, watched_at, progress, duration, is_imported) VALUES(?, ?, ?, ?, ?, 0)
-                """, [video.id, json, watchedAt, progress, duration])
+                INSERT OR REPLACE INTO history(video_id, json, watched_at, progress, duration, is_imported, local_watched_at)
+                VALUES(?, ?, ?, ?, ?, 0, ?)
+                """, [video.id, json, watchedAt, progress, duration, localWatchedAt])
             for id in prunedIDs {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])
             }
@@ -712,117 +836,173 @@ final class LibraryStore {
     }
 
     /// Merges entries from the account's YouTube watch history into the local
-    /// history. Locally watched entries keep their exact timestamp and progress;
-    /// imported entries use YouTube's day-level section dates (and repairs
-    /// legacy imported rows that previously got an artificial "one hour ago"
-    /// timestamp).
+    /// history. Locally watched entries keep their exact timestamp and progress.
+    /// Imported entries only know their watched day (or a coarser bucket), so
+    /// they are clustered at the start of that day in YouTube's newest-first
+    /// order; this keeps them in the right day on the timeline without pinning
+    /// them above more precise local watches at sync time.
     @discardableResult
     func mergeRemoteHistory(_ entries: [RemoteHistoryEntry], importedAt: Int) -> Int {
-        let legacyIDs = Self.legacyImportedIDs(in: history)
-        var seen = Set<String>()
-        var pending: [(id: String, json: String, entry: HistoryEntry)] = []
-        var updates: [(id: String, watchedAt: Int, precision: HistoryDatePrecision?, dateLabel: String?)] = []
-        var nextHistory = history
-        var dayCounts: [Int: Int] = [:]
         let calendar = Calendar.current
+        let oldByID = Dictionary(uniqueKeysWithValues: history.map { ($0.video.id, $0) })
+        var nextHistory = history
+        var pending: [(id: String, json: String, entry: HistoryEntry)] = []
+        var pendingJSON: [String: String] = [:]
+        var metadataChangedIDs = Set<String>()
+        var remoteRank: [String: Int] = [:]
+        var seen = Set<String>()
 
         for (index, entry) in entries.enumerated() {
             let id = entry.video.id
-            let resolvedAt: Int?
-            if let day = entry.watchedDay {
-                let ordinal = dayCounts[day, default: 0]
-                dayCounts[day] = ordinal + 1
-                let dayDate = Date(timeIntervalSince1970: TimeInterval(day))
-                let nextDay = calendar.date(byAdding: .day, value: 1, to: dayDate)
-                    ?? dayDate.addingTimeInterval(86_400)
-                let endOfDay = Int(nextDay.timeIntervalSince1970) - 1
-                resolvedAt = min(importedAt, endOfDay) - ordinal
-            } else {
-                resolvedAt = nil
-            }
-
             if let existingIndex = historyIndex[id], nextHistory.indices.contains(existingIndex) {
-                guard let resolvedAt, let day = entry.watchedDay else { continue }
+                guard let day = entry.watchedDay else { continue }
+                if remoteRank[id] == nil { remoteRank[id] = index }
                 let existing = nextHistory[existingIndex]
-                let existingDay = Int(calendar.startOfDay(
-                    for: Date(timeIntervalSince1970: TimeInterval(existing.watchedAt))
-                ).timeIntervalSince1970)
-                let shouldRepairLegacy = !existing.isImported && legacyIDs.contains(id)
+                let existingDay = Self.startOfDay(for: existing.watchedAt, calendar: calendar)
+                // A local watch also present in YouTube history is promoted to
+                // an imported timeline entry while keeping its local progress
+                // for resume. Legacy hidden rows are promoted the same way.
+                let shouldPromoteLocal = !existing.isImported
                 let shouldRefreshImported = existing.isImported && (
                     existingDay != day
                         || existing.importedPrecision != entry.watchedPrecision
                         || existing.importedDateLabel != entry.importedDateLabel
                 )
-                if shouldRepairLegacy || shouldRefreshImported {
+                if shouldPromoteLocal || shouldRefreshImported {
                     var updated = existing
-                    updated.watchedAt = resolvedAt
+                    // Genuine local watches already carry localWatchedAt from
+                    // recordHistory/backfill; rows without it are date-less
+                    // legacy imports and must stay out of Local history.
+                    updated.watchedAt = day
                     updated.isImported = true
                     updated.importedPrecision = entry.watchedPrecision
                     updated.importedDateLabel = entry.importedDateLabel
                     nextHistory[existingIndex] = updated
-                    updates.append((id, resolvedAt, entry.watchedPrecision, entry.importedDateLabel))
+                    metadataChangedIDs.insert(id)
                 }
                 continue
             }
 
             guard seen.insert(id).inserted, let json = encode(entry.video) else { continue }
-            let watchedAt: Int
-            let isImported: Bool
-            if let resolvedAt {
-                watchedAt = resolvedAt
-                isImported = true
+            let duration = Double(entry.video.durationSeconds ?? 0)
+            if let day = entry.watchedDay {
+                if remoteRank[id] == nil { remoteRank[id] = index }
+                pending.append((
+                    id,
+                    json,
+                    HistoryEntry(video: entry.video, watchedAt: day,
+                                 progress: entry.progress ?? 0, duration: duration,
+                                 isImported: true,
+                                 importedPrecision: entry.watchedPrecision,
+                                 importedDateLabel: entry.importedDateLabel)
+                ))
             } else {
                 // Legacy responses without dated sections retain the old
                 // relative-import fallback; current WEB history is always dated.
-                watchedAt = importedAt - 3600 - index
-                isImported = false
+                pending.append((
+                    id,
+                    json,
+                    HistoryEntry(video: entry.video,
+                                 watchedAt: importedAt - 3600 - index,
+                                 progress: entry.progress ?? 0, duration: duration,
+                                 isImported: false)
+                ))
             }
-            let duration = Double(entry.video.durationSeconds ?? 0)
-            pending.append((
-                id,
-                json,
-                HistoryEntry(video: entry.video, watchedAt: watchedAt,
-                             progress: entry.progress ?? 0, duration: duration,
-                             isImported: isImported,
-                             importedPrecision: resolvedAt == nil ? nil : entry.watchedPrecision,
-                             importedDateLabel: resolvedAt == nil ? nil : entry.importedDateLabel)
-            ))
+            pendingJSON[id] = json
         }
-        guard !pending.isEmpty || !updates.isEmpty else { return 0 }
 
-        var combined = nextHistory + pending.map { $0.entry }
-        let order = combined.enumerated().sorted { lhs, rhs in
-            if lhs.element.watchedAt != rhs.element.watchedAt { return lhs.element.watchedAt > rhs.element.watchedAt }
-            return lhs.offset < rhs.offset
-        }.map { $0.element }
-        combined = order
-        var prunedIDs: [String] = []
-        if combined.count > maxHistoryEntries {
-            let overflow = combined.count - maxHistoryEntries
-            prunedIDs = combined.suffix(overflow).map(\.video.id)
-            combined.removeLast(overflow)
+        var combined = nextHistory + pending.map(\.entry)
+
+        // Cluster imported entries at the start of their watched day, newest
+        // first, using YouTube's current list order as the ordering signal.
+        var importedByDay: [Int: [Int]] = [:]
+        for (index, entry) in combined.enumerated() where entry.isImported {
+            let day = Self.startOfDay(for: entry.watchedAt, calendar: calendar)
+            importedByDay[day, default: []].append(index)
         }
-        let prunedSet = Set(prunedIDs)
-        let keptPending = pending.filter { !prunedSet.contains($0.id) }
-        let keptUpdates = updates.filter { !prunedSet.contains($0.id) }
-        let existingIDs = Set(history.map(\.video.id))
-        let deletesToRun = prunedIDs.filter { existingIDs.contains($0) }
-        guard !keptPending.isEmpty || !keptUpdates.isEmpty || !deletesToRun.isEmpty else { return 0 }
+        for (day, indices) in importedByDay {
+            let sorted = indices.sorted { lhs, rhs in
+                let lRank = remoteRank[combined[lhs].video.id]
+                let rRank = remoteRank[combined[rhs].video.id]
+                if let lRank, let rRank { return lRank < rRank }
+                if lRank != nil { return true }
+                if rRank != nil { return false }
+                if combined[lhs].watchedAt != combined[rhs].watchedAt {
+                    return combined[lhs].watchedAt > combined[rhs].watchedAt
+                }
+                return lhs < rhs
+            }
+            let count = sorted.count
+            for (rank, index) in sorted.enumerated() {
+                combined[index].watchedAt = day + max(1, count - rank)
+            }
+        }
+
+        let ordered = combined.enumerated().sorted { lhs, rhs in
+            if lhs.element.watchedAt != rhs.element.watchedAt {
+                return lhs.element.watchedAt > rhs.element.watchedAt
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        var finalHistory = ordered
+        var prunedIDs: [String] = []
+        if finalHistory.count > maxHistoryEntries {
+            let overflow = finalHistory.count - maxHistoryEntries
+            prunedIDs = finalHistory.suffix(overflow).map(\.video.id)
+            finalHistory.removeLast(overflow)
+        }
+        let oldIDs = Set(history.map(\.video.id))
+        let deletesToRun = prunedIDs.filter { oldIDs.contains($0) }
+
+        var updates: [(
+            id: String, watchedAt: Int, isImported: Int, localWatchedAt: Int?,
+            precision: String?, dateLabel: String?
+        )] = []
+        var inserts: [(id: String, json: String, entry: HistoryEntry)] = []
+        var explicitUpdateCount = 0
+        var newInsertCount = 0
+        for entry in finalHistory {
+            let id = entry.video.id
+            if let old = oldByID[id] {
+                let changed = old.watchedAt != entry.watchedAt
+                    || old.isImported != entry.isImported
+                    || old.localWatchedAt != entry.localWatchedAt
+                    || old.importedPrecision != entry.importedPrecision
+                    || old.importedDateLabel != entry.importedDateLabel
+                if changed {
+                    updates.append((
+                        id,
+                        entry.watchedAt,
+                        entry.isImported ? 1 : 0,
+                        entry.localWatchedAt,
+                        entry.importedPrecision?.rawValue,
+                        entry.importedDateLabel
+                    ))
+                    if metadataChangedIDs.contains(id) { explicitUpdateCount += 1 }
+                }
+            } else if let json = pendingJSON[id] {
+                inserts.append((id, json, entry))
+                newInsertCount += 1
+            }
+        }
+        guard !inserts.isEmpty || !updates.isEmpty || !deletesToRun.isEmpty else { return 0 }
 
         guard db.transaction({
-            for update in keptUpdates {
+            for update in updates {
                 db.execute("""
-                    UPDATE history SET watched_at = ?, is_imported = 1,
+                    UPDATE history SET watched_at = ?, is_imported = ?, local_watched_at = ?,
                         imported_precision = ?, imported_date_label = ?
                     WHERE video_id = ?
-                    """, [update.watchedAt, update.precision?.rawValue, update.dateLabel, update.id])
+                    """, [update.watchedAt, update.isImported, update.localWatchedAt,
+                          update.precision, update.dateLabel, update.id])
             }
-            for item in keptPending {
+            for item in inserts {
                 db.execute("""
-                    INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported, imported_precision, imported_date_label)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported, local_watched_at, imported_precision, imported_date_label)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, [item.id, item.json, item.entry.watchedAt, item.entry.progress,
                           item.entry.duration, item.entry.isImported ? 1 : 0,
+                          item.entry.localWatchedAt,
                           item.entry.importedPrecision?.rawValue, item.entry.importedDateLabel])
             }
             for id in deletesToRun {
@@ -832,9 +1012,9 @@ final class LibraryStore {
             libraryLogger.error("Failed to commit remote history merge")
             return 0
         }
-        history = combined
+        history = finalHistory
         rebuildHistoryIndex()
-        for item in keptPending {
+        for item in inserts {
             if let box = progressBoxes[item.id] {
                 box.progress = item.entry.progress
                 box.duration = item.entry.duration
@@ -852,7 +1032,7 @@ final class LibraryStore {
             watchedRevision &+= 1
         }
         historyRevision &+= 1
-        return keptPending.count + keptUpdates.count
+        return newInsertCount + explicitUpdateCount
     }
 
     func removeHistory(videoID: String) {

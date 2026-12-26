@@ -805,9 +805,13 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
                 return event
             }
             guard !view.isHiddenOrHasHiddenAncestor else { return event }
+            // Use `bounds`, not `visibleRect`: SwiftUI's `.scaleEffect` on the
+            // mini player makes AppKit report a visibleRect inflated to the
+            // whole stage, which would treat scrolls anywhere in the window as
+            // inside the mini player.
             let inside = MiniPlayerExpandScrollMonitor.isPointerInside(
                 view.convert(event.locationInWindow, from: nil),
-                bounds: view.visibleRect
+                bounds: view.bounds
             )
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY

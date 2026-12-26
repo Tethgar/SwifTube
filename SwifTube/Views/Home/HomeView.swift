@@ -288,64 +288,8 @@ struct HomeView: View {
         pullProgress > 0 || refreshingRecommendations
     }
 
-    private var refreshReadyToRelease: Bool {
-        !refreshingRecommendations && pullProgress >= 1
-    }
-
-    private var refreshIndicatorScale: CGFloat {
-        if refreshingRecommendations { return 1 }
-        let progress = min(max(pullProgress, 0), 1)
-        return 0.86 + 0.14 * progress + (progress >= 1 ? 0.04 : 0)
-    }
-
     private var refreshIndicator: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                if refreshingRecommendations {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(theme.accent)
-                        .transition(.scale(scale: 0.7).combined(with: .opacity))
-                } else {
-                    Image(systemName: pullProgress >= 1 ? "arrow.up.circle.fill" : "arrow.down.circle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(theme.accent)
-                        .scaleEffect(refreshReadyToRelease ? 1.18 : 1)
-                        .transition(.scale(scale: 0.7).combined(with: .opacity))
-                }
-            }
-            .frame(width: 16, height: 16)
-            .animation(.spring(response: 0.26, dampingFraction: 0.45), value: refreshReadyToRelease)
-            .animation(.spring(response: 0.26, dampingFraction: 0.45), value: refreshingRecommendations)
-
-            // Lay out every state's label simultaneously so the capsule keeps
-            // one stable width while switching between Pull, Release, and
-            // Refreshing instead of jumping as the text changes.
-            ZStack {
-                Text("Pull to refresh")
-                    .opacity(!refreshingRecommendations && pullProgress < 1 ? 1 : 0)
-                Text("Release to refresh")
-                    .opacity(refreshReadyToRelease ? 1 : 0)
-                Text("Refreshing…")
-                    .opacity(refreshingRecommendations ? 1 : 0)
-            }
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(theme.textPrimary)
-            .fixedSize(horizontal: true, vertical: false)
-            .animation(.easeInOut(duration: 0.16), value: refreshReadyToRelease)
-            .animation(.easeInOut(duration: 0.16), value: refreshingRecommendations)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(theme.elevated, in: Capsule())
-        .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
-        .scaleEffect(refreshIndicatorScale)
-        .opacity(refreshingRecommendations ? 1 : min(1, max(0.25, pullProgress)))
-        .allowsHitTesting(false)
-        .animation(.spring(response: 0.34, dampingFraction: 0.52, blendDuration: 0.08),
-                   value: refreshReadyToRelease)
-        .animation(.spring(response: 0.34, dampingFraction: 0.52, blendDuration: 0.08),
-                   value: refreshingRecommendations)
+        PullToRefreshPill(pullProgress: pullProgress, isRefreshing: refreshingRecommendations)
     }
 
     @ViewBuilder

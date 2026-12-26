@@ -264,9 +264,24 @@ struct PlayerScrubBar: View {
         return (fill, stroke)
     }
 
-    private var hoveredChapter: Chapter? {
-        guard let hoverFraction, duration > 0 else { return nil }
-        return Self.chapter(at: hoverFraction * duration, in: chapters)
+    private var previewFraction: Double? {
+        dragFraction ?? hoverFraction
+    }
+
+    private var previewChapterTitle: String? {
+        guard let previewFraction, duration > 0 else { return nil }
+        let time = min(1, max(0, previewFraction)) * duration
+        guard let chapter = Self.chapter(at: time, in: chapters) else { return nil }
+        let trimmed = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Timestamp label for the hovered/dragged scrub position.
+    nonisolated static func previewTimeText(fraction: Double?, duration: Double) -> String? {
+        guard let fraction, fraction.isFinite,
+              duration.isFinite, duration > 0 else { return nil }
+        let clamped = min(1, max(0, fraction))
+        return TimeFormat.duration(clamped * duration)
     }
 
     private var playedFraction: Double {
@@ -392,40 +407,50 @@ struct PlayerScrubBar: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if let chapter = hoveredChapter, let hoverFraction, playedTrackWidth > 0 {
-                    let trimmed = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let title = trimmed.isEmpty ? chapter.startText : trimmed
+                if let previewFraction,
+                   let timeText = Self.previewTimeText(fraction: previewFraction, duration: duration),
+                   playedTrackWidth > 0 {
+                    let chapterTitle = previewChapterTitle
                     let measured = tooltipWidth > 0 ? tooltipWidth : 120
                     let clampedWidth = min(measured, max(60, width - 8))
                     let half = clampedWidth / 2
                     let minX = min(width / 2, half + 4)
                     let maxX = max(minX, width - half - 4)
-                    let x = min(max(playedInset + playedTrackWidth * hoverFraction, minX), maxX)
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.black.opacity(0.82))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                        .frame(maxWidth: 260)
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: ScrubTooltipWidthKey.self, value: proxy.size.width)
-                            }
-                        )
-                        .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
-                        .position(x: x, y: heatmapVisible ? -42 : -8)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
+                    let x = min(max(playedInset + playedTrackWidth * previewFraction, minX), maxX)
+                    HStack(spacing: 5) {
+                        Text(timeText)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: true, vertical: false)
+                        if let chapterTitle {
+                            Text("·")
+                                .foregroundStyle(Color.white.opacity(0.45))
+                            Text(chapterTitle)
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.black.opacity(0.82))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                    .frame(maxWidth: 260)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: ScrubTooltipWidthKey.self, value: proxy.size.width)
+                        }
+                    )
+                    .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
+                    .position(x: x, y: heatmapVisible ? -42 : -8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
             .contentShape(Rectangle())
