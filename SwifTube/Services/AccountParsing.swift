@@ -80,11 +80,29 @@ struct RemoteHistoryEntry: Equatable, Sendable {
     /// section header ("Today", "Yesterday", weekday, "Dec 16"). Nil when the
     /// response has no date sections (legacy layouts).
     var watchedDay: Int? = nil
+    /// Non-nil when the source header only identified a week or month.
+    var watchedPrecision: HistoryDatePrecision? = nil
+    /// Raw section text used when a header could not be mapped to a calendar
+    /// period; such entries are still marked imported instead of falling back
+    /// to a fabricated relative timestamp.
+    var importedDateLabel: String? = nil
+}
+
+struct RemoteHistorySectionDate: Equatable, Sendable {
+    let day: Int
+    let precision: HistoryDatePrecision?
+    let customLabel: String?
 }
 
 struct RemoteHistoryPage: Sendable {
     var entries: [RemoteHistoryEntry] = []
     var continuation: String?
+    /// The date section active at the end of this page. Continuation pages can
+    /// begin with raw video items when YouTube splits a day across pages, so
+    /// the next page continues from this day instead of losing the label.
+    var trailingWatchedDay: Int? = nil
+    var trailingPrecision: HistoryDatePrecision? = nil
+    var trailingDateLabel: String? = nil
 }
 
 /// One like/dislike action reported to the account.
@@ -428,42 +446,57 @@ enum AccountParsing {
     // MARK: Watch history
 
     static func parseHistoryPage(_ response: JSONValue, now: Date = Date(),
-                                 calendar: Calendar = .current) -> RemoteHistoryPage {
+                                 calendar: Calendar = .current,
+                                 carriedWatchedDay: Int? = nil,
+                                 carriedPrecision: HistoryDatePrecision? = nil,
+                                 carriedDateLabel: String? = nil) -> RemoteHistoryPage {
         var page = RemoteHistoryPage()
         var continuation: String?
         var seen = Set<String>()
+        var activeDay = carriedWatchedDay
+        var activePrecision = carriedPrecision
+        var activeDateLabel = carriedDateLabel
 
-        func append(_ video: VideoItem, node: JSONValue, label: String?) {
+        func append(_ video: VideoItem, node: JSONValue, watchedDay: Int?,
+                    precision: HistoryDatePrecision?, dateLabel: String?) {
             guard seen.insert(video.id).inserted else { return }
-            let (position, precision) = historyPosition(video, node: node)
-            let watchedDay = label.flatMap {
-                historyDayStart(for: $0, now: now, calendar: calendar)
-            }
+            let (position, progressPrecision) = historyPosition(video, node: node)
             page.entries.append(RemoteHistoryEntry(
                 video: video,
                 progress: position,
-                progressPrecision: precision,
+                progressPrecision: progressPrecision,
                 removalToken: JSONHelpers.feedbackToken(node, icons: ["DELETE", "REMOVE_FROM_HISTORY"]),
-                watchedDay: watchedDay
+                watchedDay: watchedDay,
+                watchedPrecision: precision,
+                importedDateLabel: dateLabel
             ))
         }
 
         func consumeSectionItems(_ items: [JSONValue]) {
-            var activeLabel: String?
             for item in items {
                 if let section = item["itemSectionRenderer"] {
                     if let label = historySectionLabel(section["header"]) {
-                        activeLabel = label
+                        let resolved = historySectionDate(
+                            for: label,
+                            now: now,
+                            calendar: calendar,
+                            previousDay: activeDay
+                        )
+                        activeDay = resolved?.day
+                        activePrecision = resolved?.precision
+                        activeDateLabel = resolved?.customLabel
                     }
                     var token = continuation
                     walkHistory(section["contents"] ?? .null, &token) { video, node in
-                        append(video, node: node, label: activeLabel)
+                        append(video, node: node, watchedDay: activeDay,
+                               precision: activePrecision, dateLabel: activeDateLabel)
                     }
                     continuation = token
                 } else {
                     var token = continuation
                     walkHistory(item, &token) { video, node in
-                        append(video, node: node, label: activeLabel)
+                        append(video, node: node, watchedDay: activeDay,
+                               precision: activePrecision, dateLabel: activeDateLabel)
                     }
                     continuation = token
                 }
@@ -486,13 +519,31 @@ enum AccountParsing {
             }
         }
         if !handledStructuredSections {
-            // Legacy/flat history layouts (and the TV client) carry entries
-            // directly without dated item sections.
+            // Legacy/flat history layouts without dated item sections. A
+            // carried day from a previous structured page still applies.
             walkHistory(response, &continuation) { video, node in
-                append(video, node: node, label: nil)
+                append(video, node: node, watchedDay: activeDay,
+                       precision: activePrecision, dateLabel: activeDateLabel)
             }
         }
+        let fallbackBase = calendar.date(byAdding: .day, value: -8, to: calendar.startOfDay(for: now)) ?? now
+        let fallbackDay = Int(calendar.startOfDay(for: fallbackBase).timeIntervalSince1970)
+        var assignedFallback = false
+        for index in page.entries.indices where page.entries[index].watchedDay == nil {
+            page.entries[index].watchedDay = fallbackDay
+            page.entries[index].watchedPrecision = nil
+            page.entries[index].importedDateLabel = "on an earlier date"
+            assignedFallback = true
+        }
+        if activeDay == nil, assignedFallback {
+            activeDay = fallbackDay
+            activePrecision = nil
+            activeDateLabel = "on an earlier date"
+        }
         page.continuation = continuation
+        page.trailingWatchedDay = activeDay
+        page.trailingPrecision = activePrecision
+        page.trailingDateLabel = activeDateLabel
         return page
     }
 
@@ -504,6 +555,111 @@ enum AccountParsing {
             ?? header.pointer("/title")
         let text = JSONHelpers.oneLine(title?.text ?? "")
         return text.isEmpty ? nil : text
+    }
+
+    private static let historyMonths: [String: Int] = [
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+        "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+        "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+    ]
+
+    /// Resolves a YouTube history section heading to an anchor day plus either
+    /// a week/month precision (display text is derived relative to "now" so
+    /// "this week" ages into "last week" and then a dated week) or an honest
+    /// raw-label fallback for unrecognized headers. Unrecognized headers never
+    /// collapse into the legacy fake "one hour ago" import path.
+    static func historySectionDate(for label: String, now: Date = Date(),
+                                   calendar: Calendar = .current,
+                                   previousDay: Int? = nil) -> RemoteHistorySectionDate? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let today = calendar.startOfDay(for: now)
+        if let day = historyDayStart(for: label, now: now, calendar: calendar) {
+            return RemoteHistorySectionDate(day: day, precision: nil, customLabel: nil)
+        }
+        let lower = trimmed.lowercased()
+
+        func dayOffset(_ days: Int) -> Int? {
+            calendar.date(byAdding: .day, value: days, to: today)
+                .map { Int(calendar.startOfDay(for: $0).timeIntervalSince1970) }
+        }
+        // YouTube's week buckets are the ISO Monday of the current/previous
+        // calendar week, matching its weekday-name group headings.
+        let daysSinceMonday = (calendar.component(.weekday, from: today) + 5) % 7
+        if lower == "this week" {
+            return dayOffset(-daysSinceMonday).map {
+                RemoteHistorySectionDate(day: $0, precision: .week, customLabel: nil)
+            }
+        }
+        if lower == "last week" {
+            return dayOffset(-daysSinceMonday - 7).map {
+                RemoteHistorySectionDate(day: $0, precision: .week, customLabel: nil)
+            }
+        }
+        if let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: today)) {
+            if lower == "this month" {
+                return RemoteHistorySectionDate(
+                    day: Int(calendar.startOfDay(for: monthStart).timeIntervalSince1970),
+                    precision: .month,
+                    customLabel: nil
+                )
+            }
+            if lower == "last month",
+               let previousMonthStart = calendar.date(byAdding: .month, value: -1, to: monthStart) {
+                return RemoteHistorySectionDate(
+                    day: Int(calendar.startOfDay(for: previousMonthStart).timeIntervalSince1970),
+                    precision: .month,
+                    customLabel: nil
+                )
+            }
+        }
+
+        // Month + year buckets such as "December 2024" (older history only
+        // shows the month and year), or a bare month name. Anchor at the month
+        // start so months sort chronologically and stay below newer buckets.
+        let tokens = trimmed
+            .replacingOccurrences(of: ",", with: " ")
+            .split(whereSeparator: { $0 == " " || $0 == "." || $0 == "/" || $0 == "-" })
+            .map { String($0).lowercased() }
+        if let monthToken = tokens.first(where: { historyMonths[$0] != nil }),
+           let month = historyMonths[monthToken] {
+            let numbers = tokens.compactMap { Int($0) }
+            let explicitYear = numbers.first { $0 >= 1000 && $0 <= 9999 }
+            let hasUnexpectedNumbers = numbers.contains { !($0 >= 1000 && $0 <= 9999) }
+            if !hasUnexpectedNumbers {
+                let currentYear = calendar.component(.year, from: now)
+                let currentMonth = calendar.component(.month, from: now)
+                let year = explicitYear ?? (month <= currentMonth ? currentYear : currentYear - 1)
+                if let monthStart = calendar.date(from: DateComponents(year: year, month: month, day: 1)) {
+                    return RemoteHistorySectionDate(
+                        day: Int(calendar.startOfDay(for: monthStart).timeIntervalSince1970),
+                        precision: .month,
+                        customLabel: nil
+                    )
+                }
+            }
+        }
+
+        // Unknown section text: still import it as an honest, imported row
+        // anchored one day older than the previous known section (or roughly a
+        // week ago when it is the first section).
+        let anchorBase: Date
+        if let previousDay {
+            anchorBase = calendar.date(byAdding: .day, value: -1,
+                                       to: Date(timeIntervalSince1970: TimeInterval(previousDay))) ?? today
+        } else {
+            anchorBase = calendar.date(byAdding: .day, value: -8, to: today) ?? today
+        }
+        let normalized = trimmed
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .lowercased()
+        return RemoteHistorySectionDate(
+            day: Int(calendar.startOfDay(for: anchorBase).timeIntervalSince1970),
+            precision: nil,
+            customLabel: normalized
+        )
     }
 
     /// Resolves YouTube history's day headings ("Today", "Yesterday",
@@ -534,20 +690,47 @@ enum AccountParsing {
             return calendar.date(byAdding: .day, value: -daysBack, to: today)
                 .map { Int(calendar.startOfDay(for: $0).timeIntervalSince1970) }
         }
-        let months: [String: Int] = [
-            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
-            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
-            "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
-            "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
-        ]
         let tokens = trimmed
             .replacingOccurrences(of: ",", with: " ")
-            .split(whereSeparator: { $0 == " " || $0 == "." })
-            .map { String($0).lowercased() }
-        guard tokens.count >= 2, let month = months[tokens[0]], let day = Int(tokens[1]),
-              (1...31).contains(day) else { return nil }
-        let yearIndex = tokens.firstIndex(where: { $0.count == 4 && Int($0) != nil })
-        let explicitYear = yearIndex.flatMap { Int(tokens[$0]) }
+            .split(whereSeparator: { $0 == " " || $0 == "." || $0 == "/" || $0 == "-" })
+            .map { rawToken -> String in
+                let token = rawToken.lowercased()
+                guard token.count >= 3 else { return token }
+                for suffix in ["st", "nd", "rd", "th"] where token.hasSuffix(suffix) {
+                    let numberPart = token.dropLast(2)
+                    if !numberPart.isEmpty, numberPart.allSatisfy(\.isNumber) {
+                        return String(numberPart)
+                    }
+                }
+                return token
+            }
+        // Year-first or day-first numeric dates ("2024-12-16", "16/12/2024").
+        let dateNumbers = tokens.compactMap(Int.init)
+        if dateNumbers.count == 3, !tokens.contains(where: { historyMonths[$0] != nil }) {
+            let a = dateNumbers[0], b = dateNumbers[1], c = dateNumbers[2]
+            let yearFirst = a >= 1000 && (1...12).contains(b) && (1...31).contains(c)
+            let dayFirst = (1...31).contains(a) && (1...12).contains(b) && c >= 1000
+            if yearFirst || dayFirst {
+                let year = yearFirst ? a : c
+                let month = b
+                let day = yearFirst ? c : a
+                if let raw = calendar.date(from: DateComponents(year: year, month: month, day: day)),
+                   calendar.component(.month, from: raw) == month,
+                   calendar.component(.day, from: raw) == day {
+                    return Int(calendar.startOfDay(for: raw).timeIntervalSince1970)
+                }
+            }
+        }
+        guard tokens.count >= 2,
+              let monthIndex = tokens.firstIndex(where: { historyMonths[$0] != nil }),
+              let month = historyMonths[tokens[monthIndex]] else { return nil }
+        let numericTokens = tokens.enumerated().compactMap { index, token -> (Int, Int)? in
+            guard index != monthIndex, let value = Int(token) else { return nil }
+            return (index, value)
+        }
+        let explicitYear = numericTokens.first { $0.1 >= 1000 && $0.1 <= 9999 }.map { $0.1 }
+        let day = numericTokens.first { $0.1 >= 1 && $0.1 <= 31 && $0.1 != explicitYear }.map { $0.1 }
+        guard let day else { return nil }
         let currentYear = calendar.component(.year, from: now)
         let components = DateComponents(year: explicitYear ?? currentYear, month: month, day: day)
         guard let raw = calendar.date(from: components),

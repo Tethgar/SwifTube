@@ -66,15 +66,20 @@ final class InnerTubeClient: @unchecked Sendable {
 
     // MARK: - Low-level requests
 
-    private func webContext() -> [String: Any] {
+    private func webContext(language: String? = nil) -> [String: Any] {
         let locale = currentLocale()
-        return ["client": ["clientName": "WEB", "clientVersion": Self.webVersion, "hl": locale.language, "gl": locale.region]]
+        return ["client": [
+            "clientName": "WEB",
+            "clientVersion": Self.webVersion,
+            "hl": language ?? locale.language,
+            "gl": locale.region,
+        ]]
     }
 
     func call(_ endpoint: String, body: sending [String: Any], headers: [String: String] = [:],
-              session: URLSession? = nil) async throws -> JSONValue {
+              session: URLSession? = nil, language: String? = nil) async throws -> JSONValue {
         var payload = body
-        payload["context"] = webContext()
+        payload["context"] = webContext(language: language)
         var requestHeaders = headers
         if requestHeaders["X-YouTube-Client-Name"] == nil {
             requestHeaders["X-YouTube-Client-Name"] = "1"

@@ -260,12 +260,19 @@ final class LibraryStore {
             CREATE TABLE IF NOT EXISTS history (
                 video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL,
                 progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0,
-                is_imported INTEGER NOT NULL DEFAULT 0
+                is_imported INTEGER NOT NULL DEFAULT 0, imported_precision TEXT,
+                imported_date_label TEXT
             )
             """)
         let historyColumns = Set(db.rows("PRAGMA table_info(history)").compactMap { $0["name"] as? String })
         if !historyColumns.contains("is_imported") {
             db.execute("ALTER TABLE history ADD COLUMN is_imported INTEGER NOT NULL DEFAULT 0")
+        }
+        if !historyColumns.contains("imported_precision") {
+            db.execute("ALTER TABLE history ADD COLUMN imported_precision TEXT")
+        }
+        if !historyColumns.contains("imported_date_label") {
+            db.execute("ALTER TABLE history ADD COLUMN imported_date_label TEXT")
         }
         db.execute("CREATE INDEX IF NOT EXISTS idx_history_watched_at ON history(watched_at DESC)")
         db.execute("""
@@ -326,16 +333,22 @@ final class LibraryStore {
     }
 
     private func reloadHistory() {
-        history = db.rows("SELECT json, watched_at, progress, duration, is_imported FROM history ORDER BY watched_at DESC, rowid DESC")
+        history = db.rows("""
+            SELECT json, watched_at, progress, duration, is_imported, imported_precision, imported_date_label
+            FROM history ORDER BY watched_at DESC, rowid DESC
+            """)
             .compactMap { row in
                 guard let json = row["json"] as? String, let data = json.data(using: .utf8),
                       let video = try? decoder.decode(VideoItem.self, from: data) else { return nil }
+                let precision = (row["imported_precision"] as? String).flatMap(HistoryDatePrecision.init(rawValue:))
                 return HistoryEntry(
                     video: video,
                     watchedAt: row["watched_at"] as? Int ?? 0,
                     progress: row["progress"] as? Double ?? 0,
                     duration: row["duration"] as? Double ?? 0,
-                    isImported: (row["is_imported"] as? Int ?? 0) != 0
+                    isImported: (row["is_imported"] as? Int ?? 0) != 0,
+                    importedPrecision: precision,
+                    importedDateLabel: row["imported_date_label"] as? String
                 )
             }
         rebuildHistoryIndex()
@@ -708,7 +721,7 @@ final class LibraryStore {
         let legacyIDs = Self.legacyImportedIDs(in: history)
         var seen = Set<String>()
         var pending: [(id: String, json: String, entry: HistoryEntry)] = []
-        var updates: [(id: String, watchedAt: Int)] = []
+        var updates: [(id: String, watchedAt: Int, precision: HistoryDatePrecision?, dateLabel: String?)] = []
         var nextHistory = history
         var dayCounts: [Int: Int] = [:]
         let calendar = Calendar.current
@@ -735,13 +748,19 @@ final class LibraryStore {
                     for: Date(timeIntervalSince1970: TimeInterval(existing.watchedAt))
                 ).timeIntervalSince1970)
                 let shouldRepairLegacy = !existing.isImported && legacyIDs.contains(id)
-                let shouldRefreshImported = existing.isImported && existingDay != day
+                let shouldRefreshImported = existing.isImported && (
+                    existingDay != day
+                        || existing.importedPrecision != entry.watchedPrecision
+                        || existing.importedDateLabel != entry.importedDateLabel
+                )
                 if shouldRepairLegacy || shouldRefreshImported {
                     var updated = existing
                     updated.watchedAt = resolvedAt
                     updated.isImported = true
+                    updated.importedPrecision = entry.watchedPrecision
+                    updated.importedDateLabel = entry.importedDateLabel
                     nextHistory[existingIndex] = updated
-                    updates.append((id, resolvedAt))
+                    updates.append((id, resolvedAt, entry.watchedPrecision, entry.importedDateLabel))
                 }
                 continue
             }
@@ -764,7 +783,9 @@ final class LibraryStore {
                 json,
                 HistoryEntry(video: entry.video, watchedAt: watchedAt,
                              progress: entry.progress ?? 0, duration: duration,
-                             isImported: isImported)
+                             isImported: isImported,
+                             importedPrecision: resolvedAt == nil ? nil : entry.watchedPrecision,
+                             importedDateLabel: resolvedAt == nil ? nil : entry.importedDateLabel)
             ))
         }
         guard !pending.isEmpty || !updates.isEmpty else { return 0 }
@@ -790,15 +811,19 @@ final class LibraryStore {
 
         guard db.transaction({
             for update in keptUpdates {
-                db.execute("UPDATE history SET watched_at = ?, is_imported = 1 WHERE video_id = ?",
-                           [update.watchedAt, update.id])
+                db.execute("""
+                    UPDATE history SET watched_at = ?, is_imported = 1,
+                        imported_precision = ?, imported_date_label = ?
+                    WHERE video_id = ?
+                    """, [update.watchedAt, update.precision?.rawValue, update.dateLabel, update.id])
             }
             for item in keptPending {
                 db.execute("""
-                    INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported)
-                    VALUES(?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported, imported_precision, imported_date_label)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
                     """, [item.id, item.json, item.entry.watchedAt, item.entry.progress,
-                          item.entry.duration, item.entry.isImported ? 1 : 0])
+                          item.entry.duration, item.entry.isImported ? 1 : 0,
+                          item.entry.importedPrecision?.rawValue, item.entry.importedDateLabel])
             }
             for id in deletesToRun {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])

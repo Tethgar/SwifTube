@@ -2829,6 +2829,8 @@ struct AccountTests {
         """)
         let page = AccountParsing.parseHistoryPage(response)
         #expect(page.entries.count == 3)
+        #expect(page.entries.allSatisfy { $0.watchedDay != nil })
+        #expect(page.entries.first?.importedDateLabel == "on an earlier date")
         #expect(page.entries[0].progress == 83)
         #expect(page.entries[0].removalToken == "remove-video")
         #expect(page.entries[0].video.durationSeconds == 600)
@@ -2957,6 +2959,449 @@ struct AccountTests {
             ["histPage2a", "histPage2b", "histPage3a", "histPage4a", "histPage4b", "histPage5a"]
         ))
         #expect(store.historyEntry(for: "histPage5a") != nil)
+    }
+
+    @Test func historySectionsParseDayFirstDatesAndCarryAcrossPages() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 13))!
+        func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
+            Int(calendar.startOfDay(for: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+                .timeIntervalSince1970)
+        }
+        func section(_ title: String, _ id: String) -> String {
+            """
+            {"itemSectionRenderer":{"header":{"itemSectionHeaderRenderer":{"title":{"simpleText":"\(title)"}}},
+             "contents":[{"videoRenderer":{"videoId":"\(id)","title":{"simpleText":"Video"}}}]}}
+            """
+        }
+        let dayFirst = try json("""
+        {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            \(section("16 Dec 2026", "dayFirst001")),
+            \(section("16 Dec", "dayFirst002")),
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"older-day"}}}}
+        ]}}}}]}}}
+        """)
+        let firstPage = AccountParsing.parseHistoryPage(dayFirst, now: now, calendar: calendar)
+        #expect(firstPage.entries.map(\.watchedDay) == [
+            dayStart(2026, 12, 16), dayStart(2026, 12, 16),
+        ])
+        #expect(firstPage.trailingWatchedDay == dayStart(2026, 12, 16))
+
+        let continued = try json("""
+        {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+            {"videoRenderer":{"videoId":"carryVid001","title":{"simpleText":"Carried"}}}
+        ]}}]}
+        """)
+        let secondPage = AccountParsing.parseHistoryPage(
+            continued,
+            now: now,
+            calendar: calendar,
+            carriedWatchedDay: firstPage.trailingWatchedDay
+        )
+        #expect(secondPage.entries.count == 1)
+        #expect(secondPage.entries.first?.watchedDay == dayStart(2026, 12, 16))
+        #expect(secondPage.trailingWatchedDay == dayStart(2026, 12, 16))
+
+        let nextHeader = try json("""
+        {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+            \(section("Yesterday", "newDayVid01"))
+        ]}}]}
+        """)
+        let thirdPage = AccountParsing.parseHistoryPage(
+            nextHeader,
+            now: now,
+            calendar: calendar,
+            carriedWatchedDay: dayStart(2026, 12, 16)
+        )
+        #expect(thirdPage.entries.first?.watchedDay == dayStart(2026, 12, 22))
+        #expect(thirdPage.trailingWatchedDay == dayStart(2026, 12, 22))
+    }
+
+    @Test func historySectionBucketsResolveAndPersist() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Calendar.current.timeZone
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 13))!
+        func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
+            Int(calendar.startOfDay(for: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+                .timeIntervalSince1970)
+        }
+        func section(_ title: String, _ id: String) -> String {
+            """
+            {"itemSectionRenderer":{"header":{"itemSectionHeaderRenderer":{"title":{"simpleText":"\(title)"}}},
+             "contents":[{"videoRenderer":{"videoId":"\(id)","title":{"simpleText":"Video"}}}]}}
+            """
+        }
+        let root = try json("""
+        {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            \(section("This week", "weekVid0001")),
+            \(section("Last week", "prevVid0001")),
+            \(section("December 2024", "monthVid001")),
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"older-bucket"}}}}
+        ]}}}}]}}}
+        """)
+        let page = AccountParsing.parseHistoryPage(root, now: now, calendar: calendar)
+        #expect(page.entries.map(\.video.id) == ["weekVid0001", "prevVid0001", "monthVid001"])
+        #expect(page.entries.map(\.watchedDay) == [
+            dayStart(2026, 12, 21), dayStart(2026, 12, 14), dayStart(2024, 12, 1),
+        ])
+        #expect(page.entries.map(\.watchedPrecision) == [.week, .week, .month])
+        #expect(page.entries.allSatisfy { $0.importedDateLabel == nil })
+        #expect(page.trailingPrecision == .month)
+        #expect(page.trailingDateLabel == nil)
+
+        let sundayNow = calendar.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 13))!
+        let sundayThisWeek = AccountParsing.historySectionDate(for: "This week", now: sundayNow, calendar: calendar)
+        #expect(sundayThisWeek?.day == dayStart(2026, 12, 21))
+        #expect(sundayThisWeek?.precision == .week)
+        #expect(sundayThisWeek?.customLabel == nil)
+        let sundayLastWeek = AccountParsing.historySectionDate(for: "Last week", now: sundayNow, calendar: calendar)
+        #expect(sundayLastWeek?.day == dayStart(2026, 12, 14))
+        #expect(sundayLastWeek?.precision == .week)
+        #expect(AccountParsing.historySectionDate(for: "December 2024", now: sundayNow, calendar: calendar)?.day == dayStart(2024, 12, 1))
+        #expect(AccountParsing.historySectionDate(for: "December 2024", now: sundayNow, calendar: calendar)?.precision == .month)
+        #expect(AccountParsing.historySectionDate(for: "Today", now: sundayNow, calendar: calendar)?.precision == nil)
+        #expect(AccountParsing.historySectionDate(for: "Today", now: sundayNow, calendar: calendar)?.customLabel == nil)
+
+        let continued = try json("""
+        {"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[
+            {"videoRenderer":{"videoId":"carryBkt001","title":{"simpleText":"Carried bucket"}}}
+        ]}}]}
+        """)
+        let carried = AccountParsing.parseHistoryPage(
+            continued,
+            now: now,
+            calendar: calendar,
+            carriedWatchedDay: page.trailingWatchedDay,
+            carriedPrecision: page.trailingPrecision,
+            carriedDateLabel: page.trailingDateLabel
+        )
+        #expect(carried.entries.first?.watchedDay == dayStart(2024, 12, 1))
+        #expect(carried.entries.first?.watchedPrecision == .month)
+        #expect(carried.entries.first?.importedDateLabel == nil)
+
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        let importedAt = Int(now.timeIntervalSince1970)
+        #expect(store.mergeRemoteHistory(page.entries, importedAt: importedAt) == 3)
+        #expect(store.historyEntry(for: "weekVid0001")?.importedPrecision == .week)
+        #expect(store.historyEntry(for: "monthVid001")?.importedPrecision == .month)
+        #expect(store.historyEntry(for: "weekVid0001")?.importedDateLabel == nil)
+        #expect(store.mergeRemoteHistory(page.entries, importedAt: importedAt + 10) == 0)
+
+        let reopened = LibraryStore(path: path)
+        #expect(reopened.historyEntry(for: "prevVid0001")?.importedPrecision == .week)
+        #expect(reopened.historyEntry(for: "monthVid001")?.isImported == true)
+        let relabeled = RemoteHistoryEntry(
+            video: page.entries[2].video,
+            watchedDay: dayStart(2025, 1, 1),
+            watchedPrecision: .week
+        )
+        #expect(reopened.mergeRemoteHistory([relabeled], importedAt: importedAt + 20) == 1)
+        #expect(reopened.historyEntry(for: "monthVid001")?.importedPrecision == .week)
+        #expect(LibraryStore(path: path).historyEntry(for: "monthVid001")?.importedPrecision == .week)
+        let custom = RemoteHistoryEntry(
+            video: page.entries[2].video,
+            watchedDay: dayStart(2025, 2, 1),
+            importedDateLabel: "earlier in 2025"
+        )
+        #expect(reopened.mergeRemoteHistory([custom], importedAt: importedAt + 30) == 1)
+        #expect(reopened.historyEntry(for: "monthVid001")?.importedPrecision == nil)
+        #expect(reopened.historyEntry(for: "monthVid001")?.importedDateLabel == "earlier in 2025")
+        #expect(LibraryStore(path: path).historyEntry(for: "monthVid001")?.importedDateLabel == "earlier in 2025")
+
+        // Coarse labels are derived relative to "now" so they age instead of
+        // displaying stale phrases forever.
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2026, 12, 21),
+            isImported: true,
+            importedPrecision: .week,
+            now: now,
+            calendar: calendar
+        ) == "this week")
+        let nextWeek = calendar.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 13))!
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2026, 12, 21),
+            isImported: true,
+            importedPrecision: .week,
+            now: nextWeek,
+            calendar: calendar
+        ) == "last week")
+        let laterYear = calendar.date(from: DateComponents(year: 2027, month: 1, day: 10, hour: 13))!
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2026, 12, 21),
+            isImported: true,
+            importedPrecision: .week,
+            now: laterYear,
+            calendar: calendar
+        ) == "the week of Dec 21, 2026")
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2026, 12, 1),
+            isImported: true,
+            importedPrecision: .month,
+            now: now,
+            calendar: calendar
+        ) == "this month")
+        let nextMonth = calendar.date(from: DateComponents(year: 2027, month: 1, day: 10, hour: 13))!
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2026, 12, 1),
+            isImported: true,
+            importedPrecision: .month,
+            now: nextMonth,
+            calendar: calendar
+        ) == "last month")
+        let laterMonth = calendar.date(from: DateComponents(year: 2027, month: 2, day: 10, hour: 13))!
+        #expect(TimeFormat.historyWatchedLabel(
+            for: dayStart(2024, 12, 1),
+            isImported: true,
+            importedPrecision: .month,
+            now: laterMonth,
+            calendar: calendar
+        ) == "in December 2024")
+    }
+
+    @Test func historyUnknownAndAlternativeHeadersStayImported() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Calendar.current.timeZone
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 13))!
+        func dayStart(_ year: Int, _ month: Int, _ day: Int) -> Int {
+            Int(calendar.startOfDay(for: calendar.date(from: DateComponents(year: year, month: month, day: day))!)
+                .timeIntervalSince1970)
+        }
+        func section(_ title: String, _ id: String) -> String {
+            """
+            {"itemSectionRenderer":{"header":{"itemSectionHeaderRenderer":{"title":{"simpleText":"\(title)"}}},
+             "contents":[{"videoRenderer":{"videoId":"\(id)","title":{"simpleText":"Video"}}}]}}
+            """
+        }
+        let root = try json("""
+        {"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            \(section("Yesterday", "knownDay001")),
+            \(section("Earlier this year", "customVid01")),
+            \(section("16th Dec 2026", "ordinalVid1")),
+            \(section("2024-12-16", "isoDateVid1")),
+            \(section("December", "monthName01"))
+        ]}}}}]}}}
+        """)
+        let page = AccountParsing.parseHistoryPage(root, now: now, calendar: calendar)
+        #expect(page.entries.map(\.video.id) == [
+            "knownDay001", "customVid01", "ordinalVid1", "isoDateVid1", "monthName01",
+        ])
+        #expect(page.entries.map(\.watchedDay) == [
+            dayStart(2026, 12, 22), dayStart(2026, 12, 21), dayStart(2026, 12, 16),
+            dayStart(2024, 12, 16), dayStart(2026, 12, 1),
+        ])
+        #expect(page.entries.map(\.watchedPrecision) == [nil, nil, nil, nil, .month])
+        #expect(page.entries[1].importedDateLabel == "earlier this year")
+
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        #expect(store.mergeRemoteHistory(page.entries, importedAt: Int(now.timeIntervalSince1970)) == 5)
+        #expect(store.history.allSatisfy { $0.isImported })
+        #expect(store.history.allSatisfy { $0.watchedAt >= dayStart(2024, 12, 1) })
+        let custom = try #require(store.historyEntry(for: "customVid01"))
+        #expect(custom.isImported)
+        #expect(TimeFormat.historyWatchedLabel(
+            for: custom.watchedAt,
+            isImported: custom.isImported,
+            importedPrecision: custom.importedPrecision,
+            importedDateLabel: custom.importedDateLabel,
+            now: now,
+            calendar: calendar
+        ) == "earlier this year")
+        #expect(TimeFormat.historyWatchedLabel(
+            for: custom.watchedAt,
+            isImported: custom.isImported,
+            importedPrecision: custom.importedPrecision,
+            importedDateLabel: custom.importedDateLabel,
+            now: now,
+            calendar: calendar
+        ) != "1 hour ago")
+    }
+
+    @Test @MainActor func historyImportStopsAtKnownEntryWhenIncremental() async throws {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let manager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        let calendar = Calendar.current
+        let now = Date()
+        let nowInt = Int(now.timeIntervalSince1970)
+        let todayStart = Int(calendar.startOfDay(for: now).timeIntervalSince1970)
+        let known = VideoItem(id: "knownVid001", title: "Known", durationSeconds: 300)
+        #expect(store.mergeRemoteHistory([
+            RemoteHistoryEntry(video: known, progress: 30, watchedDay: todayStart),
+        ], importedAt: nowInt) == 1)
+        let knownWatchedAt = store.historyEntry(for: known.id)!.watchedAt
+        let identity = try #require(manager.activeIdentity)
+        store.setKV(identity, forKey: "history_sync_account")
+
+        var requestedTokens: [String?] = []
+        manager.historyPageFetcher = { body in
+            let token = body["continuation"] as? String
+            requestedTokens.append(token)
+            if token != nil {
+                let extra = try JSONSerialization.data(withJSONObject: [
+                    "contents": [[
+                        "videoRenderer": ["videoId": "shouldNot01", "title": ["simpleText": "Older page"]],
+                    ]],
+                ])
+                return try JSONValue.parse(extra)
+            }
+            let root: [String: Any] = [
+                "contents": [
+                    "twoColumnBrowseResultsRenderer": [
+                        "tabs": [[
+                            "tabRenderer": [
+                                "content": [
+                                    "sectionListRenderer": [
+                                        "contents": [
+                                            ["itemSectionRenderer": [
+                                                "header": ["itemSectionHeaderRenderer": ["title": ["simpleText": "Today"]]],
+                                                "contents": [
+                                                    ["videoRenderer": ["videoId": "newHist0001", "title": ["simpleText": "New"]]],
+                                                    ["videoRenderer": ["videoId": "knownVid001", "title": ["simpleText": "Known"]]],
+                                                ],
+                                            ]],
+                                            ["continuationItemRenderer": [
+                                                "continuationEndpoint": ["continuationCommand": ["token": "older-page"]],
+                                            ]],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ]],
+                    ],
+                ],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: root)
+            return try JSONValue.parse(data)
+        }
+        let imported = await manager.importWatchHistory(into: store)
+        #expect(requestedTokens == [nil], "stops once the first known imported entry is reached")
+        #expect(imported == 1)
+        let newEntry = try #require(store.historyEntry(for: "newHist0001"))
+        #expect(newEntry.isImported)
+        #expect(newEntry.watchedAt >= todayStart && newEntry.watchedAt <= nowInt)
+        #expect(store.historyEntry(for: known.id)?.watchedAt == knownWatchedAt)
+        #expect(store.historyEntry(for: "shouldNot01") == nil)
+    }
+
+    @Test @MainActor func historyImportCoalescesConcurrentRefreshes() async throws {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let manager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        var fetchCount = 0
+        manager.historyPageFetcher = { _ in
+            fetchCount += 1
+            try await Task.sleep(for: .milliseconds(60))
+            let data = try JSONSerialization.data(withJSONObject: [
+                "contents": [[
+                    "videoRenderer": ["videoId": "coalesce001", "title": ["simpleText": "Coalesced"]],
+                ]],
+            ])
+            return try JSONValue.parse(data)
+        }
+        async let first = manager.importWatchHistory(into: store)
+        async let second = manager.importWatchHistory(into: store)
+        let firstResult = await first
+        let secondResult = await second
+        #expect(fetchCount == 1)
+        #expect(firstResult == 1)
+        #expect(secondResult == 1)
+        #expect(store.history.count == 1)
+    }
+
+    @Test @MainActor func historyImportPartialOrEmptyScanDoesNotMarkAccountComplete() async throws {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let manager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        var requestedTokens: [String?] = []
+        manager.historyPageFetcher = { body in
+            requestedTokens.append(body["continuation"] as? String)
+            let root: [String: Any] = [
+                "contents": [
+                    ["videoRenderer": ["videoId": "partial0001", "title": ["simpleText": "Partial"]]],
+                    ["continuationItemRenderer": [
+                        "continuationEndpoint": ["continuationCommand": ["token": "next-page"]],
+                    ]],
+                ],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: root)
+            return try JSONValue.parse(data)
+        }
+        let partial = await manager.importWatchHistory(into: store, includeOlder: false)
+        #expect(partial == 1)
+        #expect(requestedTokens == [nil])
+        #expect(store.kvValue(forKey: "history_sync_account") == nil)
+
+        manager.historyPageFetcher = { _ in try JSONValue.parse(Data("{}".utf8)) }
+        let empty = await manager.importWatchHistory(into: store)
+        #expect(empty == 0)
+        #expect(store.kvValue(forKey: "history_sync_account") == nil)
+    }
+
+    @Test func historyTimelineGroupsAndImportedLabels() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 15))!
+        func time(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> Int {
+            Int(calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+                .timeIntervalSince1970)
+        }
+        func entry(_ id: String, _ watchedAt: Int, imported: Bool = false) -> HistoryEntry {
+            HistoryEntry(video: VideoItem(id: id, title: id), watchedAt: watchedAt,
+                         progress: 0, duration: 0, isImported: imported)
+        }
+        let todayLocal = entry("todayLocal1", time(2026, 12, 26, 12))
+        let todayImported = entry("todayImprt1", time(2026, 12, 26, 10), imported: true)
+        let yesterdayImported = entry("yestImprt01", time(2026, 12, 25, 23, 59), imported: true)
+        let weekLocal = entry("weekLocal01", time(2026, 12, 23, 9))
+        let weekImported = entry("weekImprt01", time(2026, 12, 23, 23, 59), imported: true)
+        let olderImported = entry("oldImprt001", time(2026, 12, 16, 23, 59), imported: true)
+        let history = [todayLocal, todayImported, yesterdayImported, weekLocal, weekImported, olderImported]
+
+        let groups = HistoryTimeline.groups(history, now: now, calendar: calendar)
+        #expect(groups.map(\.label) == ["Today", "Yesterday", "This week", "Earlier"])
+        #expect(groups[0].entries.map(\.id) == [todayLocal.id, todayImported.id])
+        #expect(groups[1].entries.map(\.id) == [yesterdayImported.id])
+        #expect(groups[2].entries.map(\.id) == [weekLocal.id, weekImported.id])
+        #expect(groups[3].entries.map(\.id) == [olderImported.id])
+
+        #expect(TimeFormat.historyWatchedLabel(for: todayLocal.watchedAt, isImported: false, now: now, calendar: calendar) == "3 hours ago")
+        #expect(TimeFormat.historyWatchedLabel(for: todayImported.watchedAt, isImported: true, now: now, calendar: calendar) == "today")
+        #expect(TimeFormat.historyWatchedLabel(for: yesterdayImported.watchedAt, isImported: true, now: now, calendar: calendar) == "yesterday")
+        #expect(TimeFormat.historyWatchedLabel(for: weekImported.watchedAt, isImported: true, now: now, calendar: calendar) == "3 days ago")
+        #expect(TimeFormat.historyWatchedLabel(for: weekLocal.watchedAt, isImported: false, now: now, calendar: calendar) == "3 days ago")
+        #expect(TimeFormat.historyWatchedLabel(for: olderImported.watchedAt, isImported: true, now: now, calendar: calendar) == "Dec 16")
+    }
+
+    @Test func historyAutoSyncPolicyThrottlesBursts() {
+        var policy = HistoryAutoSyncPolicy()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = policy.consumeAttempt(now: start)
+        let burst = policy.consumeAttempt(now: start.addingTimeInterval(1))
+        let beforeInterval = policy.consumeAttempt(now: start.addingTimeInterval(HistoryAutoSyncPolicy.minimumInterval - 0.01))
+        let afterInterval = policy.consumeAttempt(now: start.addingTimeInterval(HistoryAutoSyncPolicy.minimumInterval))
+        let secondBurst = policy.consumeAttempt(now: start.addingTimeInterval(HistoryAutoSyncPolicy.minimumInterval + 0.5))
+        #expect(first)
+        #expect(!burst)
+        #expect(!beforeInterval)
+        #expect(afterInterval)
+        #expect(!secondBurst)
     }
 
     @Test func statsPingURLMergesAndDeduplicatesFields() {

@@ -82,6 +82,22 @@ struct ToastMessage: Identifiable, Equatable {
     var style: Style = .info
 }
 
+/// Coalesces launch/activation events into at most one automatic history
+/// refresh in a short window. Manual syncs and history tab openings later than
+/// the window still refresh immediately.
+struct HistoryAutoSyncPolicy: Equatable {
+    static let minimumInterval: TimeInterval = 5
+    private var lastAttemptAt: Date?
+
+    mutating func consumeAttempt(now: Date = Date()) -> Bool {
+        if let lastAttemptAt, now.timeIntervalSince(lastAttemptAt) < Self.minimumInterval {
+            return false
+        }
+        lastAttemptAt = now
+        return true
+    }
+}
+
 /// Route-driven sidebar visibility: collapses on entering a watch page and
 /// restores only when that collapse was automatic.
 struct SidebarNavigationState: Equatable {
@@ -229,6 +245,7 @@ final class AppState {
     private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var subscriptionChangesInFlight: Set<String> = []
     @ObservationIgnored private var sidebarAutoCollapsed = false
+    @ObservationIgnored private var historyAutoSyncPolicy = HistoryAutoSyncPolicy()
 
     var account: AccountManager { AccountManager.shared }
 
@@ -455,11 +472,24 @@ final class AppState {
         showToast("Your YouTube sign-in expired. Sign in again to keep syncing.", style: .error)
     }
 
+    /// Refreshes watch history when the app or main window opens. The sync is
+    /// silent (no toast) and coalesced/throttled so repeated activation events
+    /// cannot hammer YouTube; the History view observes `isImportingHistory`
+    /// and `historyRevision` to update as soon as the merge finishes.
+    func syncHistoryOnOpen(now: Date = Date()) {
+        guard isPrimaryWindow, !SingleInstanceGuard.isAutomatedTestOrPreview, account.isSignedIn else { return }
+        guard historyAutoSyncPolicy.consumeAttempt(now: now) else { return }
+        let library = self.library
+        Task {
+            _ = await AccountManager.shared.importWatchHistory(into: library)
+        }
+    }
+
     /// Pulls the account's subscriptions, recent searches and watch history
     /// into the local library and refreshes the feeds. Concurrent calls are
     /// coalesced by `AccountManager.syncEverything`.
     func syncAccount(announce: Bool = false) {
-        guard account.isSignedIn, !account.isImportingHistory else { return }
+        guard account.isSignedIn else { return }
         let library = self.library
         let settings = self.settings.data
         let identity = account.activeIdentity

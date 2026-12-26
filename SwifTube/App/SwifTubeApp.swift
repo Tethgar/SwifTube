@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var instanceLock: SingleInstanceLock?
     private var searchMenuController: SearchMenuController?
     nonisolated(unsafe) private var menuObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var activationObserver: NSObjectProtocol?
     nonisolated(unsafe) private var reinstallWorkItem: DispatchWorkItem?
 
     override init() {
@@ -30,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         MainWindowRouter.shared.openMainWindow()
+        appState.syncHistoryOnOpen()
         for url in urls {
             appState.handleIncomingURL(url)
         }
@@ -37,18 +39,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { MainWindowRouter.shared.openMainWindow() }
+        appState.syncHistoryOnOpen()
         return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         searchMenuController = SearchMenuController(app: appState)
         observeMainMenuChanges()
+        if activationObserver == nil {
+            activationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.appState.syncHistoryOnOpen()
+                }
+            }
+        }
+        appState.syncHistoryOnOpen()
         DispatchQueue.main.async { [weak self] in
             self?.installMenuBarItems(attemptsRemaining: 20)
         }
     }
 
     deinit {
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+        }
         menuObservers.forEach(NotificationCenter.default.removeObserver)
         reinstallWorkItem?.cancel()
     }
@@ -488,6 +506,7 @@ struct RootView: View {
         .animation(sidebarAnimation, value: app.sidebarVisible)
         .onAppear {
             Branding.apply(app.settings.data)
+            app.syncHistoryOnOpen()
             isWindowFullScreen = app.hostWindow?.styleMask.contains(.fullScreen) ?? false
             if let window = app.hostWindow {
                 DispatchQueue.main.async {

@@ -43,13 +43,17 @@ final class SingleInstanceLock {
 /// links from a build's Safari extension always open that build.
 @MainActor
 enum SingleInstanceGuard {
-    static var shouldEnforce: Bool {
+    /// Automated tests and SwiftUI previews host the app executable without
+    /// launching a real user session, so background account work must stay off.
+    static var isAutomatedTestOrPreview: Bool {
         let environment = ProcessInfo.processInfo.environment
-        if environment.keys.contains(where: { $0.hasPrefix("XCTest") }) { return false }
-        if environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1" { return false }
-        if NSClassFromString("XCTestCase") != nil { return false }
-        return true
+        if environment.keys.contains(where: { $0.hasPrefix("XCTest") }) { return true }
+        if environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1" { return true }
+        if NSClassFromString("XCTestCase") != nil { return true }
+        return false
     }
+
+    static var shouldEnforce: Bool { !isAutomatedTestOrPreview }
 
     static var lockFileURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

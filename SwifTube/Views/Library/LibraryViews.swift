@@ -235,6 +235,41 @@ struct SubscriptionsView: View {
 
 // MARK: - History
 
+struct HistoryTimelineGroup: Identifiable {
+    let label: String
+    let entries: [HistoryEntry]
+
+    var id: String { label }
+}
+
+/// Buckets history entries into the History page's timeline sections. Kept
+/// pure so grouping and ordering can be tested without rendering SwiftUI.
+enum HistoryTimeline {
+    static func groups(_ history: [HistoryEntry], now: Date = Date(),
+                       calendar: Calendar = .current) -> [HistoryTimelineGroup] {
+        let startNow = calendar.startOfDay(for: now)
+        var today: [HistoryEntry] = []
+        var yesterday: [HistoryEntry] = []
+        var week: [HistoryEntry] = []
+        var earlier: [HistoryEntry] = []
+        for entry in history {
+            let date = Date(timeIntervalSince1970: TimeInterval(entry.watchedAt))
+            let startDate = calendar.startOfDay(for: date)
+            let days = calendar.dateComponents([.day], from: startDate, to: startNow).day ?? 0
+            if days == 0 { today.append(entry) }
+            else if days == 1 { yesterday.append(entry) }
+            else if days > 1, days < 7 { week.append(entry) }
+            else { earlier.append(entry) }
+        }
+        var out: [HistoryTimelineGroup] = []
+        if !today.isEmpty { out.append(HistoryTimelineGroup(label: "Today", entries: today)) }
+        if !yesterday.isEmpty { out.append(HistoryTimelineGroup(label: "Yesterday", entries: yesterday)) }
+        if !week.isEmpty { out.append(HistoryTimelineGroup(label: "This week", entries: week)) }
+        if !earlier.isEmpty { out.append(HistoryTimelineGroup(label: "Earlier", entries: earlier)) }
+        return out
+    }
+}
+
 private enum HistoryDisplayRow: Identifiable {
     case header(String)
     case entry(HistoryEntry)
@@ -253,31 +288,14 @@ struct HistoryView: View {
     @State private var showClearConfirmation = false
     @State private var syncingHistory = false
     @State private var didAutoRepairHistory = false
+    @State private var timelineNow = Date()
 
     private var syncingDisplayed: Bool {
         syncingHistory || app.account.isImportingHistory
     }
 
-    private var groups: [(label: String, entries: [HistoryEntry])] {
-        let calendar = Calendar.current
-        let now = Date()
-        var today: [HistoryEntry] = []
-        var yesterday: [HistoryEntry] = []
-        var week: [HistoryEntry] = []
-        var earlier: [HistoryEntry] = []
-        for entry in app.library.history {
-            let date = Date(timeIntervalSince1970: TimeInterval(entry.watchedAt))
-            if calendar.isDateInToday(date) { today.append(entry) }
-            else if calendar.isDateInYesterday(date) { yesterday.append(entry) }
-            else if let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day, days < 7 { week.append(entry) }
-            else { earlier.append(entry) }
-        }
-        var out: [(label: String, entries: [HistoryEntry])] = []
-        if !today.isEmpty { out.append((label: "Today", entries: today)) }
-        if !yesterday.isEmpty { out.append((label: "Yesterday", entries: yesterday)) }
-        if !week.isEmpty { out.append((label: "This week", entries: week)) }
-        if !earlier.isEmpty { out.append((label: "Earlier", entries: earlier)) }
-        return out
+    private var groups: [HistoryTimelineGroup] {
+        HistoryTimeline.groups(app.library.history, now: timelineNow)
     }
 
     var body: some View {
@@ -342,7 +360,7 @@ struct HistoryView: View {
                         symbol: "clock.arrow.circlepath",
                         title: "No watch history",
                         message: app.account.isSignedIn
-                            ? "Videos you play will show up here with your progress, ready to resume. Your YouTube account's watch history is imported when you sign in or sync."
+                            ? "Videos you play will show up here with your progress, ready to resume. Your YouTube account's watch history syncs automatically when SwifTube opens and when you view History."
                             : "Videos you play will show up here with your progress, ready to resume.",
                         actionTitle: app.account.isSignedIn ? "Sync from YouTube" : "Find something to watch",
                         action: { if app.account.isSignedIn { syncFromAccount() } else { app.goRoot(.home) } }
@@ -359,7 +377,7 @@ struct HistoryView: View {
                                     .padding(.leading, 4)
                                     .padding(.top, index > 0 ? 12 : 0)
                             case .entry(let entry):
-                                HistoryRow(entry: entry)
+                                HistoryRow(entry: entry, now: timelineNow)
                             }
                         }
                     }
@@ -370,6 +388,17 @@ struct HistoryView: View {
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .leading)
             .preserveTabScrollPosition(.history)
+        }
+        .task {
+            timelineNow = Date()
+            // Opening History refreshes from YouTube even if the app stayed
+            // open while videos were watched elsewhere.
+            app.syncHistoryOnOpen()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { return }
+                timelineNow = Date()
+            }
         }
         .task(id: "\(app.account.accountKey ?? "guest")|\(app.library.historyRevision)") {
             // Old builds imported history with an artificial "one hour ago"
@@ -425,6 +454,7 @@ struct HistoryView: View {
 
 struct HistoryRow: View {
     let entry: HistoryEntry
+    let now: Date
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var hovering = false
@@ -483,9 +513,7 @@ struct HistoryRow: View {
                             .foregroundStyle(theme.textTertiary)
                     }
                 }
-                Text(entry.isImported
-                     ? "Watched \(TimeFormat.historyDayLabel(for: entry.watchedAt))"
-                     : "Watched \(TimeFormat.relativeFromTimestamp(entry.watchedAt))")
+                Text("Watched \(TimeFormat.historyWatchedLabel(for: entry.watchedAt, isImported: entry.isImported, importedPrecision: entry.importedPrecision, importedDateLabel: entry.importedDateLabel, now: now))")
                     .font(.system(size: 12))
                     .foregroundStyle(theme.textTertiary)
             }

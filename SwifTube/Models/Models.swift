@@ -343,6 +343,14 @@ struct RYDVotes: Sendable {
 
 // MARK: - Local library
 
+/// YouTube history sections sometimes identify only a week or month instead of
+/// a single day. The stored anchor day orders the entry on the timeline while
+/// the label is derived relative to the current date at render time.
+enum HistoryDatePrecision: String, Codable, Hashable, Sendable {
+    case week
+    case month
+}
+
 struct HistoryEntry: Codable, Hashable, Identifiable, Sendable {
     var video: VideoItem
     var watchedAt: Int
@@ -351,6 +359,11 @@ struct HistoryEntry: Codable, Hashable, Identifiable, Sendable {
     /// Imported entries only have day-level watch dates from YouTube history
     /// sections, so their row shows a day label instead of a fake relative hour.
     var isImported: Bool = false
+    /// Non-nil when the source section only identified a week or month.
+    var importedPrecision: HistoryDatePrecision? = nil
+    /// Raw section text used only when a header could not be mapped to a day,
+    /// week, or month, so unsupported labels remain honest.
+    var importedDateLabel: String? = nil
 
     var id: String { video.id }
     var fraction: Double {

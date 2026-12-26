@@ -118,6 +118,13 @@ final class AccountManager {
     static let shared = AccountManager()
 
     private static let subscriptionsRecordKey = "account_subscriptions"
+    private static let historySyncAccountKey = "history_sync_account"
+    private static let historyImportLanguage = "en"
+
+    private struct HistoryImportWaiter {
+        let identity: String
+        let continuation: CheckedContinuation<(identity: String, result: Int), Never>
+    }
 
     // MARK: Observed UI state
 
@@ -155,6 +162,7 @@ final class AccountManager {
     /// Test hook for the history-import pager; production requests use
     /// `authorizedCall("browse", ...)`.
     @ObservationIgnored var historyPageFetcher: (@MainActor ([String: Any]) async throws -> JSONValue)?
+    @ObservationIgnored private var historyImportWaiters: [HistoryImportWaiter] = []
     private let client = InnerTubeClient.shared
 
     private enum StoredCredential: Codable, Equatable {
@@ -595,8 +603,9 @@ final class AccountManager {
         return try await tvCall(endpoint, body: body, token: token)
     }
 
-    private func tvCall(_ endpoint: String, body: sending [String: Any], token: String) async throws -> JSONValue {
-        let context = Self.tvContext(language: client.language, region: client.region)
+    private func tvCall(_ endpoint: String, body: sending [String: Any], token: String,
+                        language: String? = nil) async throws -> JSONValue {
+        let context = Self.tvContext(language: language ?? client.language, region: client.region)
         let payload = Self.mergeContext(body, context: context)
         let headers = [
             "User-Agent": AccountParsing.tvUserAgent,
@@ -620,21 +629,23 @@ final class AccountManager {
     /// Authorized call to the web Innertube client using the browser session's cookies.
     /// Uses the cookie-isolated session so browser accounts never leak cookies
     /// into the anonymous client or each other.
-    private func webCall(_ endpoint: String, body: sending [String: Any], cookies: [String: String]) async throws -> JSONValue {
+    private func webCall(_ endpoint: String, body: sending [String: Any], cookies: [String: String],
+                         language: String? = nil) async throws -> JSONValue {
         try await client.call(endpoint, body: body, headers: AccountParsing.webAuthHeaders(cookies: cookies),
-                              session: networkSession)
+                              session: networkSession, language: language)
     }
 
     /// Calls `endpoint` with whichever credential is active: the TV OAuth
     /// bearer or the browser session cookies.
-    private func authorizedCall(_ endpoint: String, body: sending [String: Any]) async throws -> JSONValue {
+    private func authorizedCall(_ endpoint: String, body: sending [String: Any],
+                                language: String? = nil) async throws -> JSONValue {
         guard let credential = activeStored else { throw APIError.message("Not signed in.") }
         switch credential {
         case .tv:
             guard let token = await accessToken() else { throw APIError.message("Not signed in.") }
-            return try await tvCall(endpoint, body: body, token: token)
+            return try await tvCall(endpoint, body: body, token: token, language: language)
         case .browser(let browser):
-            return try await webCall(endpoint, body: body, cookies: browser.cookies)
+            return try await webCall(endpoint, body: body, cookies: browser.cookies, language: language)
         }
     }
 
@@ -898,9 +909,33 @@ final class AccountManager {
 
     /// Imports the account's YouTube watch history into the local history.
     /// Entries already in the local history keep their local position.
+    /// Concurrent callers share one import so launch/activation/history-view
+    /// refreshes cannot race or clear `isImportingHistory` early.
     func importWatchHistory(into library: LibraryStore, includeOlder: Bool = true) async -> Int {
-        guard let identity = activeIdentity else { return 0 }
-        return await importWatchHistory(into: library, identity: identity, includeOlder: includeOlder)
+        while true {
+            guard let identity = activeIdentity else { return 0 }
+            if isImportingHistory {
+                let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<(identity: String, result: Int), Never>) in
+                    historyImportWaiters.append(HistoryImportWaiter(identity: identity, continuation: continuation))
+                }
+                // An account switch during the in-flight run restarts the
+                // import for the newly active account instead of returning
+                // stale results.
+                if outcome.identity == identity, activeIdentity == identity {
+                    return outcome.result
+                }
+                continue
+            }
+            isImportingHistory = true
+            let result = await performWatchHistoryImport(into: library, identity: identity, includeOlder: includeOlder)
+            isImportingHistory = false
+            let waiters = historyImportWaiters
+            historyImportWaiters.removeAll()
+            for waiter in waiters {
+                waiter.continuation.resume(returning: (identity, result))
+            }
+            return result
+        }
     }
 
     /// Safety bounds for walking FEhistory. YouTube pages hold roughly 100–150
@@ -909,15 +944,25 @@ final class AccountManager {
     private static let maxHistoryImportPages = 100
     private static let maxHistoryImportEntries = LibraryStore.defaultMaxHistoryEntries
 
-    private func importWatchHistory(into library: LibraryStore, identity: String, includeOlder: Bool) async -> Int {
-        guard isSignedIn, activeIdentity == identity, !isImportingHistory else { return 0 }
-        isImportingHistory = true
-        defer { isImportingHistory = false }
+    private func performWatchHistoryImport(into library: LibraryStore, identity: String, includeOlder: Bool) async -> Int {
+        guard isSignedIn, activeIdentity == identity else { return 0 }
+        let existingHistoryIDs = Set(library.history.lazy.map(\.video.id))
+        // Once a full scan for this account has populated the library, later
+        // automatic refreshes walk from the newest page only until they reach
+        // an entry already present. Missing reconciliation metadata (upgrade
+        // or account switch) and legacy rows still trigger a full backfill.
+        let canStopAtKnownEntry = !existingHistoryIDs.isEmpty
+            && library.kvValue(forKey: Self.historySyncAccountKey) == identity
+            && !library.hasLegacyImportedHistory
         var requestedIDs = Set<String>()
         var allFresh: [RemoteHistoryEntry] = []
         var continuation: String?
+        var carriedDay: Int?
+        var carriedPrecision: HistoryDatePrecision?
+        var carriedDateLabel: String?
         var seenTokens = Set<String>()
         var pagesFetched = 0
+        var scanComplete = false
         let pageLimit = includeOlder ? Self.maxHistoryImportPages : 1
 
         while !Task.isCancelled,
@@ -929,7 +974,10 @@ final class AccountManager {
                 if let historyPageFetcher {
                     response = try await historyPageFetcher(body)
                 } else {
-                    response = try await authorizedCall("browse", body: body)
+                    // Force English section labels ("Today", "Yesterday",
+                    // weekdays, "Dec 16") so date placement does not depend on
+                    // the interface language configured in Settings.
+                    response = try await authorizedCall("browse", body: body, language: Self.historyImportLanguage)
                 }
             } catch {
                 // A transient failure after some pages still imports everything
@@ -939,11 +987,35 @@ final class AccountManager {
             guard activeIdentity == identity else { return 0 }
             if response.pointer("/responseContext/mainAppWebResponseContext/loggedOut")?.boolValue == true { break }
             pagesFetched += 1
-            let page = AccountParsing.parseHistoryPage(response)
+            let page = AccountParsing.parseHistoryPage(
+                response,
+                carriedWatchedDay: carriedDay,
+                carriedPrecision: carriedPrecision,
+                carriedDateLabel: carriedDateLabel
+            )
+            carriedDay = page.trailingWatchedDay
+            carriedPrecision = page.trailingPrecision
+            carriedDateLabel = page.trailingDateLabel
+            let pageHasKnownEntry = canStopAtKnownEntry
+                && page.entries.contains { existingHistoryIDs.contains($0.video.id) }
             allFresh.append(contentsOf: page.entries.filter { requestedIDs.insert($0.video.id).inserted })
+            if pageHasKnownEntry {
+                scanComplete = true
+                break
+            }
             guard let next = page.continuation, next != continuation,
-                  !next.isEmpty, seenTokens.insert(next).inserted else { break }
+                  !next.isEmpty, seenTokens.insert(next).inserted else {
+                scanComplete = true
+                break
+            }
             continuation = next
+            if allFresh.count >= Self.maxHistoryImportEntries
+                || (includeOlder && pagesFetched >= pageLimit) {
+                scanComplete = true
+            }
+        }
+        if scanComplete, !allFresh.isEmpty, activeIdentity == identity {
+            library.setKV(identity, forKey: Self.historySyncAccountKey)
         }
         let capped = Array(allFresh.prefix(Self.maxHistoryImportEntries))
         guard !capped.isEmpty, activeIdentity == identity else { return 0 }
@@ -1169,7 +1241,7 @@ final class AccountManager {
             searches = await syncSearchHistory(into: library, identity: identity)
         }
         guard activeIdentity == identity else { return "" }
-        let history = await importWatchHistory(into: library, identity: identity, includeOlder: true)
+        let history = await importWatchHistory(into: library, includeOlder: true)
         guard activeIdentity == identity else { return "" }
         var parts: [String] = []
         if let subs {

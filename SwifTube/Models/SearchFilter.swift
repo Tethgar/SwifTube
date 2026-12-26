@@ -162,6 +162,76 @@ enum TimeFormat {
         return "\(n) year\(n == 1 ? "" : "s") ago"
     }
 
+    /// Watch-time label for the History list. Locally watched entries keep
+    /// their exact relative timestamp; YouTube imports only expose a day or
+    /// coarser date section, so labels are honest to that precision. Week and
+    /// month buckets are re-derived relative to `now` so they age accurately
+    /// instead of freezing phrases like "this week" forever.
+    static func historyWatchedLabel(for timestamp: Int, isImported: Bool,
+                                    importedPrecision: HistoryDatePrecision? = nil,
+                                    importedDateLabel: String? = nil,
+                                    now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard isImported else { return relativeFromTimestamp(timestamp, now: now) }
+        if let importedDateLabel, !importedDateLabel.isEmpty {
+            return importedDateLabel
+        }
+        if importedPrecision == .week {
+            return historyWeekLabel(for: timestamp, now: now, calendar: calendar)
+        }
+        if importedPrecision == .month {
+            return historyMonthLabel(for: timestamp, now: now, calendar: calendar)
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let startNow = calendar.startOfDay(for: now)
+        let startDate = calendar.startOfDay(for: date)
+        let days = calendar.dateComponents([.day], from: startDate, to: startNow).day ?? 0
+        if days == 0 { return "today" }
+        if days == 1 { return "yesterday" }
+        if days > 1, days < 7 { return "\(days) days ago" }
+        return historyDayLabel(for: timestamp, now: now, calendar: calendar)
+    }
+
+    private static func historyWeekLabel(for timestamp: Int, now: Date,
+                                         calendar: Calendar) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let startNow = calendar.startOfDay(for: now)
+        let startDate = calendar.startOfDay(for: date)
+        let entryOffset = (calendar.component(.weekday, from: startDate) + 5) % 7
+        let currentOffset = (calendar.component(.weekday, from: startNow) + 5) % 7
+        guard let entryMonday = calendar.date(byAdding: .day, value: -entryOffset, to: startDate),
+              let currentMonday = calendar.date(byAdding: .day, value: -currentOffset, to: startNow) else {
+            return historyDayLabel(for: timestamp, now: now, calendar: calendar)
+        }
+        let weeks = (calendar.dateComponents([.day], from: entryMonday, to: currentMonday).day ?? 0) / 7
+        if weeks == 0 { return "this week" }
+        if weeks == 1 { return "last week" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        let sameYear = calendar.component(.year, from: entryMonday) == calendar.component(.year, from: now)
+        formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
+        return "the week of \(formatter.string(from: entryMonday))"
+    }
+
+    private static func historyMonthLabel(for timestamp: Int, now: Date,
+                                          calendar: Calendar) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        guard let entryMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: date)),
+              let currentMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) else {
+            return historyDayLabel(for: timestamp, now: now, calendar: calendar)
+        }
+        let months = calendar.dateComponents([.month], from: entryMonth, to: currentMonth).month ?? 0
+        if months == 0 { return "this month" }
+        if months == 1 { return "last month" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "MMMM yyyy"
+        return "in \(formatter.string(from: entryMonth))"
+    }
+
     /// Day-level label used for history imported from YouTube, which only
     /// exposes dated sections ("Today", "Yesterday", weekday, "Dec 16") and
     /// not a precise watch time.
