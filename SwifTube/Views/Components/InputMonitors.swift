@@ -486,7 +486,10 @@ struct MiddleClickMonitor: NSViewRepresentable {
                   !view.isHiddenOrHasHiddenAncestor,
                   event.buttonNumber == 2 else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
-            guard view.visibleRect.contains(location) else { return event }
+            // Use `bounds`: SwiftUI transforms/overlays can inflate visibleRect
+            // to cover the whole tab strip, misrouting middle clicks to other
+            // tabs or content behind the strip.
+            guard view.bounds.contains(location) else { return event }
             action()
             return nil
         }
@@ -568,7 +571,8 @@ struct RightClickMonitor: NSViewRepresentable {
                   event.window === window,
                   !view.isHiddenOrHasHiddenAncestor else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
-            guard view.visibleRect.contains(location) else { return event }
+            // See MiddleClickMonitor: `bounds` avoids SwiftUI's inflated visibleRect.
+            guard view.bounds.contains(location) else { return event }
             action()
             return nil
         }
