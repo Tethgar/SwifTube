@@ -4412,6 +4412,125 @@ struct PlayerTransitionModelTests {
         ))
     }
 
+    @Test @MainActor func dynamicTheaterRecoveryRestoresExpandedFrameAfterQuit() throws {
+        let suiteName = "swiftube-tests-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Could not create test defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let autosaveName = "swiftube-test-recovery-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: "NSWindow Frame \(autosaveName)") }
+
+        let expanded = CGRect(x: 100, y: 100, width: 786, height: 800)
+        let shrunk = CGRect(x: 100, y: 500, width: 786, height: 400)
+        DynamicTheaterWindowRecovery.rememberExpandedFrame(expanded, store: defaults)
+        #expect(DynamicTheaterWindowRecovery.pendingExpandedFrame(store: defaults) == expanded)
+
+        let window = NSWindow(
+            contentRect: shrunk,
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setFrameAutosaveName(autosaveName)
+        window.setFrame(shrunk, display: false)
+        #expect(abs(window.frame.height - shrunk.height) < 0.5)
+
+        let visible = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let restored = DynamicTheaterWindowRecovery.restorePendingExpandedFrameIfNeeded(
+            on: window,
+            store: defaults,
+            visibleFrames: visible
+        )
+        #expect(restored)
+        expectRect(window.frame, expanded)
+        #expect(DynamicTheaterWindowRecovery.pendingExpandedFrame(store: defaults) == nil)
+        let saved = UserDefaults.standard.string(forKey: "NSWindow Frame \(autosaveName)")?
+            .split(separator: " ")
+            .compactMap { Double($0) }
+        #expect(saved?.count == 8)
+        #expect(abs((saved?[2] ?? 0) - Double(expanded.width)) < 0.5)
+        #expect(abs((saved?[3] ?? 0) - Double(expanded.height)) < 0.5)
+    }
+
+    @Test @MainActor func dynamicTheaterRecoverySavesUsingFallbackAutosaveName() {
+        let suiteName = "swiftube-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let fallbackName = "swiftube-test-main-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: "NSWindow Frame \(fallbackName)") }
+
+        let expanded = CGRect(x: 100, y: 100, width: 786, height: 800)
+        let shrunk = CGRect(x: 100, y: 500, width: 786, height: 400)
+        DynamicTheaterWindowRecovery.rememberExpandedFrame(expanded, store: defaults)
+
+        let window = NSWindow(
+            contentRect: shrunk,
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setFrame(shrunk, display: false)
+        #expect(window.frameAutosaveName.isEmpty)
+
+        let visible = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+        let restored = DynamicTheaterWindowRecovery.restorePendingExpandedFrameIfNeeded(
+            on: window,
+            store: defaults,
+            visibleFrames: visible,
+            fallbackAutosaveName: fallbackName
+        )
+        #expect(restored)
+        expectRect(window.frame, expanded)
+        #expect(DynamicTheaterWindowRecovery.pendingExpandedFrame(store: defaults) == nil)
+        let saved = UserDefaults.standard.string(forKey: "NSWindow Frame \(fallbackName)")
+        let values = saved?.split(separator: " ").compactMap { Double($0) }
+        #expect(values?.count == 8)
+        #expect(abs((values?[3] ?? 0) - Double(expanded.height)) < 0.5)
+    }
+
+    @Test func dynamicTheaterRecoveryFallsBackToNearestScreen() {
+        let left = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let right = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+        let nearLeft = CGRect(x: -800, y: 0, width: 700, height: 400)
+        expectRect(
+            DynamicTheaterWindowRecovery.adjustedFrame(nearLeft, visibleFrames: [right, left]) ?? .zero,
+            CGRect(x: 0, y: 0, width: 700, height: 400)
+        )
+        let nearRight = CGRect(x: 3500, y: 200, width: 700, height: 400)
+        expectRect(
+            DynamicTheaterWindowRecovery.adjustedFrame(nearRight, visibleFrames: [left, right]) ?? .zero,
+            CGRect(x: 2660, y: 200, width: 700, height: 400)
+        )
+        let preserved = CGRect(x: -800, y: 0, width: 700, height: 400)
+        expectRect(
+            DynamicTheaterWindowRecovery.adjustedFrame(preserved, visibleFrames: []) ?? .zero,
+            preserved
+        )
+    }
+
+    @Test func dynamicTheaterRecoveryClampsSavedFrameToVisibleScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let offscreen = CGRect(x: 1400, y: 500, width: 786, height: 800)
+        let adjusted = DynamicTheaterWindowRecovery.adjustedFrame(offscreen, visibleFrames: [screen])
+        expectRect(adjusted ?? .zero, CGRect(x: 654, y: 100, width: 786, height: 800))
+        #expect(DynamicTheaterWindowRecovery.adjustedFrame(CGRect(x: 0, y: 0, width: 0, height: 400), visibleFrames: [screen]) == nil)
+
+        let defaultsName = "swiftube-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        DynamicTheaterWindowRecovery.rememberExpandedFrame(CGRect(x: 0, y: 0, width: 0, height: 400), store: defaults)
+        #expect(DynamicTheaterWindowRecovery.pendingExpandedFrame(store: defaults) == nil)
+        DynamicTheaterWindowRecovery.rememberExpandedFrame(screen, store: defaults)
+        DynamicTheaterWindowRecovery.clearPendingExpandedFrame(store: defaults)
+        #expect(DynamicTheaterWindowRecovery.pendingExpandedFrame(store: defaults) == nil)
+    }
+
     @Test func homeRefreshIndicatorSitsBelowCategoryPills() {
         #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 0) == 46)
         #expect(HomeView.refreshIndicatorOffset(chipBarHeight: 0.5) == 46)

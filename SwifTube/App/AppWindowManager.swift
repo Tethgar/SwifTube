@@ -505,6 +505,135 @@ enum DynamicTheaterWindowPhase: Equatable {
     }
 }
 
+/// Persists the pre-shrunken Dynamic Theater frame across unexpected or
+/// mid-animation quits. AppKit can save the collapsed window height when the
+/// app terminates during a shrink, so the next launch restores the remembered
+/// pre-shrink frame before the window is used.
+enum DynamicTheaterWindowRecovery {
+    static let pendingExpandedFrameKey = "swiftube.dynamicTheater.pendingExpandedFrame"
+    static let mainWindowAutosaveName = "main"
+
+    static func rememberExpandedFrame(_ frame: CGRect, store: UserDefaults = .standard) {
+        guard isValid(frame) else { return }
+        store.set([
+            "x": Double(frame.origin.x),
+            "y": Double(frame.origin.y),
+            "width": Double(frame.width),
+            "height": Double(frame.height),
+        ], forKey: pendingExpandedFrameKey)
+    }
+
+    static func clearPendingExpandedFrame(store: UserDefaults = .standard) {
+        store.removeObject(forKey: pendingExpandedFrameKey)
+    }
+
+    static func pendingExpandedFrame(store: UserDefaults = .standard) -> CGRect? {
+        guard let values = store.dictionary(forKey: pendingExpandedFrameKey),
+              let x = number(values["x"]),
+              let y = number(values["y"]),
+              let width = number(values["width"]),
+              let height = number(values["height"]) else { return nil }
+        let frame = CGRect(x: x, y: y, width: width, height: height)
+        return isValid(frame) ? frame : nil
+    }
+
+    /// Returns the remembered frame constrained to the current visible screen
+    /// area so a disconnected display cannot strand the next window off-screen.
+    /// The screen with the largest overlap wins; when the remembered frame is
+    /// on a disconnected display, the nearest connected screen is used.
+    static func adjustedFrame(_ saved: CGRect, visibleFrames: [CGRect]) -> CGRect? {
+        guard isValid(saved) else { return nil }
+        let screens = visibleFrames.filter { isValid($0) }
+        guard !screens.isEmpty else { return saved }
+        let screen = bestScreen(for: saved, among: screens)
+        let width = min(saved.width, screen.width)
+        let height = min(saved.height, screen.height)
+        let x = min(max(saved.minX, screen.minX), screen.maxX - width)
+        let y = min(max(saved.minY, screen.minY), screen.maxY - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    @MainActor
+    @discardableResult
+    static func restorePendingExpandedFrameIfNeeded(on window: NSWindow,
+                                                     store: UserDefaults = .standard,
+                                                     visibleFrames: [CGRect]? = nil,
+                                                     fallbackAutosaveName: String = mainWindowAutosaveName) -> Bool {
+        guard let saved = pendingExpandedFrame(store: store) else {
+            if store.object(forKey: pendingExpandedFrameKey) != nil {
+                clearPendingExpandedFrame(store: store)
+            }
+            return false
+        }
+        let screens = visibleFrames ?? NSScreen.screens.map(\.visibleFrame)
+        guard let target = adjustedFrame(saved, visibleFrames: screens) else {
+            clearPendingExpandedFrame(store: store)
+            return false
+        }
+        let current = window.frame
+        let needsMove = abs(current.minX - target.minX) > 0.5
+            || abs(current.minY - target.minY) > 0.5
+            || abs(current.width - target.width) > 0.5
+            || abs(current.height - target.height) > 0.5
+        if needsMove {
+            window.setFrame(target, display: true, animate: false)
+            WindowContentViewContainer.fitIfNeeded(on: window)
+        }
+        let autosaveName = window.frameAutosaveName.isEmpty
+            ? fallbackAutosaveName
+            : window.frameAutosaveName
+        window.saveFrame(usingName: autosaveName)
+        clearPendingExpandedFrame(store: store)
+        return true
+    }
+
+    private static func bestScreen(for saved: CGRect, among screens: [CGRect]) -> CGRect {
+        var best = screens[0]
+        var bestOverlap = intersectionArea(best, saved)
+        var bestDistance = squaredDistance(best, saved)
+        for screen in screens.dropFirst() {
+            let overlap = intersectionArea(screen, saved)
+            let distance = squaredDistance(screen, saved)
+            let isBetter = overlap != bestOverlap
+                ? overlap > bestOverlap
+                : distance < bestDistance
+            if isBetter {
+                best = screen
+                bestOverlap = overlap
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+
+    private static func squaredDistance(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
+        let dx = max(0, max(lhs.minX - rhs.maxX, rhs.minX - lhs.maxX))
+        let dy = max(0, max(lhs.minY - rhs.maxY, rhs.minY - lhs.maxY))
+        return dx * dx + dy * dy
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? Double { return value }
+        return nil
+    }
+
+    private static func isValid(_ frame: CGRect) -> Bool {
+        frame.origin.x.isFinite
+            && frame.origin.y.isFinite
+            && frame.width.isFinite
+            && frame.height.isFinite
+            && frame.width > 1
+            && frame.height > 1
+    }
+
+    private static func intersectionArea(_ lhs: CGRect, _ rhs: CGRect) -> CGFloat {
+        let intersection = lhs.intersection(rhs)
+        guard !intersection.isNull else { return 0 }
+        return max(0, intersection.width) * max(0, intersection.height)
+    }
+}
+
 /// Reports the NSWindow hosting a SwiftUI view so per-window state can bind to
 /// it (player tracking, PiP restore and menu-command routing).
 struct WindowAccessor: NSViewRepresentable {

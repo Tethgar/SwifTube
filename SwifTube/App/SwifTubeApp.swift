@@ -302,6 +302,7 @@ struct RootView: View {
     @State private var isTopAreaHovering = false
     @State private var isMinimalSearchActive = false
     @State private var minimalSearchFocusRequest = 0
+    @State private var didAttemptDynamicTheaterRecovery = false
 
     private var theme: Theme {
         Theme(colorScheme: colorScheme, accent: Color(hex: app.settings.data.accentHex), accentHex: app.settings.data.accentHex)
@@ -488,6 +489,15 @@ struct RootView: View {
         .onAppear {
             Branding.apply(app.settings.data)
             isWindowFullScreen = app.hostWindow?.styleMask.contains(.fullScreen) ?? false
+            if let window = app.hostWindow {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard !didAttemptDynamicTheaterRecovery else { return }
+                        didAttemptDynamicTheaterRecovery = true
+                        DynamicTheaterWindowRecovery.restorePendingExpandedFrameIfNeeded(on: window)
+                    }
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             guard let window = note.object as? NSWindow, window === app.hostWindow else { return }
@@ -521,6 +531,10 @@ struct RootView: View {
             if fullScreen != isWindowFullScreen { isWindowFullScreen = fullScreen }
             app.player.activate()
             app.consumePendingSearchFocus(for: window)
+            if !didAttemptDynamicTheaterRecovery {
+                didAttemptDynamicTheaterRecovery = true
+                DynamicTheaterWindowRecovery.restorePendingExpandedFrameIfNeeded(on: window)
+            }
         }
         .onChange(of: app.settings.data.brandingMode) { _, _ in Branding.apply(app.settings.data) }
         .onChange(of: app.settings.data.appIcon) { _, _ in Branding.apply(app.settings.data) }

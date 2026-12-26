@@ -1520,6 +1520,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         private var frameSettleDeadline: CFTimeInterval = 0
         private var suppressUntil: CFTimeInterval = 0
         private var lastNotifiedPhase: DynamicTheaterWindowPhase = .expanded
+        private var isTerminating = false
         private var windowObservers: [NSObjectProtocol] = []
 
         init(onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
@@ -1559,7 +1560,11 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                         } else {
                             self.pendingFullScreenRestoreFrame = nil
                             self.pendingFullScreenAutosaveName = nil
-                            self.restoreIfNeeded(animated: false)
+                            if name == NSWindow.willCloseNotification {
+                                self.restoreBeforeWindowClose()
+                            } else {
+                                self.restoreIfNeeded(animated: false)
+                            }
                         }
                     }
                 })
@@ -1568,7 +1573,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 forName: NSApplication.willTerminateNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.restoreIfNeeded(animated: false)
+                    self?.prepareForTermination()
                 }
             })
             windowObservers.append(center.addObserver(
@@ -1688,6 +1693,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                     restoreAutosaveNameIfNeeded(window: window, save: true)
                     expandedFrame = window.frame
                     WindowContentViewContainer.fitIfNeeded(on: window)
+                    clearRecoveryMarkerIfAllowed()
                     notifyPhase(.expanded)
                 } else if now >= frameSettleDeadline {
                     // If AppKit's expand animation was interrupted, re-assert
@@ -1700,6 +1706,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                     restoreAutosaveNameIfNeeded(window: window, save: true)
                     expandedFrame = window.frame
                     WindowContentViewContainer.fitIfNeeded(on: window)
+                    clearRecoveryMarkerIfAllowed()
                     notifyPhase(.expanded)
                 } else {
                     return
@@ -1869,13 +1876,18 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             // moves only.
             let dy = current.maxY - last.maxY
             guard abs(dx) > 0.01 || abs(dy) > 0.01 else { return }
-            expandedFrame = expanded.offsetBy(dx: dx, dy: dy)
+            let movedExpanded = expanded.offsetBy(dx: dx, dy: dy)
+            expandedFrame = movedExpanded
             shrunkTargetFrame = target.offsetBy(dx: dx, dy: dy)
+            DynamicTheaterWindowRecovery.rememberExpandedFrame(movedExpanded)
         }
 
         @MainActor
         private func shrink(window: NSWindow, to target: CGRect, animated: Bool) {
             expandedFrame = window.frame
+            if let expandedFrame {
+                DynamicTheaterWindowRecovery.rememberExpandedFrame(expandedFrame)
+            }
             if originalAutosaveName == nil {
                 let name = window.frameAutosaveName
                 if !name.isEmpty {
@@ -1911,6 +1923,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 shrinkEligibleSince = nil
                 expandMinSizeIfNeeded(window: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
+                clearRecoveryMarkerIfAllowed()
                 notifyPhase(.expanded)
                 return
             }
@@ -1946,6 +1959,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 WindowContentViewContainer.fitIfNeeded(on: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = window.frame
+                clearRecoveryMarkerIfAllowed()
                 notifyPhase(.expanded)
             }
         }
@@ -2003,6 +2017,45 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             }
             expandedFrame = window.frame
             lastObservedWindowFrame = nil
+            clearRecoveryMarkerIfAllowed()
+        }
+
+        @MainActor
+        private func prepareForTermination() {
+            isTerminating = true
+            restoreWithRecoveryMarker(animated: false)
+        }
+
+        @MainActor
+        private func restoreBeforeWindowClose() {
+            restoreWithRecoveryMarker(animated: false)
+        }
+
+        /// Restores the pre-shrink frame while leaving the recovery marker in
+        /// place so the next window launch can repair the saved frame if AppKit
+        /// persisted the collapsed height or an animation finished late.
+        @MainActor
+        private func restoreWithRecoveryMarker(animated: Bool) {
+            guard let window = targetWindow else {
+                restoreIfNeeded(animated: animated)
+                return
+            }
+            if isShrunk, !awaitingShrinkSettle {
+                trackWindowMoveIfNeeded(window: window)
+            }
+            let hadSuspendedState = isShrunk || awaitingShrinkSettle || awaitingExpandSettle
+                || originalAutosaveName != nil
+            let pendingFrame = hadSuspendedState ? expandedFrame : nil
+            restoreIfNeeded(animated: animated)
+            if let pendingFrame {
+                DynamicTheaterWindowRecovery.rememberExpandedFrame(pendingFrame)
+            }
+        }
+
+        @MainActor
+        private func clearRecoveryMarkerIfAllowed() {
+            guard !isTerminating else { return }
+            DynamicTheaterWindowRecovery.clearPendingExpandedFrame()
         }
 
         @MainActor
@@ -2042,6 +2095,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 WindowContentViewContainer.fitIfNeeded(on: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = nil
+                clearRecoveryMarkerIfAllowed()
             } else if hadSuspendedState {
                 isShrunk = false
                 shrunkTargetFrame = nil
@@ -2051,6 +2105,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 expandMinSizeIfNeeded(window: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = nil
+                clearRecoveryMarkerIfAllowed()
             }
             notifyPhase(.expanded)
         }
