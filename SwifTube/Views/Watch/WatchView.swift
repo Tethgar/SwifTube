@@ -1597,7 +1597,7 @@ struct WatchView: View {
         do {
             let page = try await InnerTubeClient.shared.relatedContinue(token)
             guard !Task.isCancelled, relatedLoadGeneration == generation, relatedContinuation == token else { return }
-            let existing = Set((player.watchInfo?.related ?? []) + extraRelated).map(\.id)
+            let existing = Set(((player.watchInfo?.related ?? []) + extraRelated).map(\.id))
             extraRelated.append(contentsOf: page.items.compactMap(\.video).filter { !existing.contains($0.id) })
             failedRelatedToken = nil
             relatedContinuation = page.continuation == token ? nil : page.continuation
@@ -1729,7 +1729,7 @@ private struct WatchActionRow: View {
                     }
                     .buttonStyle(.plain)
 
-                    WatchShareButton(video: video, currentTime: player.currentTime) {
+                    WatchShareButton(video: video, player: player) {
                         actionLabel(symbol: "link", text: "Share", prominent: false)
                     }
 
@@ -1787,25 +1787,29 @@ private struct TheaterDimmingButton: View {
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
     @State private var showingStrength = false
+    @State private var draftDarkness: Double?
 
     private var isEnabled: Bool {
         app.settings.data.dynamicTheaterModeEnabled || app.settings.data.theaterDimmingEnabled
     }
 
     private var activeDarkness: Double {
-        app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+        draftDarkness ?? app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+    }
+
+    private func commitDarkness(_ value: Double) {
+        let clamped = min(max(value, 0), 1)
+        var data = app.settings.data
+        data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
+        if clamped > 0.001 { data.theaterDimmingEnabled = true }
+        app.settings.data = data
+        draftDarkness = nil
     }
 
     private var darknessBinding: Binding<Double> {
         Binding(
             get: { activeDarkness },
-            set: { newValue in
-                let clamped = min(max(newValue, 0), 1)
-                var data = app.settings.data
-                data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
-                if clamped > 0.001 { data.theaterDimmingEnabled = true }
-                app.settings.data = data
-            }
+            set: { draftDarkness = min(max($0, 0), 1) }
         )
     }
 
@@ -1865,7 +1869,15 @@ private struct TheaterDimmingButton: View {
                 Text(isWindowFullScreen ? "Full-screen strength" : "Windowed strength")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
-                Slider(value: darknessBinding, in: 0...1)
+                Slider(
+                    value: darknessBinding,
+                    in: 0...1,
+                    onEditingChanged: { editing in
+                        if !editing, let draftDarkness {
+                            commitDarkness(draftDarkness)
+                        }
+                    }
+                )
                     .tint(theme.accent)
                     .frame(width: 208)
                 Divider()
@@ -1892,13 +1904,16 @@ private struct TheaterDimmingButton: View {
             .environment(\.theme, theme)
             .tint(theme.accent)
             .preferredColorScheme(app.settings.resolvedColorScheme)
+            .onDisappear {
+                if let draftDarkness { commitDarkness(draftDarkness) }
+            }
         }
     }
 }
 
 private struct WatchShareButton<Label: View>: View {
     let video: VideoItem
-    let currentTime: Double
+    let player: PlayerController
     @ViewBuilder var label: () -> Label
     @Environment(AppState.self) private var app
     @Environment(\.theme) private var theme
@@ -1913,9 +1928,10 @@ private struct WatchShareButton<Label: View>: View {
         .buttonStyle(.plain)
         .help("Share")
         .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
+            let time = player.currentTime
             VStack(alignment: .leading, spacing: 2) {
-                option("Share at current time", detail: TimeFormat.duration(currentTime), symbol: "clock") {
-                    app.copyLink(video, at: currentTime)
+                option("Share at current time", detail: TimeFormat.duration(time), symbol: "clock") {
+                    app.copyLink(video, at: time)
                 }
                 Divider()
                     .padding(.vertical, 4)

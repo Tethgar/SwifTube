@@ -1,4 +1,6 @@
 import AVFoundation
+import CryptoKit
+import Darwin
 import Foundation
 import VideoToolbox
 import os
@@ -8,6 +10,10 @@ enum YtDlpStreamOutput {
     static func cookieFileContents(cookies: [String: String]) -> String {
         var text = "# Netscape HTTP Cookie File\n"
         for (name, value) in cookies.sorted(by: { $0.key < $1.key }) {
+            let isClean = { (s: String) in
+                !s.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" || $0 == "\0" })
+            }
+            guard !name.isEmpty, isClean(name), isClean(value) else { continue }
             text += ".youtube.com\tTRUE\t/\tTRUE\t2147483647\t\(name)\t\(value)\n"
         }
         return text
@@ -31,6 +37,7 @@ enum YtDlpStreamOutput {
             "-f", "b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/b",
             "--print", "%(width)s", "--print", "%(height)s", "--print", "%(fps)s",
             "--print", "%(dynamic_range)s", "--print", "%(vcodec)s", "--print", "%(url)s",
+            "--",
             "https://www.youtube.com/watch?v=\(videoID)",
         ]
     }
@@ -75,19 +82,32 @@ final class StreamResolver: @unchecked Sendable {
 
     private let cache = StreamCache()
     private let visitorLock = OSAllocatedUnfairLock(initialState: VisitorState())
-    private var language = "en"
-    private var region = "US"
+    private let localeLock = OSAllocatedUnfairLock(initialState: (language: "en", region: "US"))
+    private let processQueue = DispatchQueue(label: "com.swiftube.streamresolver.pipes", qos: .utility, attributes: .concurrent)
+
+    static let cachedAV1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+    private static let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]*)""#)
+    private static let maxProcessOutputBytes = 2 * 1024 * 1024
 
     private init() {
         let configuration = URLSessionConfiguration.default
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 90
         session = URLSession(configuration: configuration)
     }
 
     func updateLocale(language: String, region: String) {
-        self.language = language
-        self.region = region
+        localeLock.withLock { $0 = (language, region) }
+    }
+
+    private func currentLocale() -> (language: String, region: String) {
+        localeLock.withLock { $0 }
+    }
+
+    func clearCache() async {
+        await cache.clear()
     }
 
     struct PlayerClient: @unchecked Sendable {
@@ -123,11 +143,32 @@ final class StreamResolver: @unchecked Sendable {
 
     // MARK: - Public API
 
+    private func cacheKey(videoID: String, auth: PlaybackAuth?, preferHDR: Bool) -> String {
+        let locale = currentLocale()
+        let authTag: String
+        if let auth {
+            let raw: String
+            switch auth {
+            case .tv(let token): raw = "tv:\(token)"
+            case .browser(let cookies):
+                let id = cookies.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ";")
+                raw = "web:\(id)"
+            }
+            let digest = SHA256.hash(data: Data(raw.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+            authTag = digest
+        } else {
+            authTag = "anon"
+        }
+        let hdrTag = preferHDR && AVPlayer.eligibleForHDRPlayback ? "hdr" : "sdr"
+        return "\(videoID)|\(authTag)|\(locale.language)-\(locale.region)|\(hdrTag)"
+    }
+
     func resolve(videoID: String, auth: PlaybackAuth? = nil, ytDlpPath: String? = nil,
                  preferHDR: Bool = true, forceRefresh: Bool = false) async throws -> StreamInfo {
+        let key = cacheKey(videoID: videoID, auth: auth, preferHDR: preferHDR)
         if forceRefresh {
             await cache.remove(videoID)
-        } else if let cached = await cache.get(videoID) {
+        } else if let cached = await cache.get(key) {
             return cached
         }
 
@@ -155,11 +196,15 @@ final class StreamResolver: @unchecked Sendable {
         }
         attempts.append(("Android", { try await self.androidClient(videoID: videoID, preferHDR: preferHDR) }))
         for (label, attempt) in attempts {
+            try Task.checkCancellation()
             do {
                 let info = try await attempt()
-                await cache.put(videoID, info: info)
+                await cache.put(key, info: info)
                 return info
             } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
                 errors.append("\(label): \(error.localizedDescription)")
             }
         }
@@ -187,10 +232,11 @@ final class StreamResolver: @unchecked Sendable {
     }
 
     private func playerCall(client: PlayerClient, visitorID: String?, videoID: String) async throws -> JSONValue {
+        let locale = currentLocale()
         var clientContext = client.baseClient
         clientContext["userAgent"] = client.userAgent
-        clientContext["hl"] = language
-        clientContext["gl"] = region
+        clientContext["hl"] = locale.language
+        clientContext["gl"] = locale.region
         if let visitorID, !visitorID.isEmpty { clientContext["visitorData"] = visitorID }
         let payload: [String: Any] = [
             "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
@@ -214,22 +260,48 @@ final class StreamResolver: @unchecked Sendable {
         var response: JSONValue?
         if client.usesVisitor {
             let visitor = await fetchVisitorID() ?? ""
-            response = try await playerCall(client: client, visitorID: visitor, videoID: videoID)
+            do {
+                response = try await playerCall(client: client, visitorID: visitor, videoID: videoID)
+            } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                if !visitor.isEmpty {
+                    visitorLock.withLock { $0.web = nil }
+                    response = try await playerCall(client: client, visitorID: "", videoID: videoID)
+                } else {
+                    throw error
+                }
+            }
         } else {
             var kept = visitorLock.withLock { $0.ios } ?? ""
-            for attempt in 0..<4 {
-                let visitor = attempt % 2 == 0 ? kept : ""
-                let candidate = try await playerCall(client: client, visitorID: visitor, videoID: videoID)
-                response = candidate
-                if candidate.pointer("/streamingData/hlsManifestUrl")?.stringValue != nil {
-                    if visitor.isEmpty, let newVisitor = candidate.pointer("/responseContext/visitorData")?.stringValue {
-                        visitorLock.withLock { $0.ios = newVisitor }
+            let maxAttempts = kept.isEmpty ? 1 : 2
+            for attempt in 0..<maxAttempts {
+                try Task.checkCancellation()
+                let visitor = attempt == 0 ? kept : ""
+                do {
+                    let candidate = try await playerCall(client: client, visitorID: visitor, videoID: videoID)
+                    response = candidate
+                    if candidate.pointer("/streamingData/hlsManifestUrl")?.stringValue != nil {
+                        if visitor.isEmpty, let newVisitor = candidate.pointer("/responseContext/visitorData")?.stringValue {
+                            visitorLock.withLock { $0.ios = newVisitor }
+                        }
+                        break
                     }
-                    break
-                }
-                if !kept.isEmpty, attempt >= 2 {
-                    visitorLock.withLock { $0.ios = nil }
-                    kept = ""
+                    if !kept.isEmpty {
+                        visitorLock.withLock { $0.ios = nil }
+                        kept = ""
+                    }
+                } catch {
+                    if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        throw error
+                    }
+                    if !visitor.isEmpty {
+                        visitorLock.withLock { $0.ios = nil }
+                        kept = ""
+                        continue
+                    }
+                    throw error
                 }
             }
         }
@@ -284,6 +356,9 @@ final class StreamResolver: @unchecked Sendable {
     /// temporary, private to this process, and removed as soon as it returns.
     private func signedInYtDlpClient(videoID: String, cookies: [String: String], executable: String) async throws -> StreamInfo {
         let label = "Signed in (yt-dlp)"
+        guard JSONHelpers.isVideoID(videoID) else {
+            throw APIError.message("\(label): invalid video ID")
+        }
         let cookieURL = try YtDlpStreamOutput.writeCookieFile(cookies: cookies)
         defer { try? FileManager.default.removeItem(at: cookieURL) }
 
@@ -296,14 +371,19 @@ final class StreamResolver: @unchecked Sendable {
             throw APIError.message("\(label): no playable stream returned")
         }
         let quality = Self.qualityClass(width: parsed.width, height: parsed.height)
-        let codec = Self.videoCodec(fromCodecString: parsed.codec)
-        let isHDR = Self.isHDRMetadata(dynamicRange: parsed.dynamicRange, codecs: parsed.codec)
+        let rawCodec = parsed.codec.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCodec = (rawCodec.caseInsensitiveCompare("NA") == .orderedSame || rawCodec.caseInsensitiveCompare("none") == .orderedSame) ? "" : rawCodec
+        let codec = Self.videoCodec(fromCodecString: normalizedCodec)
+        let isHDR = Self.isHDRMetadata(dynamicRange: parsed.dynamicRange, codecs: normalizedCodec)
         let variant = VideoVariant(
             url: parsed.url, width: parsed.width, height: parsed.height, fps: parsed.fps,
             bandwidth: 0, codecs: codec.isEmpty ? "avc1" : codec,
             label: "\(quality)p\(isHDR ? " HDR" : "")", isHDR: isHDR,
             videoCodec: codec
         )
+        guard Self.isVariantPlayable(variant) else {
+            throw APIError.message("\(label): codec \(codec) is not playable on this Mac")
+        }
         return StreamInfo(
             videoID: videoID, title: "", author: "", channelID: "",
             lengthSeconds: 0, description: "", isLive: false,
@@ -312,7 +392,7 @@ final class StreamResolver: @unchecked Sendable {
         )
     }
 
-    private static func readAll(_ pipe: Pipe) -> Data {
+    private static func readAll(_ pipe: Pipe, maxBytes: Int = StreamResolver.maxProcessOutputBytes) -> Data {
         var data = Data()
         let handle = pipe.fileHandleForReading
         while true {
@@ -323,14 +403,16 @@ final class StreamResolver: @unchecked Sendable {
                 break
             }
             guard let chunk, !chunk.isEmpty else { break }
-            data.append(chunk)
+            if data.count < maxBytes {
+                let remaining = maxBytes - data.count
+                data.append(chunk.prefix(remaining))
+            }
         }
         return data
     }
 
-    /// Runs yt-dlp while draining both pipes concurrently, with a bounded
-    /// timeout and cancellation: navigating away terminates the child instead
-    /// of leaving it holding the temporary cookie file.
+    /// Runs yt-dlp while draining both pipes on dedicated queues with locked
+    /// lifecycle state, SIGTERM -> SIGKILL escalation, and cancellation support.
     private func runProcess(executable: String, arguments: [String], label: String,
                             timeout: TimeInterval = 30) async throws -> String {
         let process = Process()
@@ -345,51 +427,71 @@ final class StreamResolver: @unchecked Sendable {
         process.standardOutput = outputPipe
         process.standardError = errorPipe
         let termination = ProcessTerminationWaiter()
+        let handle = ProcessTerminateHandle(process)
         process.terminationHandler = { finished in
+            handle.markExited()
             termination.complete(finished.terminationStatus)
         }
         do {
             try process.run()
         } catch {
+            try? outputPipe.fileHandleForReading.close()
+            try? errorPipe.fileHandleForReading.close()
             throw APIError.message("\(label): \(error.localizedDescription)")
         }
-        let outputReader = Task.detached { Self.readAll(outputPipe) }
-        let errorReader = Task.detached { Self.readAll(errorPipe) }
-        let handle = ProcessTerminateHandle(process)
-        do {
-            let status = try await withTaskCancellationHandler {
-                try await withThrowingTaskGroup(of: Int32.self) { group in
-                    group.addTask { await termination.wait() }
-                    group.addTask {
-                        try await Task.sleep(for: .seconds(timeout))
-                        handle.terminate()
-                        throw APIError.message("\(label): timed out")
-                    }
-                    guard let status = try await group.next() else {
-                        throw APIError.message("\(label): no exit status")
-                    }
-                    group.cancelAll()
-                    if Task.isCancelled { throw CancellationError() }
-                    return status
-                }
-            } onCancel: {
-                handle.terminate()
-            }
-            let outputData = await outputReader.value
-            let errorData = await errorReader.value
-            if status == 0 {
-                return String(data: outputData, encoding: .utf8) ?? ""
-            }
-            let errorText = String(data: errorData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let detail = errorText.isEmpty
-                ? "yt-dlp exited with status \(status)"
-                : String(errorText.prefix(300))
-            throw APIError.message("\(label): \(detail)")
-        } catch {
-            handle.terminate()
-            throw error
+
+        let outputBox = ProcessOutputBox()
+        let errorBox = ProcessOutputBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        processQueue.async {
+            outputBox.set(Self.readAll(outputPipe))
+            try? outputPipe.fileHandleForReading.close()
+            readGroup.leave()
         }
+        readGroup.enter()
+        processQueue.async {
+            errorBox.set(Self.readAll(errorPipe))
+            try? errorPipe.fileHandleForReading.close()
+            readGroup.leave()
+        }
+
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled else { return }
+            handle.terminateWithEscalation()
+        }
+        defer {
+            timeoutTask.cancel()
+        }
+
+        let status = await withTaskCancellationHandler {
+            await termination.wait()
+        } onCancel: {
+            handle.terminateWithEscalation()
+        }
+
+        timeoutTask.cancel()
+        let timedOut = handle.didTerminate && !Task.isCancelled
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            readGroup.notify(queue: processQueue) { continuation.resume() }
+        }
+
+        if Task.isCancelled { throw CancellationError() }
+        if timedOut { throw APIError.message("\(label): timed out") }
+
+        let outputData = outputBox.get()
+        let errorData = errorBox.get()
+        if status == 0 {
+            return String(decoding: outputData, as: UTF8.self)
+        }
+        let errorText = String(decoding: errorData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = errorText.isEmpty
+            ? "yt-dlp exited with status \(status)"
+            : String(errorText.prefix(300))
+        throw APIError.message("\(label): \(detail)")
     }
 
     /// TV device sign-ins authenticate the TVHTML5 player with a bearer token.
@@ -399,13 +501,14 @@ final class StreamResolver: @unchecked Sendable {
         let label = "TV"
         let version = AccountParsing.tvPlaybackVersion
         let userAgent = AccountParsing.tvPlaybackUserAgent
+        let locale = currentLocale()
         let payload: [String: Any] = [
             "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
             "context": ["client": [
                 "clientName": "TVHTML5", "clientVersion": version,
                 "deviceMake": "Samsung", "deviceModel": "UKS9800",
                 "osName": "Tizen", "osVersion": "2.4.0", "userAgent": userAgent,
-                "hl": language, "gl": region,
+                "hl": locale.language, "gl": locale.region,
             ]],
         ]
         let headers = [
@@ -431,7 +534,7 @@ final class StreamResolver: @unchecked Sendable {
         for format in response.pointer("/streamingData/formats")?.arrayValue ?? [] {
             guard let url = format["url"]?.stringValue, !url.isEmpty else { continue }
             let mime = format["mimeType"]?.stringValue ?? ""
-            guard mime.contains("mp4") else { continue }
+            guard mime.lowercased().hasPrefix("video/mp4") else { continue }
             let width = format["width"]?.intValue ?? 0
             let height = format["height"]?.intValue ?? 0
             let fps = format["fps"]?.intValue ?? 0
@@ -447,8 +550,8 @@ final class StreamResolver: @unchecked Sendable {
             let hdrRank = hdr ? (preferHDR && AVPlayer.eligibleForHDRPlayback ? 1 : -1) : 0
             let candidate = (url, width, height, fps, bitrate, codec, hdr, hdrRank)
             if let current = best {
-                let rank = (candidate.2, candidate.7, candidate.4)
-                let oldRank = (current.height, current.hdrRank, current.bitrate)
+                let rank = (candidate.7, candidate.2, candidate.4)
+                let oldRank = (current.hdrRank, current.height, current.bitrate)
                 if rank > oldRank { best = candidate }
             } else {
                 best = candidate
@@ -483,24 +586,25 @@ final class StreamResolver: @unchecked Sendable {
     }
 
     private func isLiveManifest(_ master: String) -> Bool {
-        master.contains("#EXT-X-STREAM-INF") || master.contains("#EXT-X-TARGETDURATION")
+        master.contains("#EXT-X-TARGETDURATION") || master.contains("#EXTINF")
     }
 
     // MARK: - Android fallback (progressive muxed file)
 
     private func androidClient(videoID: String, preferHDR: Bool) async throws -> StreamInfo {
         let visitor = await fetchVisitorID() ?? ""
+        let locale = currentLocale()
         let payload: [String: Any] = [
             "videoId": videoID, "contentCheckOk": true, "racyCheckOk": true,
             "context": ["client": [
                 "clientName": "ANDROID", "clientVersion": Self.androidVersion, "androidSdkVersion": 30,
-                "osName": "Android", "osVersion": "11", "hl": language, "gl": region, "visitorData": visitor,
+                "osName": "Android", "osVersion": "11", "hl": locale.language, "gl": locale.region, "visitorData": visitor,
             ]],
         ]
-        let headers = [
+        var headers = [
             "User-Agent": Self.androidUA, "X-YouTube-Client-Name": "3", "X-YouTube-Client-Version": Self.androidVersion,
-            "X-Goog-Visitor-Id": visitor,
         ]
+        if !visitor.isEmpty { headers["X-Goog-Visitor-Id"] = visitor }
         let response = try await InnerTubeClient.shared.post(endpoint: "player", payload: payload, headers: headers, session: session)
         if let error = Self.playabilityError(response, label: "Android") { throw error }
         let details = Self.playerDetails(from: response, fallbackID: videoID)
@@ -510,7 +614,7 @@ final class StreamResolver: @unchecked Sendable {
         for format in formats {
             guard let url = format["url"]?.stringValue, !url.isEmpty else { continue }
             let mime = format["mimeType"]?.stringValue ?? ""
-            guard mime.contains("mp4") else { continue }
+            guard mime.lowercased().hasPrefix("video/mp4") else { continue }
             let width = format["width"]?.intValue ?? 0
             let height = format["height"]?.intValue ?? 0
             let fps = format["fps"]?.intValue ?? 0
@@ -524,8 +628,8 @@ final class StreamResolver: @unchecked Sendable {
             let hdrRank = hdr ? (preferHDR && AVPlayer.eligibleForHDRPlayback ? 1 : -1) : 0
             let candidate = (url, width, height, fps, bitrate, mime, codec, hdr, hdrRank)
             if let current = best {
-                let rank = (candidate.2, candidate.8, candidate.4)
-                let oldRank = (current.height, current.hdrRank, current.bitrate)
+                let rank = (candidate.8, candidate.2, candidate.4)
+                let oldRank = (current.hdrRank, current.height, current.bitrate)
                 if rank > oldRank { best = candidate }
             } else {
                 best = candidate
@@ -582,22 +686,28 @@ final class StreamResolver: @unchecked Sendable {
         out.isLive = details["isLive"]?.boolValue ?? false
         var seen = Set<String>()
         for track in response.pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")?.arrayValue ?? [] {
-            guard var base = track["baseUrl"]?.stringValue, !base.isEmpty else { continue }
+            guard let base = track["baseUrl"]?.stringValue, !base.isEmpty else { continue }
             let lang = track["languageCode"]?.stringValue ?? ""
-            if let range = base.range(of: "&fmt=srv3") { base.removeSubrange(range) }
+            let captionURL: String
+            if var components = URLComponents(string: base) {
+                var items = (components.queryItems ?? []).filter { $0.name.lowercased() != "fmt" }
+                items.append(URLQueryItem(name: "fmt", value: "vtt"))
+                components.queryItems = items
+                captionURL = components.url?.absoluteString ?? (base + "&fmt=vtt")
+            } else {
+                captionURL = base + "&fmt=vtt"
+            }
             let name = track["name"]?.text ?? lang
             let auto = track["kind"]?.stringValue == "asr"
             let id = "\(lang)-\(name)-\(auto)"
             guard seen.insert(id).inserted else { continue }
-            out.captions.append(CaptionTrack(lang: lang, name: name, url: base + "&fmt=vtt", auto: auto))
-        }
-        if out.captions.isEmpty {
-            out.originalLanguage = nil
+            out.captions.append(CaptionTrack(lang: lang, name: name, url: captionURL, auto: auto))
         }
         return out
     }
 
     static func qualityClass(width: Int, height: Int) -> Int {
+        guard width > 0 || height > 0 else { return 0 }
         let ladder = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320]
         let short = min(width, height)
         let long = max(width, height)
@@ -689,7 +799,7 @@ final class StreamResolver: @unchecked Sendable {
     /// older macOS releases and AV1 on pre-M3 hardware).
     static func isVariantPlayable(_ variant: VideoVariant,
                                   osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
-                                  av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> Bool {
+                                  av1Supported: Bool = StreamResolver.cachedAV1Supported) -> Bool {
         let codec = variant.videoCodec.isEmpty
             ? videoCodec(fromCodecString: variant.codecs)
             : variant.videoCodec
@@ -735,7 +845,7 @@ final class StreamResolver: @unchecked Sendable {
                                        defaultQualityHeight: Int = 0,
                                        respectDefaultQuality: Bool = false,
                                        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
-                                       av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> PlaybackVariantSelection? {
+                                       av1Supported: Bool = StreamResolver.cachedAV1Supported) -> PlaybackVariantSelection? {
         let playable = allVariants.filter { isVariantPlayable($0, osVersion: osVersion, av1Supported: av1Supported) }
         var pool: [VideoVariant] = []
         var selectedID: String?
@@ -750,11 +860,19 @@ final class StreamResolver: @unchecked Sendable {
             let useHDR = preferHDR && hdrDisplayEligible && !hdr.isEmpty
             pool = useHDR ? hdr : (!sdr.isEmpty ? sdr : hdr)
             if respectDefaultQuality, defaultQualityHeight > 0 {
-                let capped = pool.filter { $0.height <= defaultQualityHeight }
-                if let best = capped.first {
+                let capped = pool.filter { qualityClass(width: $0.width, height: $0.height) <= defaultQualityHeight }
+                if let best = capped.max(by: {
+                    let lq = qualityClass(width: $0.width, height: $0.height)
+                    let rq = qualityClass(width: $1.width, height: $1.height)
+                    if lq != rq { return lq < rq }
+                    if $0.fps != $1.fps { return $0.fps < $1.fps }
+                    return $0.bandwidth < $1.bandwidth
+                }) {
                     pool = capped
                     selectedID = best.url
-                } else if let lowest = pool.min(by: { $0.height < $1.height }) {
+                } else if let lowest = pool.min(by: {
+                    qualityClass(width: $0.width, height: $0.height) < qualityClass(width: $1.width, height: $1.height)
+                }) {
                     // Nothing fits under the ceiling: use the closest (lowest)
                     // rendition instead of letting the uncapped pool play above it.
                     pool = [lowest]
@@ -777,13 +895,26 @@ final class StreamResolver: @unchecked Sendable {
     }
 
     private static func attribute(_ line: String, _ key: String) -> String? {
-        guard let range = line.range(of: "\(key)=") else { return nil }
-        var rest = line[range.upperBound...]
-        if rest.hasPrefix("\"") {
-            rest = rest.dropFirst()
-            return String(rest.prefix { $0 != "\"" })
+        let body: Substring
+        if let colon = line.firstIndex(of: ":") {
+            body = line[line.index(after: colon)...]
+        } else {
+            body = line[...]
         }
-        return String(rest.prefix { $0 != "," })
+        for pair in splitAttributes(String(body)) {
+            guard let equals = pair.firstIndex(of: "=") else { continue }
+            let name = pair[..<equals].trimmingCharacters(in: .whitespaces)
+            guard name == key else { continue }
+            var value = pair[pair.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
+                value.removeFirst()
+                value.removeLast()
+            } else if value.hasPrefix("\"") {
+                value.removeFirst()
+            }
+            return value
+        }
+        return nil
     }
 
     /// Parses the variants of an HLS master playlist, keeping one entry per
@@ -792,14 +923,21 @@ final class StreamResolver: @unchecked Sendable {
     /// them from the SDR rendition at the same resolution.
     static func parseVariants(_ master: String, masterURL: String,
                               osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
-                              av1Supported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) -> [VideoVariant] {
+                              av1Supported: Bool = StreamResolver.cachedAV1Supported) -> [VideoVariant] {
         var lines = master.components(separatedBy: .newlines)[...]
         var out: [VideoVariant] = []
         while let line = lines.popFirst() {
             guard line.hasPrefix("#EXT-X-STREAM-INF") else { continue }
-            guard let rawURL = lines.popFirst() else { break }
-            let urlString = rawURL.trimmingCharacters(in: .whitespaces)
-            guard !urlString.isEmpty, !urlString.hasPrefix("#") else { continue }
+            var urlString = ""
+            while let first = lines.first {
+                let trimmed = first.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("#EXT-X-STREAM-INF") { break }
+                _ = lines.popFirst()
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                urlString = trimmed
+                break
+            }
+            guard !urlString.isEmpty else { continue }
             let resolved: String
             if let base = URL(string: masterURL), let url = URL(string: urlString, relativeTo: base) {
                 resolved = url.absoluteString
@@ -810,7 +948,8 @@ final class StreamResolver: @unchecked Sendable {
             let parts = resolution.split(separator: "x")
             let width = parts.count == 2 ? Int(parts[0]) ?? 0 : 0
             let height = parts.count == 2 ? Int(parts[1]) ?? 0 : 0
-            let fps = Int(Double(attribute(line, "FRAME-RATE") ?? "") ?? 0)
+            let rawFPS = Double(attribute(line, "FRAME-RATE") ?? "") ?? 0
+            let fps = (rawFPS.isFinite && rawFPS >= 0 && rawFPS < Double(Int.max)) ? Int(rawFPS.rounded()) : 0
             let bandwidth = Int(attribute(line, "BANDWIDTH") ?? "") ?? 0
             let codecs = attribute(line, "CODECS") ?? ""
             let videoRange = (attribute(line, "VIDEO-RANGE") ?? "").uppercased()
@@ -876,7 +1015,7 @@ final class StreamResolver: @unchecked Sendable {
     }
 
     private static func resolvingURIs(in line: String, baseURL: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"URI="([^"]*)""#) else { return line }
+        guard let regex = uriRegex else { return line }
         let nsLine = line as NSString
         let matches = regex.matches(in: line, range: NSRange(location: 0, length: nsLine.length))
         guard !matches.isEmpty else { return line }
@@ -1020,18 +1159,54 @@ private final class ProcessTerminationWaiter: @unchecked Sendable {
     }
 }
 
+private final class ProcessOutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func set(_ value: Data) { lock.lock(); data = value; lock.unlock() }
+    func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+}
+
 private final class ProcessTerminateHandle: @unchecked Sendable {
-    private let process: Process
+    private let lock = NSLock()
+    private weak var process: Process?
+    private var exited = false
+    private var terminated = false
     init(_ process: Process) { self.process = process }
 
-    func terminate() {
-        if process.isRunning { process.terminate() }
+    var didTerminate: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return terminated
+    }
+
+    func markExited() {
+        lock.lock()
+        exited = true
+        lock.unlock()
+    }
+
+    func terminateWithEscalation() {
+        lock.lock()
+        guard let process, !exited, !terminated else { lock.unlock(); return }
+        terminated = true
+        let pid = process.processIdentifier
+        let running = process.isRunning
+        lock.unlock()
+        if running {
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let stillRunning = !self.exited && (self.process?.isRunning ?? false)
+                self.lock.unlock()
+                if stillRunning, pid > 0 { kill(pid, SIGKILL) }
+            }
+        }
     }
 }
 
 /// Thread-safe stream cache with a four-hour TTL (live manifests are never cached).
 actor StreamCache {
-    private var entries: [String: (info: StreamInfo, date: Date)] = [:]
+    private var entries: [String: (info: StreamInfo, date: Date, expiresAt: Date)] = [:]
     private var order: [String] = []
     private let ttl: TimeInterval
     private let maxEntries: Int
@@ -1041,39 +1216,73 @@ actor StreamCache {
         self.maxEntries = max(1, maxEntries)
     }
 
-    func get(_ videoID: String) -> StreamInfo? {
-        guard let entry = entries[videoID] else { return nil }
-        guard !entry.info.isLive, Date().timeIntervalSince(entry.date) < ttl else {
-            entries.removeValue(forKey: videoID)
-            order.removeAll { $0 == videoID }
+    func get(_ key: String) -> StreamInfo? {
+        guard let entry = entries[key] else { return nil }
+        let now = Date()
+        guard !entry.info.isLive, now < entry.expiresAt else {
+            entries.removeValue(forKey: key)
+            order.removeAll { $0 == key }
             return nil
         }
         return entry.info
     }
 
-    /// Drops a cached manifest so a stale signed URL is never served again.
-    func remove(_ videoID: String) {
-        entries.removeValue(forKey: videoID)
-        order.removeAll { $0 == videoID }
+    /// Drops cached entries matching a videoID (or exact key) so stale signed URLs are never served again.
+    func remove(_ videoIDOrKey: String) {
+        let toRemove = entries.filter { key, entry in
+            key == videoIDOrKey || entry.info.videoID == videoIDOrKey
+        }.map(\.key)
+        for key in toRemove {
+            entries.removeValue(forKey: key)
+        }
+        if !toRemove.isEmpty {
+            let removeSet = Set(toRemove)
+            order.removeAll { removeSet.contains($0) }
+        }
     }
 
-    func put(_ videoID: String, info: StreamInfo) {
+    func clear() {
+        entries.removeAll()
+        order.removeAll()
+    }
+
+    private static func urlExpiryDate(for info: StreamInfo) -> Date? {
+        var earliest: TimeInterval?
+        let urls = [info.hlsURL] + info.variants.map(\.url)
+        for urlString in urls {
+            guard let components = URLComponents(string: urlString) else { continue }
+            if let raw = components.queryItems?.first(where: { $0.name == "expire" })?.value,
+               let ts = TimeInterval(raw), ts.isFinite, ts > 0 {
+                earliest = earliest.map { min($0, ts) } ?? ts
+            } else if let range = urlString.range(of: "/expire/") {
+                let digits = urlString[range.upperBound...].prefix { $0.isNumber }
+                if let ts = TimeInterval(digits), ts.isFinite, ts > 0 {
+                    earliest = earliest.map { min($0, ts) } ?? ts
+                }
+            }
+        }
+        return earliest.map { Date(timeIntervalSince1970: $0 - 60) }
+    }
+
+    func put(_ key: String, info: StreamInfo) {
         guard !info.isLive else { return }
         let now = Date()
-        let cutoff = now.addingTimeInterval(-ttl)
-        if entries.count > 0 {
-            let expired = entries.filter { $0.value.date <= cutoff }.map { $0.key }
+        if !entries.isEmpty {
+            let expired = entries.filter { $0.value.expiresAt <= now }.map { $0.key }
             for id in expired { entries.removeValue(forKey: id) }
             if !expired.isEmpty {
                 let expiredSet = Set(expired)
                 order.removeAll { expiredSet.contains($0) }
             }
         }
-        if entries[videoID] != nil {
-            order.removeAll { $0 == videoID }
+        let defaultExpiry = now.addingTimeInterval(ttl)
+        let expiresAt = Self.urlExpiryDate(for: info).map { min(defaultExpiry, $0) } ?? defaultExpiry
+        guard expiresAt > now else { return }
+        if entries[key] != nil {
+            order.removeAll { $0 == key }
         }
-        entries[videoID] = (info, now)
-        order.append(videoID)
+        entries[key] = (info, now, expiresAt)
+        order.append(key)
         while order.count > maxEntries {
             let oldest = order.removeFirst()
             entries.removeValue(forKey: oldest)

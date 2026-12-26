@@ -1,8 +1,24 @@
 import Foundation
 import Observation
+import OSLog
 import SQLite3
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+private let libraryLogger = Logger(subsystem: "com.swiftube.app", category: "LibraryStore")
+
+/// Per-video observable progress state so updating playback progress every 10 s
+/// invalidates only cards showing that video instead of every mounted card.
+@MainActor
+@Observable
+final class HistoryProgressBox {
+    var progress: Double
+    var duration: Double
+
+    init(progress: Double = 0, duration: Double = 0) {
+        self.progress = progress
+        self.duration = duration
+    }
+}
 
 /// Minimal SQLite wrapper. SwifTube keeps the same kind of local tables as the
 /// original app, stored at ~/Library/Application Support/SwifTube/swiftube.sqlite3.
@@ -10,25 +26,40 @@ final class SQLiteDatabase {
     private var handle: OpaquePointer?
     private var inTransaction = false
     private var transactionFailed = false
+    let isMemoryFallback: Bool
+    let openError: String?
 
     init(path: String) {
         if sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
+            let message = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite open error"
+            libraryLogger.error("Failed to open SQLite database at \(path, privacy: .private): \(message, privacy: .public)")
             sqlite3_close(handle)
             handle = nil
+            isMemoryFallback = true
+            openError = message
             _ = sqlite3_open_v2(":memory:", &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        } else {
+            isMemoryFallback = false
+            openError = nil
         }
-        execute("PRAGMA journal_mode=WAL")
-        execute("PRAGMA synchronous=NORMAL")
+        if let handle {
+            sqlite3_busy_timeout(handle, 3_000)
+        }
+        if !execute("PRAGMA journal_mode=WAL") {
+            libraryLogger.error("Failed to enable WAL mode for SQLite database")
+        }
+        _ = execute("PRAGMA synchronous=NORMAL")
     }
 
     deinit {
         sqlite3_close(handle)
     }
 
-    func transaction(_ body: () -> Void) {
+    @discardableResult
+    func transaction(_ body: () -> Void) -> Bool {
         if inTransaction {
             body()
-            return
+            return !transactionFailed
         }
         inTransaction = true
         transactionFailed = false
@@ -36,13 +67,17 @@ final class SQLiteDatabase {
             inTransaction = false
             transactionFailed = false
         }
-        guard execute("BEGIN IMMEDIATE") else { return }
+        guard execute("BEGIN IMMEDIATE") else { return false }
         body()
         if transactionFailed {
             _ = execute("ROLLBACK")
-        } else if !execute("COMMIT") {
-            _ = execute("ROLLBACK")
+            return false
         }
+        if !execute("COMMIT") {
+            _ = execute("ROLLBACK")
+            return false
+        }
+        return true
     }
 
     @discardableResult
@@ -78,7 +113,12 @@ final class SQLiteDatabase {
                 switch sqlite3_column_type(statement, column) {
                 case SQLITE_INTEGER: row[name] = Int(sqlite3_column_int64(statement, column))
                 case SQLITE_FLOAT: row[name] = sqlite3_column_double(statement, column)
-                case SQLITE_TEXT: row[name] = String(cString: sqlite3_column_text(statement, column))
+                case SQLITE_TEXT:
+                    if let cString = sqlite3_column_text(statement, column) {
+                        row[name] = String(cString: cString)
+                    } else {
+                        row[name] = nil
+                    }
                 default: row[name] = nil
                 }
             }
@@ -152,6 +192,7 @@ final class LibraryStore {
     private(set) var watchedRevision = 0
     private(set) var subscriptionsRevision = 0
     private(set) var playlistsRevision = 0
+    private(set) var persistenceError: String?
 
     @ObservationIgnored private let db: SQLiteDatabase
     @ObservationIgnored private let encoder = JSONEncoder()
@@ -159,22 +200,46 @@ final class LibraryStore {
     @ObservationIgnored private let maxHistoryEntries: Int
     @ObservationIgnored private var historyIndex: [String: Int] = [:]
     @ObservationIgnored private var watchedIDs: Set<String> = []
+    @ObservationIgnored private var progressBoxes: [String: HistoryProgressBox] = [:]
 
     static let defaultMaxHistoryEntries = 5000
+    static let maxSeenShorts = 5000
 
     init(path: String? = nil, maxHistoryEntries: Int = LibraryStore.defaultMaxHistoryEntries) {
         let resolvedPath: String
+        var directoryError: String?
         if let path {
             resolvedPath = path
         } else {
             let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory())
             let directory = support.appendingPathComponent("SwifTube", isDirectory: true)
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            } catch {
+                directoryError = error.localizedDescription
+                libraryLogger.error("Failed to create library directory: \(error.localizedDescription, privacy: .public)")
+            }
             resolvedPath = directory.appendingPathComponent("swiftube.sqlite3").path
         }
         self.maxHistoryEntries = max(1, maxHistoryEntries)
         db = SQLiteDatabase(path: resolvedPath)
+        if path == nil, !db.isMemoryFallback {
+            for suffix in ["", "-wal", "-shm"] {
+                let filePath = resolvedPath + suffix
+                if FileManager.default.fileExists(atPath: filePath) {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: filePath)
+                }
+            }
+        }
+        if let error = directoryError ?? db.openError {
+            persistenceError = error
+        }
         migrate()
         seedSystemPlaylists()
         reloadAll()
@@ -218,6 +283,7 @@ final class LibraryStore {
         db.execute("CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS seen_shorts (video_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_seen_shorts_seen_at ON seen_shorts(seen_at DESC)")
     }
 
     private func seedSystemPlaylists() {
@@ -323,18 +389,36 @@ final class LibraryStore {
     @discardableResult
     func toggleSubscription(channelID: String, name: String, avatar: String? = nil) -> Bool {
         if let index = subscriptions.firstIndex(where: { $0.channelID == channelID }) {
-            db.execute("DELETE FROM subscriptions WHERE channel_id = ?", [channelID])
+            guard db.execute("DELETE FROM subscriptions WHERE channel_id = ?", [channelID]) else {
+                return true
+            }
             subscriptions.remove(at: index)
             subscriptionsRevision &+= 1
             return false
         }
         let addedAt = Self.now()
-        db.execute("INSERT OR REPLACE INTO subscriptions(channel_id, name, avatar, added_at, notification_level) VALUES(?, ?, ?, ?, 'all')",
-                   [channelID, name, avatar, addedAt])
+        guard db.execute("INSERT OR REPLACE INTO subscriptions(channel_id, name, avatar, added_at, notification_level) VALUES(?, ?, ?, ?, 'all')",
+                         [channelID, name, avatar, addedAt]) else {
+            return false
+        }
         subscriptions.append(Subscription(channelID: channelID, name: name, avatar: avatar, addedAt: addedAt))
         sortSubscriptions()
         subscriptionsRevision &+= 1
         return true
+    }
+
+    func restoreSubscription(_ subscription: Subscription) {
+        guard db.execute(
+            "INSERT OR REPLACE INTO subscriptions(channel_id, name, avatar, added_at, notification_level) VALUES(?, ?, ?, ?, ?)",
+            [subscription.channelID, subscription.name, subscription.avatar, subscription.addedAt, subscription.notificationLevel.rawValue]
+        ) else { return }
+        if let index = subscriptions.firstIndex(where: { $0.channelID == subscription.channelID }) {
+            subscriptions[index] = subscription
+        } else {
+            subscriptions.append(subscription)
+        }
+        sortSubscriptions()
+        subscriptionsRevision &+= 1
     }
 
     func notificationLevel(for channelID: String) -> SubscriptionNotificationLevel {
@@ -400,7 +484,7 @@ final class LibraryStore {
     func applySubscriptionChanges(remove: [String], upsert: [(channelID: String, name: String, avatar: String?)]) {
         guard !remove.isEmpty || !upsert.isEmpty else { return }
         let addedAt = Self.now()
-        db.transaction {
+        guard db.transaction({
             for id in remove {
                 db.execute("DELETE FROM subscriptions WHERE channel_id = ?", [id])
             }
@@ -410,6 +494,9 @@ final class LibraryStore {
                     ON CONFLICT(channel_id) DO UPDATE SET name = excluded.name, avatar = COALESCE(excluded.avatar, subscriptions.avatar)
                     """, [channel.channelID, channel.name, channel.avatar, addedAt])
             }
+        }) else {
+            libraryLogger.error("Failed to commit subscription changes")
+            return
         }
         let removedIDs = Set(remove)
         var changed = false
@@ -485,12 +572,34 @@ final class LibraryStore {
     /// (including after relaunch) can avoid suggesting it again.
     func markShortSeen(_ videoID: String) {
         guard !videoID.isEmpty, seenShortIDs.insert(videoID).inserted else { return }
-        db.execute("INSERT OR IGNORE INTO seen_shorts(video_id, seen_at) VALUES(?, ?)", [videoID, Self.now()])
+        let ok = db.transaction {
+            db.execute("INSERT OR IGNORE INTO seen_shorts(video_id, seen_at) VALUES(?, ?)", [videoID, Self.now()])
+            if seenShortIDs.count > Self.maxSeenShorts {
+                db.execute("""
+                    DELETE FROM seen_shorts WHERE video_id NOT IN (
+                        SELECT video_id FROM seen_shorts ORDER BY seen_at DESC, rowid DESC LIMIT ?
+                    )
+                    """, [Self.maxSeenShorts])
+            }
+        }
+        if ok, seenShortIDs.count > Self.maxSeenShorts {
+            seenShortIDs = Set(db.rows("SELECT video_id FROM seen_shorts").compactMap { $0["video_id"] as? String })
+        }
     }
 
     func historyEntry(for videoID: String) -> HistoryEntry? {
         guard let index = historyIndex[videoID], history.indices.contains(index) else { return nil }
         return history[index]
+    }
+
+    /// Returns a per-video observable progress box so video cards don't all
+    /// redraw whenever an unrelated video updates playback progress.
+    func progressBox(for videoID: String) -> HistoryProgressBox {
+        if let existing = progressBoxes[videoID] { return existing }
+        let entry = historyIndex[videoID].flatMap { history.indices.contains($0) ? history[$0] : nil }
+        let box = HistoryProgressBox(progress: entry?.progress ?? 0, duration: entry?.duration ?? 0)
+        progressBoxes[videoID] = box
+        return box
     }
 
     var watchedVideoIDs: Set<String> {
@@ -504,25 +613,40 @@ final class LibraryStore {
         let watchedAt = Self.now()
         let isNew = historyIndex[video.id] == nil
         let entry = HistoryEntry(video: video, watchedAt: watchedAt, progress: progress, duration: duration)
-        if let existingIndex = historyIndex[video.id], history.indices.contains(existingIndex) {
-            history.remove(at: existingIndex)
+        var nextHistory = history
+        if let existingIndex = historyIndex[video.id], nextHistory.indices.contains(existingIndex) {
+            nextHistory.remove(at: existingIndex)
         }
-        history.insert(entry, at: 0)
+        nextHistory.insert(entry, at: 0)
         var prunedIDs: [String] = []
-        if history.count > maxHistoryEntries {
-            let overflow = history.count - maxHistoryEntries
-            prunedIDs = history.suffix(overflow).map(\.video.id)
-            history.removeLast(overflow)
+        if nextHistory.count > maxHistoryEntries {
+            let overflow = nextHistory.count - maxHistoryEntries
+            prunedIDs = nextHistory.suffix(overflow).map(\.video.id)
+            nextHistory.removeLast(overflow)
         }
-        db.transaction {
+        guard db.transaction({
             db.execute("""
                 INSERT OR REPLACE INTO history(video_id, json, watched_at, progress, duration, is_imported) VALUES(?, ?, ?, ?, ?, 0)
                 """, [video.id, json, watchedAt, progress, duration])
             for id in prunedIDs {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])
             }
+        }) else {
+            libraryLogger.error("Failed to record history entry for \(video.id, privacy: .private)")
+            return
         }
+        history = nextHistory
         rebuildHistoryIndex()
+        if let box = progressBoxes[video.id] {
+            if box.progress != progress { box.progress = progress }
+            if box.duration != duration { box.duration = duration }
+        }
+        for id in prunedIDs {
+            if let box = progressBoxes[id] {
+                box.progress = 0
+                box.duration = 0
+            }
+        }
         var watchedChanged = false
         if isNew, watchedIDs.insert(video.id).inserted {
             watchedChanged = true
@@ -585,6 +709,7 @@ final class LibraryStore {
         var seen = Set<String>()
         var pending: [(id: String, json: String, entry: HistoryEntry)] = []
         var updates: [(id: String, watchedAt: Int)] = []
+        var nextHistory = history
         var dayCounts: [Int: Int] = [:]
         let calendar = Calendar.current
 
@@ -594,14 +719,18 @@ final class LibraryStore {
             if let day = entry.watchedDay {
                 let ordinal = dayCounts[day, default: 0]
                 dayCounts[day] = ordinal + 1
-                resolvedAt = min(importedAt, day + 86_399) - ordinal
+                let dayDate = Date(timeIntervalSince1970: TimeInterval(day))
+                let nextDay = calendar.date(byAdding: .day, value: 1, to: dayDate)
+                    ?? dayDate.addingTimeInterval(86_400)
+                let endOfDay = Int(nextDay.timeIntervalSince1970) - 1
+                resolvedAt = min(importedAt, endOfDay) - ordinal
             } else {
                 resolvedAt = nil
             }
 
-            if let existingIndex = historyIndex[id], history.indices.contains(existingIndex) {
+            if let existingIndex = historyIndex[id], nextHistory.indices.contains(existingIndex) {
                 guard let resolvedAt, let day = entry.watchedDay else { continue }
-                let existing = history[existingIndex]
+                let existing = nextHistory[existingIndex]
                 let existingDay = Int(calendar.startOfDay(
                     for: Date(timeIntervalSince1970: TimeInterval(existing.watchedAt))
                 ).timeIntervalSince1970)
@@ -611,7 +740,7 @@ final class LibraryStore {
                     var updated = existing
                     updated.watchedAt = resolvedAt
                     updated.isImported = true
-                    history[existingIndex] = updated
+                    nextHistory[existingIndex] = updated
                     updates.append((id, resolvedAt))
                 }
                 continue
@@ -640,7 +769,7 @@ final class LibraryStore {
         }
         guard !pending.isEmpty || !updates.isEmpty else { return 0 }
 
-        var combined = history + pending.map { $0.entry }
+        var combined = nextHistory + pending.map { $0.entry }
         let order = combined.enumerated().sorted { lhs, rhs in
             if lhs.element.watchedAt != rhs.element.watchedAt { return lhs.element.watchedAt > rhs.element.watchedAt }
             return lhs.offset < rhs.offset
@@ -652,47 +781,81 @@ final class LibraryStore {
             prunedIDs = combined.suffix(overflow).map(\.video.id)
             combined.removeLast(overflow)
         }
-        db.transaction {
-            for update in updates {
+        let prunedSet = Set(prunedIDs)
+        let keptPending = pending.filter { !prunedSet.contains($0.id) }
+        let keptUpdates = updates.filter { !prunedSet.contains($0.id) }
+        let existingIDs = Set(history.map(\.video.id))
+        let deletesToRun = prunedIDs.filter { existingIDs.contains($0) }
+        guard !keptPending.isEmpty || !keptUpdates.isEmpty || !deletesToRun.isEmpty else { return 0 }
+
+        guard db.transaction({
+            for update in keptUpdates {
                 db.execute("UPDATE history SET watched_at = ?, is_imported = 1 WHERE video_id = ?",
                            [update.watchedAt, update.id])
             }
-            for item in pending {
+            for item in keptPending {
                 db.execute("""
                     INSERT OR IGNORE INTO history(video_id, json, watched_at, progress, duration, is_imported)
                     VALUES(?, ?, ?, ?, ?, ?)
                     """, [item.id, item.json, item.entry.watchedAt, item.entry.progress,
                           item.entry.duration, item.entry.isImported ? 1 : 0])
             }
-            for id in prunedIDs {
+            for id in deletesToRun {
                 db.execute("DELETE FROM history WHERE video_id = ?", [id])
             }
+        }) else {
+            libraryLogger.error("Failed to commit remote history merge")
+            return 0
         }
         history = combined
         rebuildHistoryIndex()
+        for item in keptPending {
+            if let box = progressBoxes[item.id] {
+                box.progress = item.entry.progress
+                box.duration = item.entry.duration
+            }
+        }
+        for id in deletesToRun {
+            if let box = progressBoxes[id] {
+                box.progress = 0
+                box.duration = 0
+            }
+        }
         let remainingIDs = Set(history.map(\.video.id))
         if remainingIDs != watchedIDs {
             watchedIDs = remainingIDs
             watchedRevision &+= 1
         }
         historyRevision &+= 1
-        return pending.count + updates.count
+        return keptPending.count + keptUpdates.count
     }
 
     func removeHistory(videoID: String) {
-        db.execute("DELETE FROM history WHERE video_id = ?", [videoID])
+        guard db.execute("DELETE FROM history WHERE video_id = ?", [videoID]) else { return }
         guard let index = historyIndex[videoID], history.indices.contains(index) else { return }
         history.remove(at: index)
         rebuildHistoryIndex()
+        if let box = progressBoxes[videoID] {
+            box.progress = 0
+            box.duration = 0
+        }
         if watchedIDs.remove(videoID) != nil { watchedRevision &+= 1 }
         historyRevision &+= 1
     }
 
     func clearHistory() {
-        db.execute("DELETE FROM history")
+        guard db.transaction({
+            db.execute("DELETE FROM history")
+            db.execute("DELETE FROM seen_shorts")
+        }) else { return }
         let hadEntries = !history.isEmpty
         history.removeAll()
         historyIndex.removeAll()
+        seenShortIDs.removeAll()
+        for box in progressBoxes.values {
+            box.progress = 0
+            box.duration = 0
+        }
         if !watchedIDs.isEmpty {
             watchedIDs.removeAll()
             watchedRevision &+= 1
@@ -714,8 +877,10 @@ final class LibraryStore {
         guard isInPlaylist(playlistID, videoID: video.id) == false, let json = encode(video) else { return false }
         let maxPosition = db.rows("SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_items WHERE playlist_id = ?", [Int(playlistID)])
             .first?["max_pos"] as? Int ?? -1
-        db.execute("INSERT OR IGNORE INTO playlist_items(playlist_id, video_id, json, added_at, position) VALUES(?, ?, ?, ?, ?)",
-                   [Int(playlistID), video.id, json, Self.now(), maxPosition + 1])
+        guard db.execute("INSERT OR IGNORE INTO playlist_items(playlist_id, video_id, json, added_at, position) VALUES(?, ?, ?, ?, ?)",
+                         [Int(playlistID), video.id, json, Self.now(), maxPosition + 1]) else {
+            return false
+        }
         if let index = playlists.firstIndex(where: { $0.id == playlistID }) {
             playlists[index].items.append(video)
         }
@@ -734,7 +899,7 @@ final class LibraryStore {
     }
 
     func removeFromPlaylist(_ playlistID: Int64, videoID: String) {
-        db.execute("DELETE FROM playlist_items WHERE playlist_id = ? AND video_id = ?", [Int(playlistID), videoID])
+        guard db.execute("DELETE FROM playlist_items WHERE playlist_id = ? AND video_id = ?", [Int(playlistID), videoID]) else { return }
         guard let playlistIndex = playlists.firstIndex(where: { $0.id == playlistID }),
               let itemIndex = playlists[playlistIndex].items.firstIndex(where: { $0.id == videoID }) else { return }
         playlists[playlistIndex].items.remove(at: itemIndex)
@@ -746,8 +911,11 @@ final class LibraryStore {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let createdAt = Self.now()
-        db.execute("INSERT INTO playlists(name, created_at) VALUES(?, ?)", [trimmed, createdAt])
+        guard db.execute("INSERT INTO playlists(name, created_at) VALUES(?, ?)", [trimmed, createdAt]) else {
+            return nil
+        }
         let id = Int64(db.lastInsertRowID)
+        guard id > 0 else { return nil }
         let playlist = LocalPlaylist(id: id, name: trimmed, systemKey: nil, createdAt: createdAt, items: [])
         playlists.append(playlist)
         playlistsRevision &+= 1
@@ -760,14 +928,18 @@ final class LibraryStore {
               let index = playlists.firstIndex(where: { $0.id == playlistID }),
               !playlists[index].isSystem,
               playlists[index].name != trimmed else { return }
-        db.execute("UPDATE playlists SET name = ? WHERE id = ? AND system_key IS NULL", [trimmed, Int(playlistID)])
+        guard db.execute("UPDATE playlists SET name = ? WHERE id = ? AND system_key IS NULL", [trimmed, Int(playlistID)]) else {
+            return
+        }
         playlists[index].name = trimmed
         playlistsRevision &+= 1
     }
 
     func deletePlaylist(_ playlistID: Int64) {
-        db.execute("DELETE FROM playlist_items WHERE playlist_id = ?", [Int(playlistID)])
-        db.execute("DELETE FROM playlists WHERE id = ? AND system_key IS NULL", [Int(playlistID)])
+        guard db.transaction({
+            db.execute("DELETE FROM playlist_items WHERE playlist_id = ?", [Int(playlistID)])
+            db.execute("DELETE FROM playlists WHERE id = ? AND system_key IS NULL", [Int(playlistID)])
+        }) else { return }
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         if playlists[index].isSystem {
             if !playlists[index].items.isEmpty {
@@ -826,15 +998,17 @@ final class LibraryStore {
     // MARK: Downloads
 
     func addDownloadRecord(_ record: DownloadRecord) {
-        guard let json = encode(record) else { return }
-        db.execute("INSERT OR REPLACE INTO downloads(id, json, created_at) VALUES(?, ?, ?)", [record.id, json, record.createdAt])
+        guard let json = encode(record),
+              db.execute("INSERT OR REPLACE INTO downloads(id, json, created_at) VALUES(?, ?, ?)", [record.id, json, record.createdAt]) else {
+            return
+        }
         downloads.removeAll { $0.id == record.id }
         let index = downloads.firstIndex { $0.createdAt < record.createdAt } ?? downloads.endIndex
         downloads.insert(record, at: index)
     }
 
     func removeDownloadRecord(_ id: String) {
-        db.execute("DELETE FROM downloads WHERE id = ?", [id])
+        guard db.execute("DELETE FROM downloads WHERE id = ?", [id]) else { return }
         downloads.removeAll { $0.id == id }
     }
 }

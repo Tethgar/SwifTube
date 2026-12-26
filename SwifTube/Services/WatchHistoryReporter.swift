@@ -40,8 +40,9 @@ final class WatchHistoryReporter {
         startTask?.cancel()
         watch = nil
         guard account.isSignedIn, let identity = account.activeIdentity else { return }
+        let safePosition = position.isFinite ? max(0, position) : 0
         startTask = Task { [weak self] in
-            await self?.begin(videoID: videoID, at: max(0, position), identity: identity)
+            await self?.begin(videoID: videoID, at: safePosition, identity: identity)
         }
     }
 
@@ -61,7 +62,10 @@ final class WatchHistoryReporter {
             // Tracking URLs come back on s.youtube.com; www answers the same
             // endpoints and is where both clients' stats pings are accepted
             // without a redirect that could drop auth/cookies.
-            return raw.replacingOccurrences(of: "https://s.youtube.com/", with: "https://www.youtube.com/")
+            if raw.hasPrefix("https://s.youtube.com/") {
+                return "https://www.youtube.com/" + raw.dropFirst("https://s.youtube.com/".count)
+            }
+            return raw
         }
         guard let playback = trackingURL("videostatsPlaybackUrl"), let watchtime = trackingURL("videostatsWatchtimeUrl") else { return }
         let length = response.pointer("/videoDetails/lengthSeconds")?.doubleValue ?? 0
@@ -155,6 +159,7 @@ final class WatchHistoryReporter {
                                                     elapsed: elapsed, fields: fields,
                                                     client: watch.client,
                                                     clientVersion: watch.clientVersion) else { return false }
-        return await account.sendWatchHistoryPing(url: url, videoID: watch.videoID, auth: watch.auth)
+        return await account.sendWatchHistoryPing(url: url, videoID: watch.videoID,
+                                                  auth: watch.auth, expectedIdentity: watch.identity)
     }
 }

@@ -28,9 +28,11 @@ struct VideoCard: View {
                 openVideo()
             } label: {
                 ZStack {
+                    let box = app.library.progressBox(for: video.id)
+                    let fraction = box.duration > 0 ? min(1, max(0, box.progress / box.duration)) : 0
                     ThumbnailView(
                         video: video,
-                        progress: app.library.historyEntry(for: video.id)?.fraction ?? 0,
+                        progress: fraction,
                         showProgress: app.settings.data.historyEnabled
                     )
                     .aspectRatio(16 / 9, contentMode: .fit)
@@ -139,9 +141,11 @@ struct VideoRow: View {
             openVideo()
         } label: {
             ZStack {
+                let box = app.library.progressBox(for: video.id)
+                let fraction = box.duration > 0 ? min(1, max(0, box.progress / box.duration)) : 0
                 ThumbnailView(
                     video: video,
-                    progress: app.library.historyEntry(for: video.id)?.fraction ?? 0,
+                    progress: fraction,
                     showProgress: app.settings.data.historyEnabled,
                     badgeText: style == .related ? video.durationText : nil
                 )

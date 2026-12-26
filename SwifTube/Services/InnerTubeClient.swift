@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum APIError: LocalizedError {
     case invalidURL
@@ -31,12 +32,23 @@ final class InnerTubeClient: @unchecked Sendable {
 
     private let base = "https://www.youtube.com/youtubei/v1"
     let session: URLSession
-    var language = "en"
-    var region = "US"
+    private let localeLock = OSAllocatedUnfairLock(initialState: (language: "en", region: "US"))
+
+    var language: String {
+        get { localeLock.withLock { $0.language } }
+        set { localeLock.withLock { $0.language = newValue } }
+    }
+
+    var region: String {
+        get { localeLock.withLock { $0.region } }
+        set { localeLock.withLock { $0.region = newValue } }
+    }
 
     init() {
         let configuration = URLSessionConfiguration.default
         configuration.httpAdditionalHeaders = ["User-Agent": Self.browserUA]
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 90
         configuration.urlCache = URLCache.shared
@@ -45,14 +57,18 @@ final class InnerTubeClient: @unchecked Sendable {
     }
 
     func updateLocale(language: String, region: String) {
-        self.language = language
-        self.region = region
+        localeLock.withLock { $0 = (language, region) }
+    }
+
+    func currentLocale() -> (language: String, region: String) {
+        localeLock.withLock { $0 }
     }
 
     // MARK: - Low-level requests
 
     private func webContext() -> [String: Any] {
-        ["client": ["clientName": "WEB", "clientVersion": Self.webVersion, "hl": language, "gl": region]]
+        let locale = currentLocale()
+        return ["client": ["clientName": "WEB", "clientVersion": Self.webVersion, "hl": locale.language, "gl": locale.region]]
     }
 
     func call(_ endpoint: String, body: sending [String: Any], headers: [String: String] = [:],
@@ -133,12 +149,29 @@ final class InnerTubeClient: @unchecked Sendable {
     }
 
     func suggestions(_ query: String) async throws -> [String] {
-        let q = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let ytURL = "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=\(language)&gl=\(region)&q=\(q)"
-        if let text = try? await getText(ytURL), let list = Self.parseSuggestionsJSONP(text), !list.isEmpty {
+        let locale = currentLocale()
+        var ytComponents = URLComponents(string: "https://suggestqueries-clients6.youtube.com/complete/search")
+        ytComponents?.queryItems = [
+            URLQueryItem(name: "client", value: "youtube"),
+            URLQueryItem(name: "ds", value: "yt"),
+            URLQueryItem(name: "hl", value: locale.language),
+            URLQueryItem(name: "gl", value: locale.region),
+            URLQueryItem(name: "q", value: query),
+        ]
+        if let ytURL = ytComponents?.url?.absoluteString,
+           let text = try? await getText(ytURL),
+           let list = Self.parseSuggestionsJSONP(text), !list.isEmpty {
             return list
         }
-        let fallback = "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=\(language)&gl=\(region)&q=\(q)"
+        var fallbackComponents = URLComponents(string: "https://suggestqueries.google.com/complete/search")
+        fallbackComponents?.queryItems = [
+            URLQueryItem(name: "client", value: "firefox"),
+            URLQueryItem(name: "ds", value: "yt"),
+            URLQueryItem(name: "hl", value: locale.language),
+            URLQueryItem(name: "gl", value: locale.region),
+            URLQueryItem(name: "q", value: query),
+        ]
+        guard let fallback = fallbackComponents?.url?.absoluteString else { throw APIError.invalidURL }
         let value = try await getJSON(fallback)
         return value[1]?.arrayValue?.compactMap(\.stringValue) ?? []
     }

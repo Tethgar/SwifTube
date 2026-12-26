@@ -15,12 +15,13 @@ final class PlayerSurfaceNSView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
         let root = CALayer()
         // Keep the backing root transparent so only the player layer paints
         // black/video; stacking black layers under the video creates a dark
         // antialias fringe along rounded SwiftUI clip corners.
+        // Assign layer before wantsLayer = true for a layer-hosting NSView.
         layer = root
+        wantsLayer = true
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = NSColor.black.cgColor
         // AVPlayerLayer tone maps HDR to SDR automatically, but on macOS 26+
@@ -51,9 +52,14 @@ final class PlayerSurfaceNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
-        if playerLayer.mask === cornerMaskLayer {
+        if !appliedCorners.isZero, bounds.width > 1, bounds.height > 1 {
+            if playerLayer.mask !== cornerMaskLayer {
+                playerLayer.mask = cornerMaskLayer
+            }
             cornerMaskLayer.frame = bounds
             cornerMaskLayer.path = appliedCorners.path(in: bounds, verticallyFlipped: true)
+        } else if playerLayer.mask === cornerMaskLayer, appliedCorners.isZero {
+            playerLayer.mask = nil
         }
         CATransaction.commit()
     }
@@ -1058,6 +1064,8 @@ struct PlayerChrome: View {
             menuTrackingEnded()
         }
         .onDisappear {
+            activityClock.menuTrackingDepth = 0
+            isMenuTracking = false
             stopHidingChrome()
         }
         // The player is a dark surface in both app themes; without this the
@@ -1071,6 +1079,7 @@ struct PlayerChrome: View {
     /// Shows the controls and cursor, then hides both again when the pointer
     /// rests over the playing video.
     private func pointerActivity() {
+        guard isFullscreen || !app.isFullscreenPlayer else { return }
         activityClock.touch()
         if !hovering { hovering = true }
         if interactionIdle { interactionIdle = false }
@@ -1116,7 +1125,7 @@ struct PlayerChrome: View {
     /// not cancel or recreate the task.
     private func ensureHideChromeTask() {
         guard hideChromeTask == nil else { return }
-        guard playbackActive, hovering else { return }
+        guard playbackActive, hovering, isFullscreen || !app.isFullscreenPlayer else { return }
         hideChromeTask = Task { @MainActor in
             defer {
                 if !Task.isCancelled { hideChromeTask = nil }
@@ -1128,7 +1137,11 @@ struct PlayerChrome: View {
                     activityClock.touch()
                     continue
                 }
-                guard playbackActive, hovering else { return }
+                guard playbackActive, hovering, isFullscreen || !app.isFullscreenPlayer else { return }
+                if !NSApp.isActive || NSApp.keyWindow?.attachedSheet != nil {
+                    activityClock.touch()
+                    continue
+                }
                 // Keep the controls up while the user is dragging or holding a click.
                 if NSEvent.pressedMouseButtons != 0 {
                     activityClock.touch()
@@ -1283,7 +1296,13 @@ struct PointerActivityMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) {
             guard let view, let window = view.window, event.window === window else { return }
-            let point = view.convert(event.locationInWindow, from: nil)
+            let windowPoint: NSPoint
+            if event.type == .keyDown {
+                windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            } else {
+                windowPoint = event.locationInWindow
+            }
+            let point = view.convert(windowPoint, from: nil)
             let inside = view.bounds.contains(point)
             if inside {
                 wasInside = true

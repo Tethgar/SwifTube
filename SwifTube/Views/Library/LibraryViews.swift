@@ -154,7 +154,14 @@ struct SubscriptionsView: View {
     private func load(showSpinner: Bool) async {
         loadGeneration += 1
         let generation = loadGeneration
+        loadingMore = false
         if showSpinner { refreshing = true } else { loading = items.isEmpty }
+        defer {
+            if generation == loadGeneration {
+                loading = false
+                refreshing = false
+            }
+        }
         errorMessage = nil
         failedLoadMoreToken = nil
         if isSignedIn {
@@ -186,9 +193,6 @@ struct SubscriptionsView: View {
                 guard !Task.isCancelled, generation == loadGeneration else { return }
                 if items.isEmpty { errorMessage = error.localizedDescription }
             }
-            guard generation == loadGeneration else { return }
-            loading = false
-            refreshing = false
             return
         }
         let subscriptions = app.library.subscriptions
@@ -196,8 +200,6 @@ struct SubscriptionsView: View {
             guard generation == loadGeneration else { return }
             items = []
             continuation = nil
-            loading = false
-            refreshing = false
             return
         }
         let fetched = await SubscriptionFeedService.fetch(subscriptions: subscriptions)
@@ -205,23 +207,26 @@ struct SubscriptionsView: View {
         items = fetched
         continuation = nil
         if fetched.isEmpty { errorMessage = "Could not refresh your subscription feed. Check your internet connection and try again." }
-        loading = false
-        refreshing = false
     }
 
     private func loadMore(token: String) async {
         guard isSignedIn, !loadingMore, continuation == token else { return }
+        let generation = loadGeneration
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            if generation == loadGeneration {
+                loadingMore = false
+            }
+        }
         do {
             let page = try await app.account.feedContinue(token)
-            guard continuation == token else { return }
+            guard !Task.isCancelled, generation == loadGeneration, continuation == token else { return }
             let existing = Set(items.map(\.id))
             items.append(contentsOf: page.items.compactMap(\.video).filter { !existing.contains($0.id) })
             failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
-            guard !Task.isCancelled, continuation == token else { return }
+            guard !Task.isCancelled, generation == loadGeneration, continuation == token else { return }
             failedLoadMoreToken = token
             app.showToast("Could not load more videos", style: .error)
         }

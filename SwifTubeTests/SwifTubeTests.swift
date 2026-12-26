@@ -1112,6 +1112,11 @@ struct SwifTubeCoreTests {
         #expect(InnerTubeParser.parseYouTubeURL("https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA") == .channel("UCsBjURrPoezykLs9EqgamOA"))
         #expect(InnerTubeParser.parseYouTubeURL("https://example.com/watch?v=dQw4w9WgXcQ") == nil)
         #expect(InnerTubeParser.parseYouTubeURL("how to make coffee") == nil)
+        // Scheme-less links pasted into the top bar must still open directly.
+        #expect(InnerTubeParser.parseYouTubeURL("youtube.com/watch?v=dQw4w9WgXcQ") == .video("dQw4w9WgXcQ"))
+        #expect(InnerTubeParser.parseYouTubeURL("www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123") == .videoInPlaylist(videoID: "dQw4w9WgXcQ", playlistID: "PL123"))
+        #expect(InnerTubeParser.parseYouTubeURL("youtu.be/dQw4w9WgXcQ?t=1") == .video("dQw4w9WgXcQ"))
+        #expect(InnerTubeParser.parseYouTubeURL("youtube.com/shorts/oImytUi5y-w") == .video("oImytUi5y-w"))
 
         #expect(AppState.validatedYouTubeLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ")?.host == "www.youtube.com")
         #expect(AppState.validatedYouTubeLink("https://youtu.be/dQw4w9WgXcQ?t=1")?.host == "youtu.be")
@@ -4424,6 +4429,7 @@ struct PlayerTransitionModelTests {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         defer { window.close() }
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
         window.contentView = host
@@ -4450,6 +4456,7 @@ struct PlayerTransitionModelTests {
             backing: .buffered,
             defer: false
         )
+        window.isReleasedWhenClosed = false
         defer { window.close() }
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 786, height: 767))
         host.autoresizingMask = [.width, .height]

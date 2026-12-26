@@ -564,7 +564,10 @@ final class PlayerPresentationCoordinator {
     func beginProgrammaticMinimize(trigger: PlayerTransitionTrigger = .programmatic) -> Bool {
         switch phase {
         case .inline, .fullscreen, .hidden, .shorts,
-             .awaitingTheaterAnchor, .settlingTheater:
+             .awaitingTheaterAnchor, .settlingTheater,
+             .awaitingRestoreAnchor, .settlingRestore:
+            break
+        case .settlingMinimize(_, let committed) where !committed:
             break
         default:
             return false
@@ -1028,7 +1031,7 @@ final class PlayerPresentationCoordinator {
                 trigger: trigger,
                 source: source,
                 peekAmount: peekAmount,
-                initialVelocity: Double(release.velocity),
+                initialVelocity: 0,
                 spec: .restoreRelease
             )
             app?.commitRestoreFromGestureNavigation()

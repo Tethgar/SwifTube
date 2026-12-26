@@ -202,7 +202,13 @@ enum AccountParsing {
     }
 
     static func cookieHeader(_ cookies: [String: String]) -> String {
-        cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        cookies.sorted { $0.key < $1.key }.compactMap { key, value in
+            let isClean = { (s: String) in
+                !s.contains(where: { $0 == "\r" || $0 == "\n" || $0 == ";" || $0 == "\0" })
+            }
+            guard !key.isEmpty, isClean(key), isClean(value) else { return nil }
+            return "\(key)=\(value)"
+        }.joined(separator: "; ")
     }
 
     /// Google's SAPISIDHASH authorization scheme used by youtube.com's own web
@@ -217,7 +223,7 @@ enum AccountParsing {
         var parts: [String] = []
         for (scheme, name) in pairs {
             var value = cookies[name]
-            if value == nil, name == "SAPISID" { value = cookies["__Secure-3PAPISID"] }
+            if (value ?? "").isEmpty, name == "SAPISID" { value = cookies["__Secure-3PAPISID"] }
             guard let value, !value.isEmpty else { continue }
             let input = "\(now) \(value) \(origin)"
             let digest = Insecure.SHA1.hash(data: Data(input.utf8))
@@ -630,15 +636,8 @@ enum AccountParsing {
                              fields: [(String, String)],
                              client: WatchHistoryClient = .tv,
                              clientVersion: String = InnerTubeClient.webVersion) -> URL? {
-        let parts = base.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-        let path = String(parts.first ?? "")
-        var pairs: [(String, String)] = []
-        if parts.count > 1 {
-            for pair in parts[1].split(separator: "&") where !pair.isEmpty {
-                let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                pairs.append((String(kv[0]), kv.count > 1 ? String(kv[1]) : ""))
-            }
-        }
+        guard var components = URLComponents(string: base) else { return nil }
+        var items = components.queryItems ?? []
         var added: [(String, String)] = [
             ("ver", "2"),
             ("cpn", cpn),
@@ -675,14 +674,19 @@ enum AccountParsing {
         ])
         added.append(contentsOf: fields)
         for (key, value) in added {
-            if let index = pairs.firstIndex(where: { $0.0 == key }) {
-                pairs[index].1 = value
+            if let index = items.firstIndex(where: { $0.name == key }) {
+                items[index].value = value
+                var scan = items.count - 1
+                while scan > index {
+                    if items[scan].name == key { items.remove(at: scan) }
+                    scan -= 1
+                }
             } else {
-                pairs.append((key, value))
+                items.append(URLQueryItem(name: key, value: value))
             }
         }
-        let query = pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
-        return URL(string: query.isEmpty ? path : "\(path)?\(query)")
+        components.queryItems = items.isEmpty ? nil : items
+        return components.url
     }
 
     /// Stats pings use the desktop Chrome profile matching the WEB stats
@@ -691,7 +695,7 @@ enum AccountParsing {
 
     /// Extracts the live WEB client version from an embed page's ytcfg.
     static func parseWebClientVersion(_ html: String) -> String? {
-        firstMatch(#""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#, in: html)
+        firstMatch(#""INNERTUBE_CLIENT_VERSION"\s*:\s*"(\d+\.\d+(?:\.\d+)*)""#, in: html)
     }
 
     /// Extracts the player `base.js` URL from an embed page, resolved against

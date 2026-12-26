@@ -32,8 +32,8 @@ targets:
       properties:
         CFBundleDisplayName: SwifTube
         CFBundleName: SwifTube
-        CFBundleShortVersionString: "1.2.3"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.2.4"
+        CFBundleVersion: "10"
         LSApplicationCategoryType: public.app-category.entertainment
         LSMinimumSystemVersion: "15.0"
         NSHumanReadableCopyright: "SwifTube contributors. Based on Stream Tube (MIT)."
@@ -54,8 +54,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.tethgar.swiftube
         PRODUCT_NAME: SwifTube
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: 1.2.3
-        CURRENT_PROJECT_VERSION: 9
+        MARKETING_VERSION: 1.2.4
+        CURRENT_PROJECT_VERSION: 10
         ENABLE_PREVIEWS: YES
         INFOPLIST_KEY_NSHumanReadableCopyright: "SwifTube contributors. Based on Stream Tube (MIT)."
 
@@ -68,8 +68,8 @@ targets:
       path: SwifTubeSafariExtension/Info.plist
       properties:
         CFBundleDisplayName: SwifTube
-        CFBundleShortVersionString: "1.2.3"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "1.2.4"
+        CFBundleVersion: "10"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.Safari.web-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler"
@@ -77,13 +77,12 @@ targets:
       path: SwifTubeSafariExtension/SwifTubeSafariExtension.entitlements
       properties:
         com.apple.security.app-sandbox: true
-        com.apple.security.network.client: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tethgar.swiftube.extension
         PRODUCT_NAME: SwifTubeSafariExtension
-        MARKETING_VERSION: 1.2.3
-        CURRENT_PROJECT_VERSION: 9
+        MARKETING_VERSION: 1.2.4
+        CURRENT_PROJECT_VERSION: 10
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
 

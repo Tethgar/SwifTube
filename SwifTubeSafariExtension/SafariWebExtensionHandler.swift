@@ -33,11 +33,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let hostBundleID = Bundle(url: hostApp)?.bundleIdentifier ?? "com.tethgar.swiftube"
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: hostBundleID)
             .filter { !$0.isTerminated }
-        if !running.isEmpty, !running.contains(where: { Self.isSameApp($0, as: hostApp) }) {
+        if !running.isEmpty, running.contains(where: { Self.isDifferentApp($0, from: hostApp) }) {
             configuration.createsNewApplicationInstance = true
         }
 
-        logger.info("Opening YouTube link in SwifTube: \(deepLink.absoluteString, privacy: .public)")
+        logger.info("Opening YouTube link in SwifTube: \(deepLink.absoluteString, privacy: .private)")
         let logger = self.logger
         let contextBox = ExtensionContextBox(context: context)
         NSWorkspace.shared.open([deepLink], withApplicationAt: hostApp, configuration: configuration) { _, error in
@@ -67,16 +67,18 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         return nil
     }
 
-    private static func isSameApp(_ running: NSRunningApplication, as appURL: URL) -> Bool {
+    private static func isDifferentApp(_ running: NSRunningApplication, from appURL: URL) -> Bool {
         guard let runningURL = running.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else {
             return false
         }
-        return runningURL.path == appURL.resolvingSymlinksInPath().standardizedFileURL.path
+        return runningURL.path != appURL.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     /// Only YouTube destinations are forwarded to the containing app.
     static func isYouTubeURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+        guard url.absoluteString.count <= 4096,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.user == nil, url.password == nil,
               let host = url.host?.lowercased() else { return false }
         return host == "youtu.be" || host == "youtube.com" || host.hasSuffix(".youtube.com")
     }

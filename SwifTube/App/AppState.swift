@@ -421,6 +421,7 @@ final class AppState {
         pendingMiniPlayerTheater = false
         pendingWatchInitialTheater = false
         watchTheaterActive = false
+        isWatchTheater = false
         isFullscreenPlayer = false
         saveSheetVideo = nil
         if isSignInPresented { dismissSignIn() }
@@ -448,6 +449,8 @@ final class AppState {
     }
 
     private func handleSessionExpired() {
+        player.cancelWatchHistoryReporting()
+        Task { await StreamResolver.shared.clearCache() }
         refreshID += 1
         showToast("Your YouTube sign-in expired. Sign in again to keep syncing.", style: .error)
     }
@@ -459,9 +462,10 @@ final class AppState {
         guard account.isSignedIn, !account.isImportingHistory else { return }
         let library = self.library
         let settings = self.settings.data
+        let identity = account.activeIdentity
         Task { [weak self] in
             await AccountManager.shared.syncEverything(into: library, settings: settings)
-            guard let self, self.account.isSignedIn else { return }
+            guard let self, self.account.isSignedIn, self.account.activeIdentity == identity else { return }
             self.refreshID += 1
             if announce, let summary = AccountManager.shared.lastSyncSummary, !summary.isEmpty {
                 self.showToast(summary, style: .success)
@@ -470,8 +474,12 @@ final class AppState {
     }
 
     func signOutAccount() {
+        player.cancelWatchHistoryReporting()
         account.signOut()
-        Task { await BrowserLoginSupport.clearWebsiteData() }
+        Task {
+            await StreamResolver.shared.clearCache()
+            await BrowserLoginSupport.clearWebsiteData()
+        }
         refreshID += 1
         showToast("Signed out of YouTube")
     }
@@ -493,15 +501,20 @@ final class AppState {
         }
         subscriptionChangesInFlight.insert(channelID)
         defer { subscriptionChangesInFlight.remove(channelID) }
-        let wasSubscribed = library.isSubscribed(channelID)
+        let previousSubscription = library.subscriptions.first { $0.channelID == channelID }
+        let wasSubscribed = previousSubscription != nil
         let nowSubscribed = library.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
         if account.isSignedIn {
             do {
                 try await account.subscribe(channelID: channelID, on: nowSubscribed, library: library)
             } catch {
-                // Keep the local list in step with the account.
+                // Keep the local list (and custom metadata) in step with the account.
                 if library.isSubscribed(channelID) == nowSubscribed {
-                    library.toggleSubscription(channelID: channelID, name: name, avatar: avatar)
+                    if let previousSubscription {
+                        library.restoreSubscription(previousSubscription)
+                    } else {
+                        library.removeSubscription(channelID: channelID)
+                    }
                 }
                 showToast("YouTube did not accept the subscription change: \(error.localizedDescription)", style: .error)
                 return SubscriptionChange(didChange: false, isSubscribed: wasSubscribed)
@@ -549,7 +562,7 @@ final class AppState {
             // immediately so it can't keep playing behind a slow/failed/empty
             // Shorts feed that never calls player.load.
             if !isMiniPlayerActive {
-                player.stop(keepPictureInPicture: player.isPiPActive)
+                player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             }
             pendingMiniPlayerTheater = false
             pendingWatchInitialTheater = false
@@ -558,8 +571,9 @@ final class AppState {
         } else if leavingWatch, player.canContinueInMiniPlayer, !landingOnWatch {
             // Turning back to a normal page shrinks the loaded video into the
             // floating mini player, like YouTube.
+            let alreadyMini = isMiniPlayerActive
             let canPresentMini: Bool
-            if isMiniPlayerActive {
+            if alreadyMini {
                 canPresentMini = true
             } else {
                 canPresentMini = playerPresentation.beginProgrammaticMinimize(trigger: .navigation)
@@ -568,32 +582,39 @@ final class AppState {
                 miniPlayerOriginTabID = activeTab?.id ?? activeTabID
                 pendingMiniPlayerTheater = wasWatchTheater
                 isMiniPlayerActive = true
-                NotificationCenter.default.post(name: .restoreDynamicTheaterWindow, object: nil)
-            } else {
+                if !alreadyMini {
+                    NotificationCenter.default.post(name: .restoreDynamicTheaterWindow, object: nil)
+                }
+            } else if player.isPiPPresentationActive {
                 // A PiP session took over before the mini player could be
-                // presented; keep the floating video or stop instead of
-                // stranding a stale mini-player flag.
-                player.stop(keepPictureInPicture: player.isPiPPresentationActive)
+                // presented; keep the floating video instead of stranding a
+                // stale mini-player flag.
+                player.stop(keepPictureInPicture: true)
+                pendingMiniPlayerTheater = false
+                pendingWatchInitialTheater = false
+                playerPresentation.leaveWatchWithoutMini()
+            } else {
+                player.stop(keepPictureInPicture: false)
                 pendingMiniPlayerTheater = false
                 pendingWatchInitialTheater = false
                 playerPresentation.leaveWatchWithoutMini()
             }
             isFullscreenPlayer = false
         } else if (leavingWatch || leavingShorts), !isMiniPlayerActive, !landingOnWatch, !landingOnShorts {
-            player.stop(keepPictureInPicture: player.isPiPActive)
+            player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             pendingMiniPlayerTheater = false
             pendingWatchInitialTheater = false
             isFullscreenPlayer = false
             playerPresentation.leaveWatchWithoutMini()
         } else if leavingShorts, landingOnWatch, !isMiniPlayerActive {
-            player.stop(keepPictureInPicture: player.isPiPActive)
+            player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             pendingMiniPlayerTheater = false
             pendingWatchInitialTheater = false
             isFullscreenPlayer = false
             playerPresentation.leaveForShorts()
         } else if leavingShorts {
             if !isMiniPlayerActive {
-                player.stop(keepPictureInPicture: player.isPiPActive)
+                player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             }
             if !isMiniPlayerActive, !landingOnWatch {
                 playerPresentation.leaveForShorts()
@@ -1082,6 +1103,8 @@ final class AppState {
         }
     }
 
+    @ObservationIgnored private var resolveSearchTask: Task<Void, Never>?
+
     /// Handles Enter in the top bar. A YouTube URL or video id opens directly,
     /// anything else becomes a search. Returns true if a navigation happened.
     @discardableResult
@@ -1089,21 +1112,27 @@ final class AppState {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         if let resolved = InnerTubeParser.parseYouTubeURL(text) {
+            resolveSearchTask?.cancel()
             openResolved(resolved)
             return true
         }
-        if text.lowercased().contains("youtu"), let url = URL(string: text), url.scheme?.hasPrefix("http") == true {
+        if Self.validatedYouTubeLink(text) != nil {
             let sourceTabID = activeTabID
-            Task {
+            resolveSearchTask?.cancel()
+            resolveSearchTask = Task { [weak self] in
+                guard let self else { return }
                 do {
-                    let resolved = try await client.resolveURL(text)
-                    openResolved(resolved, fromTabID: sourceTabID)
+                    let resolved = try await self.client.resolveURL(text)
+                    guard !Task.isCancelled else { return }
+                    self.openResolved(resolved, fromTabID: sourceTabID)
                 } catch {
-                    showToast(error.localizedDescription, style: .error)
+                    guard !Task.isCancelled else { return }
+                    self.showToast(error.localizedDescription, style: .error)
                 }
             }
             return true
         }
+        resolveSearchTask?.cancel()
         let query = text
         if settings.data.searchHistoryEnabled { library.addSearch(query) }
         push(.search(query: query))
@@ -1207,12 +1236,15 @@ final class AppState {
         default:
             break
         }
+        guard !host.isEmpty else { return }
+        let knownHosts: Set<String> = ["watch", "shorts", "live", "embed", "playlist", "channel", "c", "user"]
+        guard knownHosts.contains(host) || host.hasPrefix("@") else { return }
         var converted = URLComponents()
         converted.scheme = "https"
         converted.host = "www.youtube.com"
         let path = url.path == "/" ? "" : url.path
         converted.path = "/\(host)\(path)"
-        converted.query = url.query
+        converted.percentEncodedQuery = url.query
         if let youtubeURL = converted.url, let resolved = InnerTubeParser.parseYouTubeURL(youtubeURL.absoluteString) {
             openResolved(resolved)
         } else if let youtubeURL = converted.url {
@@ -1258,8 +1290,13 @@ final class AppState {
     }
 
     func copyLink(_ video: VideoItem, at time: Double? = nil) {
-        var string = "https://www.youtube.com/watch?v=\(video.id)"
-        if let time, time >= 1 { string += "&t=\(Int(time))s" }
+        var components = URLComponents(string: "https://www.youtube.com/watch")
+        var items = [URLQueryItem(name: "v", value: video.id)]
+        if let time, time.isFinite, time >= 1, time < Double(Int.max) {
+            items.append(URLQueryItem(name: "t", value: "\(Int(time))s"))
+        }
+        components?.queryItems = items
+        let string = components?.url?.absoluteString ?? "https://www.youtube.com/watch?v=\(video.id)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
         showToast("Link copied", style: .success)
@@ -1334,17 +1371,33 @@ final class AppState {
         return nil
     }
 
+    private func openAdjacentVideo(videoID: String, playlistID: String?) {
+        if isMiniPlayerActive,
+           let originID = miniPlayerOriginTabID,
+           let originIndex = tabs.firstIndex(where: { $0.id == originID }) {
+            let nextRoute: Route = .watch(videoID: videoID, playlistID: playlistID)
+            if tabs[originIndex].route.isWatchRoute {
+                tabs[originIndex].replaceTop(nextRoute)
+            } else {
+                tabs[originIndex].push(nextRoute)
+            }
+            player.load(videoID: videoID, playlistID: playlistID, mode: .watch)
+        } else {
+            push(.watch(videoID: videoID, playlistID: playlistID))
+        }
+    }
+
     func playNext() {
         guard let (next, playlistID) = adjacentVideo(offset: 1) else {
             showToast("Nothing queued up next")
             return
         }
-        push(.watch(videoID: next.id, playlistID: playlistID))
+        openAdjacentVideo(videoID: next.id, playlistID: playlistID)
     }
 
     func playPrevious() {
         guard let (previous, playlistID) = adjacentVideo(offset: -1) else { return }
-        push(.watch(videoID: previous.id, playlistID: playlistID))
+        openAdjacentVideo(videoID: previous.id, playlistID: playlistID)
     }
 
     private func advanceAfterEnd() {
@@ -1352,7 +1405,7 @@ final class AppState {
               route.isWatchRoute || isMiniPlayerActive else { return }
         guard let (next, playlistID) = adjacentVideo(offset: 1) else { return }
         showToast("Up next: \(next.title)")
-        push(.watch(videoID: next.id, playlistID: playlistID))
+        openAdjacentVideo(videoID: next.id, playlistID: playlistID)
     }
 }
 

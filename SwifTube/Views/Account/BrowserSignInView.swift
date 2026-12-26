@@ -100,11 +100,34 @@ struct BrowserLoginWebView: NSViewRepresentable {
         context.coordinator.parent = self
     }
 
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.stopLoading()
+        nsView.navigationDelegate = nil
+        nsView.uiDelegate = nil
+        if coordinator.parent.model.webView === nsView {
+            coordinator.parent.model.webView = nil
+        }
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: BrowserLoginWebView
 
         init(_ parent: BrowserLoginWebView) {
             self.parent = parent
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "https" || scheme == "http" || scheme == "about" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -125,7 +148,10 @@ struct BrowserLoginWebView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            if navigationAction.targetFrame == nil,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
                 webView.load(URLRequest(url: url))
             }
             return nil
@@ -218,7 +244,7 @@ struct BrowserLoginPanel: View {
                     model: model,
                     onNavigationFinished: { url in
                         guard let host = url?.host?.lowercased(),
-                              host.hasSuffix("youtube.com") else { return }
+                              host == "youtube.com" || host.hasSuffix(".youtube.com") else { return }
                         Task { await checkCookies(auto: true) }
                     },
                     onNavigationFailed: { message in

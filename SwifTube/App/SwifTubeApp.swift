@@ -63,19 +63,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in names {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let box = MainQueueNotificationBox(note: note)
+                let isMainMenu = MainActor.assumeIsolated {
+                    (box.note.object as? NSMenu) === NSApp.mainMenu
+                }
+                guard isMainMenu else { return }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.handleMainMenuChange(box.note)
+                        self?.scheduleMenuBarRefresh()
                     }
                 }
             }
             menuObservers.append(token)
         }
-    }
-
-    private func handleMainMenuChange(_ note: Notification) {
-        guard let menu = note.object as? NSMenu, menu === NSApp.mainMenu else { return }
-        scheduleMenuBarRefresh()
     }
 
     private func scheduleMenuBarRefresh() {
@@ -748,6 +747,13 @@ struct WindowConfigurator: NSViewRepresentable {
 
         func update(title: String, isDark: Bool, topBarHeight: CGFloat, showsTitleBarControls: Bool,
                     showsTrafficLightBackdrop: Bool, blackWindowBacking: Bool) {
+            let changed = self.title != title
+                || self.isDark != isDark
+                || abs(self.topBarHeight - topBarHeight) > 0.5
+                || self.showsTitleBarControls != showsTitleBarControls
+                || self.showsTrafficLightBackdrop != showsTrafficLightBackdrop
+                || self.blackWindowBacking != blackWindowBacking
+            guard changed else { return }
             self.title = title
             self.isDark = isDark
             self.topBarHeight = topBarHeight
@@ -831,6 +837,21 @@ struct WindowConfigurator: NSViewRepresentable {
             }
         }
 
+        private var chromeReassertScheduled = false
+
+        private func scheduleChromeReassert() {
+            guard !chromeReassertScheduled else { return }
+            chromeReassertScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.chromeReassertScheduled = false
+                    self.positionTitlebarControls()
+                    self.reassertChromeVisibility()
+                }
+            }
+        }
+
         private func observeWindowLayout() {
             let center = NotificationCenter.default
             layoutObservers.forEach(center.removeObserver)
@@ -848,10 +869,7 @@ struct WindowConfigurator: NSViewRepresentable {
                     MainActor.assumeIsolated {
                         self?.positionTitlebarControls()
                         self?.reassertChromeVisibility()
-                        DispatchQueue.main.async { [weak self] in
-                            self?.positionTitlebarControls()
-                            self?.reassertChromeVisibility()
-                        }
+                        self?.scheduleChromeReassert()
                         if name == NSWindow.didExitFullScreenNotification || name == NSWindow.didEnterFullScreenNotification {
                             // AppKit finishes moving the titlebar controls between
                             // windows slightly after the transition notification;
@@ -1086,7 +1104,12 @@ struct TopAreaHoverMonitor: NSViewRepresentable {
         }
 
         deinit {
-            MainActor.assumeIsolated { mouseObservation.detach() }
+            let observation = mouseObservation
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { observation.detach() }
+            } else {
+                Task { @MainActor in observation.detach() }
+            }
         }
 
         override func updateTrackingAreas() {

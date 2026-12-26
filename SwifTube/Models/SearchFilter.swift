@@ -232,7 +232,9 @@ enum Regex {
         let ns = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
               group < match.numberOfRanges else { return nil }
-        return ns.substring(with: match.range(at: group))
+        let range = match.range(at: group)
+        guard range.location != NSNotFound else { return nil }
+        return ns.substring(with: range)
     }
 
     static func allMatches(_ pattern: String, in text: String, group: Int = 1) -> [String] {
@@ -240,7 +242,9 @@ enum Regex {
         let ns = text as NSString
         return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { match in
             guard group < match.numberOfRanges else { return nil }
-            return ns.substring(with: match.range(at: group))
+            let range = match.range(at: group)
+            guard range.location != NSNotFound else { return nil }
+            return ns.substring(with: range)
         }
     }
 }

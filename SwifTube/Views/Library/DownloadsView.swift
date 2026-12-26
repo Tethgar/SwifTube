@@ -365,8 +365,11 @@ struct CompletedDownloadRow: View {
             .help("Reveal in Finder")
 
             Button {
-                app.downloads.delete(record)
-                app.showToast("Moved to Trash", style: .success)
+                if app.downloads.delete(record) {
+                    app.showToast("Moved to Trash", style: .success)
+                } else {
+                    app.showToast("Could not move file to Trash", style: .error)
+                }
             } label: {
                 Image(systemName: "trash").font(.system(size: 12.5, weight: .semibold))
             }
@@ -382,8 +385,11 @@ struct CompletedDownloadRow: View {
             Button("Reveal in Finder") { app.downloads.revealInFinder(record) }
             Divider()
             Button("Move to Trash", role: .destructive) {
-                app.downloads.delete(record)
-                app.showToast("Moved to Trash", style: .success)
+                if app.downloads.delete(record) {
+                    app.showToast("Moved to Trash", style: .success)
+                } else {
+                    app.showToast("Could not move file to Trash", style: .error)
+                }
             }
         }
     }

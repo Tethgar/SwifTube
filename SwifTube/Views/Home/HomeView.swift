@@ -488,18 +488,19 @@ struct HomeView: View {
             errorMessage = nil
             continuation = nil
         }
+        let generation = paginationGeneration
 
         // Official feed-filter chips load their topic feed via continuation.
         if let chip, let token = chip.token, !token.isEmpty {
             do {
                 let page = try await fetchContinuation(token, useAccount: usesAccount(for: chip))
-                guard !Task.isCancelled, selectedChip == chipIndex, activeChip?.token == token else { return }
+                guard !Task.isCancelled, generation == paginationGeneration, selectedChip == chipIndex, activeChip?.token == token else { return }
                 items = page.items
                 continuation = page.continuation
                 if page.items.isEmpty { errorMessage = "YouTube did not return any videos for this topic." }
                 finishLoading()
             } catch {
-                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                guard !Task.isCancelled, generation == paginationGeneration, selectedChip == chipIndex else { return }
                 items = []
                 continuation = nil
                 errorMessage = error.localizedDescription
@@ -513,7 +514,7 @@ struct HomeView: View {
                 let identity = app.account.accountKey
                 do {
                     let page = try await app.account.homeFeed()
-                    guard !Task.isCancelled, selectedChip == chipIndex, app.account.accountKey == identity else { return }
+                    guard !Task.isCancelled, generation == paginationGeneration, selectedChip == chipIndex, app.account.accountKey == identity else { return }
                     items = page.items
                     continuation = page.continuation
                     if !page.chips.isEmpty {
@@ -521,7 +522,7 @@ struct HomeView: View {
                     }
                     if page.items.isEmpty { errorMessage = "YouTube did not return any Home videos." }
                 } catch {
-                    guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                    guard !Task.isCancelled, generation == paginationGeneration, selectedChip == chipIndex, app.account.accountKey == identity else { return }
                     items = []
                     continuation = nil
                     errorMessage = error.localizedDescription
@@ -532,7 +533,7 @@ struct HomeView: View {
             let subscriptions = app.library.subscriptions
             if !subscriptions.isEmpty {
                 let videos = await SubscriptionFeedService.fetch(subscriptions: subscriptions)
-                guard !Task.isCancelled, selectedChip == chipIndex else { return }
+                guard !Task.isCancelled, generation == paginationGeneration, selectedChip == chipIndex else { return }
                 items = videos.map { .video($0) }
                 if videos.isEmpty { errorMessage = "Could not refresh your subscriptions. Check your connection and try again." }
                 finishLoading()
@@ -702,7 +703,9 @@ struct ExploreFeedView: View {
 
     private func load(reset: Bool) async {
         if reset {
+            items = []
             loading = true
+            loadingMore = false
             failedLoadMoreToken = nil
             errorMessage = nil
             continuation = nil
@@ -722,10 +725,14 @@ struct ExploreFeedView: View {
     private func loadMore(token: String) async {
         guard !loadingMore, continuation == token else { return }
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            if continuation == token || Task.isCancelled {
+                loadingMore = false
+            }
+        }
         do {
             let page = try await InnerTubeClient.shared.browseContinue(token)
-            guard continuation == token else { return }
+            guard !Task.isCancelled, continuation == token else { return }
             let existing = Set(items.compactMap(\.video?.id))
             items.append(contentsOf: page.items.filter { item in
                 guard let video = item.video else { return true }

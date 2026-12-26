@@ -602,10 +602,11 @@ enum InnerTubeParser {
             for parts in header.findAll("metadataParts") {
                 for part in parts.arrayValue ?? [] {
                     guard let text = part.pointer("/text/content")?.stringValue else { continue }
-                    if text.lowercased().contains("video") { info.videoCountText = text }
                     if let browse = part.find("browseEndpoint")?["browseId"]?.stringValue, browse.hasPrefix("UC") {
                         info.channelID = browse
-                        info.channelName = text.replacingOccurrences(of: "by ", with: "")
+                        info.channelName = text.hasPrefix("by ") ? String(text.dropFirst(3)) : text
+                    } else if text.lowercased().contains("video") {
+                        info.videoCountText = text
                     }
                 }
             }
@@ -868,8 +869,9 @@ enum InnerTubeParser {
                 page.comments.append(comment)
             }
 
-            if let continuation = item["continuationItemRenderer"] {
-                page.continuation = continuationToken(continuation)
+            if let continuation = item["continuationItemRenderer"],
+               let token = continuationToken(continuation), !token.isEmpty {
+                page.continuation = token
             }
         }
         return page
@@ -887,21 +889,17 @@ enum InnerTubeParser {
     /// Fast local parse of common YouTube URL shapes before falling back to resolve_url.
     static func parseYouTubeURL(_ input: String) -> ResolvedURL? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.lowercased().contains("youtu") else { return nil }
-
-        func queryParam(_ name: String) -> String? {
-            guard let query = text.split(separator: "?", maxSplits: 1).dropFirst().first else { return nil }
-            for pair in query.split(separator: "&") {
-                let parts = pair.split(separator: "=", maxSplits: 1)
-                guard parts.count == 2, parts[0] == name else { continue }
-                return String(parts[1].split(separator: "#", maxSplits: 1).first ?? "")
-            }
+        guard !text.isEmpty else { return nil }
+        let candidate = text.contains("://") ? text : "https://\(text)"
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(),
+              host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be" else {
             return nil
         }
-        func firstID(after marker: String) -> String? {
-            guard let range = text.range(of: marker) else { return nil }
-            let id = String(text[range.upperBound...].prefix(11))
-            return JSONHelpers.isVideoID(id) ? id : nil
+
+        func queryParam(_ name: String) -> String? {
+            components.queryItems?.first(where: { $0.name == name })?.value
         }
 
         func resolvedVideo(_ id: String) -> ResolvedURL {
@@ -911,14 +909,23 @@ enum InnerTubeParser {
             return .video(id)
         }
 
-        if let id = firstID(after: "youtu.be/") { return resolvedVideo(id) }
-        for marker in ["/shorts/", "/live/", "/embed/"] {
-            if let id = firstID(after: marker) { return .video(id) }
+        let path = components.path
+        if host == "youtu.be" {
+            let segment = path.drop(while: { $0 == "/" }).prefix { $0 != "/" }
+            let id = String(segment)
+            if id.count == 11, JSONHelpers.isVideoID(id) { return resolvedVideo(id) }
+            return nil
         }
-        if let v = queryParam("v"), JSONHelpers.isVideoID(v) { return resolvedVideo(v) }
+        for marker in ["/shorts/", "/live/", "/embed/"] {
+            if let range = path.range(of: marker) {
+                let id = String(path[range.upperBound...].prefix { $0 != "/" })
+                if id.count == 11, JSONHelpers.isVideoID(id) { return .video(id) }
+            }
+        }
+        if let v = queryParam("v"), v.count == 11, JSONHelpers.isVideoID(v) { return resolvedVideo(v) }
         if let list = queryParam("list"), JSONHelpers.isBrowseID(list) { return .playlist(list) }
-        if let range = text.range(of: "/channel/") {
-            let id = String(text[range.upperBound...].prefix { $0 != "/" && $0 != "?" && $0 != "#" })
+        if let range = path.range(of: "/channel/") {
+            let id = String(path[range.upperBound...].prefix { $0 != "/" })
             if id.hasPrefix("UC"), JSONHelpers.isBrowseID(id) { return .channel(id) }
         }
         return nil

@@ -1,6 +1,10 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Observation
+import OSLog
+
+private let accountLogger = Logger(subsystem: "com.swiftube.app", category: "AccountManager")
 
 /// Credentials for a playback request, snapshotted from the active account.
 enum PlaybackAuth: Sendable {
@@ -20,34 +24,45 @@ protocol AccountCredentialStore {
 /// Application Support. Kept out of the Keychain so launching the app never
 /// triggers a Keychain access prompt.
 final class FileCredentialStore: AccountCredentialStore {
-    private let url: URL
+    private let url: URL?
 
     init(url: URL? = nil) {
         if let url {
             self.url = url
-        } else {
-            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             self.url = support.appendingPathComponent("SwifTube", isDirectory: true)
                 .appendingPathComponent("account.json")
+        } else {
+            accountLogger.error("Application Support directory unavailable; refusing to persist credentials in temp storage.")
+            self.url = nil
         }
     }
 
     func load() -> Data? {
-        try? Data(contentsOf: url)
+        guard let url else { return nil }
+        return try? Data(contentsOf: url)
     }
 
     func save(_ data: Data) {
+        guard let url else { return }
         let directory = url.deletingLastPathComponent()
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: directory.path) {
-            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                             attributes: [.posixPermissions: 0o700])
+            do {
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+            } catch {
+                accountLogger.error("Failed to create account directory: \(error.localizedDescription, privacy: .public)")
+                return
+            }
         }
         try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let temp = directory.appendingPathComponent(".account-\(UUID().uuidString).tmp")
         guard fileManager.createFile(atPath: temp.path, contents: nil,
-                                     attributes: [.posixPermissions: 0o600]) else { return }
+                                     attributes: [.posixPermissions: 0o600]) else {
+            accountLogger.error("Failed to create temporary credential file")
+            return
+        }
         do {
             let handle = try FileHandle(forWritingTo: temp)
             do {
@@ -66,12 +81,18 @@ final class FileCredentialStore: AccountCredentialStore {
         } catch {
             // A failed write leaves the previous session untouched; the next
             // sign-in attempt will try again.
+            accountLogger.error("Failed to save credentials: \(error.localizedDescription, privacy: .public)")
             try? fileManager.removeItem(at: temp)
         }
     }
 
     func clear() {
-        try? FileManager.default.removeItem(at: url)
+        guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            accountLogger.error("Failed to clear credentials: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }
 
@@ -155,30 +176,41 @@ final class AccountManager {
 
     init(credentials: AccountCredentialStore = FileCredentialStore()) {
         self.credentials = credentials
-        let oauth = URLSessionConfiguration.default
+        let oauth = URLSessionConfiguration.ephemeral
         oauth.timeoutIntervalForRequest = 20
         oauth.timeoutIntervalForResource = 40
+        oauth.urlCache = nil
+        oauth.httpCookieStorage = nil
         oauth.httpCookieAcceptPolicy = .never
         oauth.httpShouldSetCookies = false
         oauthSession = URLSession(configuration: oauth)
-        let network = URLSessionConfiguration.default
+        let network = URLSessionConfiguration.ephemeral
         network.timeoutIntervalForRequest = 20
         network.timeoutIntervalForResource = 40
+        network.urlCache = nil
+        network.httpCookieStorage = nil
         network.httpCookieAcceptPolicy = .never
         network.httpShouldSetCookies = false
         networkSession = URLSession(configuration: network)
         loadPersisted()
     }
 
+    @ObservationIgnored private var tokenRefreshTask: (refreshToken: String, task: Task<String?, Never>)?
+
     var isSignedIn: Bool { account != nil }
     var accountKey: String? { AccountParsing.accountKey(for: account) }
 
-    /// Identity of the credential behind the active account, used by
-    /// background work to drop results if the account changed in the meantime.
+    /// Non-reversible identity of the credential behind the active account, used
+    /// by background work to drop results if the account changed in the meantime.
     var activeIdentity: String? {
         switch activeStored {
-        case .tv(let stored): return stored.refreshToken
-        case .browser(let browser): return AccountParsing.browserIdentity(browser)
+        case .tv(let stored):
+            let hash = SHA256.hash(data: Data(stored.refreshToken.utf8)).map { String(format: "%02x", $0) }.joined()
+            return "tv:\(hash)"
+        case .browser(let browser):
+            let raw = AccountParsing.browserIdentity(browser)
+            let hash = SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+            return "browser:\(hash)"
         case nil: return nil
         }
     }
@@ -210,10 +242,11 @@ final class AccountManager {
 
     private func persist() {
         let state = PersistedState(active: activeStored, saved: savedStored)
-        if let data = try? JSONEncoder().encode(state) {
+        do {
+            let data = try JSONEncoder().encode(state)
             credentials.save(data)
-        } else {
-            credentials.clear()
+        } catch {
+            accountLogger.error("Failed to encode account state: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -465,9 +498,20 @@ final class AccountManager {
 
     /// Signs every account out of this device, like youtube.com's "Sign out".
     func signOut() {
+        signInAttempt &+= 1
+        signInTask?.cancel()
+        signInTask = nil
+        accountPlaylistsTask?.cancel()
+        accountPlaylistsTask = nil
+        accountPlaylistsTaskIdentity = nil
+        tokenRefreshTask?.task.cancel()
+        tokenRefreshTask = nil
+        webClientVersionCache = nil
+        webSignatureTimestampCache = nil
+        lastSyncSummary = nil
         activeStored = nil
         savedStored = []
-        persist()
+        credentials.clear()
         publish()
     }
 
@@ -501,7 +545,20 @@ final class AccountManager {
         guard let current = activeTVAccount else { return nil }
         let now = Int(Date().timeIntervalSince1970)
         if current.expiresAt > now, !current.accessToken.isEmpty { return current.accessToken }
-        return await refreshAccessToken(for: current)
+        if let inflight = tokenRefreshTask, inflight.refreshToken == current.refreshToken {
+            return await inflight.task.value
+        }
+        let refreshToken = current.refreshToken
+        let task = Task { @MainActor [weak self] () -> String? in
+            guard let self else { return nil }
+            let result = await self.refreshAccessToken(for: current)
+            if self.tokenRefreshTask?.refreshToken == refreshToken {
+                self.tokenRefreshTask = nil
+            }
+            return result
+        }
+        tokenRefreshTask = (refreshToken, task)
+        return await task.value
     }
 
     private func refreshAccessToken(for session: StoredAccount) async -> String? {
@@ -513,9 +570,10 @@ final class AccountManager {
         ]) else { return nil }
         if let token = value["access_token"]?.stringValue, !token.isEmpty {
             guard var active = activeTVAccount, active.refreshToken == session.refreshToken else { return nil }
-            let expiresIn = value["expires_in"]?.intValue ?? 3600
+            let expiresIn = max(1, value["expires_in"]?.intValue ?? 3600)
+            let leeway = expiresIn > 60 ? expiresIn - 60 : max(1, expiresIn / 2)
             active.accessToken = token
-            active.expiresAt = Int(Date().timeIntervalSince1970) + expiresIn - 60
+            active.expiresAt = Int(Date().timeIntervalSince1970) + leeway
             activeStored = .tv(active)
             persist()
             return token
@@ -547,7 +605,7 @@ final class AccountManager {
             "X-YouTube-Client-Version": AccountParsing.tvVersion,
             "Origin": "https://www.youtube.com",
         ]
-        return try await client.post(endpoint: endpoint, payload: payload, headers: headers)
+        return try await client.post(endpoint: endpoint, payload: payload, headers: headers, session: networkSession)
     }
 
     /// Builds the TV request payload outside the caller's isolation domain, so
@@ -725,23 +783,39 @@ final class AccountManager {
 
     private func syncSearchHistory(into library: LibraryStore, identity: String) async -> Int {
         guard isSignedIn, activeIdentity == identity, let credential = activeStored else { return 0 }
-        let hl = client.language.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? client.language
+        let hl = client.language
         var request: URLRequest
         switch credential {
         case .tv:
             guard let token = await accessToken() else { return 0 }
-            guard let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube-lr&ds=yt&xhr=t&q=&hl=\(hl)") else { return 0 }
+            var components = URLComponents(string: "https://suggestqueries-clients6.youtube.com/complete/search")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: "youtube-lr"),
+                URLQueryItem(name: "ds", value: "yt"),
+                URLQueryItem(name: "xhr", value: "t"),
+                URLQueryItem(name: "q", value: ""),
+                URLQueryItem(name: "hl", value: hl),
+            ]
+            guard let url = components?.url else { return 0 }
             request = URLRequest(url: url)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(AccountParsing.tvUserAgent, forHTTPHeaderField: "User-Agent")
         case .browser(let browser):
-            guard let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&xhr=t&q=&hl=\(hl)") else { return 0 }
+            var components = URLComponents(string: "https://suggestqueries-clients6.youtube.com/complete/search")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: "youtube"),
+                URLQueryItem(name: "ds", value: "yt"),
+                URLQueryItem(name: "xhr", value: "t"),
+                URLQueryItem(name: "q", value: ""),
+                URLQueryItem(name: "hl", value: hl),
+            ]
+            guard let url = components?.url else { return 0 }
             request = URLRequest(url: url)
             request.setValue(AccountParsing.cookieHeader(browser.cookies), forHTTPHeaderField: "Cookie")
             request.setValue(InnerTubeClient.browserUA, forHTTPHeaderField: "User-Agent")
         }
         guard activeIdentity == identity else { return 0 }
-        guard let (data, response) = try? await networkSession.data(for: request),
+        guard let (data, response) = try? await networkSession.data(for: request, delegate: WatchHistoryRedirectBlocker()),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
               let text = String(data: data, encoding: .utf8) else { return 0 }
         guard activeIdentity == identity else { return 0 }
@@ -944,13 +1018,15 @@ final class AccountManager {
 
         var embedHTML: String?
         if !versionFresh || !signatureFresh {
-            let encodedID = videoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? videoID
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "/;:")
+            let encodedID = videoID.addingPercentEncoding(withAllowedCharacters: allowed) ?? videoID
             if let url = URL(string: "https://www.youtube.com/embed/\(encodedID)") {
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 10
                 request.setValue(InnerTubeClient.browserUA, forHTTPHeaderField: "User-Agent")
                 request.setValue(AccountParsing.cookieHeader(cookies), forHTTPHeaderField: "Cookie")
-                if let (data, response) = try? await networkSession.data(for: request),
+                if let (data, response) = try? await networkSession.data(for: request, delegate: WatchHistoryRedirectBlocker()),
                    let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
                     embedHTML = String(data: data, encoding: .utf8)
                 }
@@ -964,7 +1040,6 @@ final class AccountManager {
            let scriptURL = AccountParsing.parseWebPlayerScriptURL(html) {
             let headers = [
                 "User-Agent": InnerTubeClient.browserUA,
-                "Cookie": AccountParsing.cookieHeader(cookies),
             ]
             if let js = try? await client.getText(scriptURL, headers: headers, session: networkSession),
                let live = AccountParsing.parseSignatureTimestamp(js) {
@@ -981,18 +1056,23 @@ final class AccountManager {
     /// Cookie header only, not SAPISIDHASH authorization). Best-effort with one
     /// retry on 5xx/network failure and redirects disabled so cookies can never
     /// follow a redirect off YouTube.
-    func sendWatchHistoryPing(url: URL, videoID: String, auth: PlaybackAuth) async -> Bool {
+    func sendWatchHistoryPing(url: URL, videoID: String, auth: PlaybackAuth,
+                              expectedIdentity: String? = nil) async -> Bool {
         guard isSignedIn,
+              expectedIdentity == nil || activeIdentity == expectedIdentity,
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               host == "youtube.com" || host.hasSuffix(".youtube.com") else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-        request.setValue("https://www.youtube.com/watch?v=\(videoID)", forHTTPHeaderField: "Referer")
+        var refererComponents = URLComponents(string: "https://www.youtube.com/watch")
+        refererComponents?.queryItems = [URLQueryItem(name: "v", value: videoID)]
+        request.setValue(refererComponents?.url?.absoluteString ?? "https://www.youtube.com", forHTTPHeaderField: "Referer")
         switch auth {
         case .tv:
             guard let token = await accessToken() else { return false }
+            guard expectedIdentity == nil || activeIdentity == expectedIdentity else { return false }
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(AccountParsing.tvPlaybackUserAgent, forHTTPHeaderField: "User-Agent")
         case .browser(let cookies):

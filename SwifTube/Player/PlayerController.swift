@@ -317,9 +317,10 @@ final class PlayerController {
         }
 
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            let status = player.timeControlStatus
+            let observedItem = player.currentItem
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.player.currentItem === observedItem else { return }
+                let status = self.player.timeControlStatus
                 self.isPlaying = status == .playing
                 self.isBuffering = status == .waitingToPlayAtSpecifiedRate || self.recoveryPhase != .idle
                 if status == .playing {
@@ -437,7 +438,11 @@ final class PlayerController {
         // Save where the previous video stopped before resetting the player state.
         if let previousID = self.videoID, previousID != videoID {
             persistProgress(force: true)
-            watchReporter.stop(videoID: previousID, position: currentTime)
+            if settings.data.historyEnabled {
+                watchReporter.stop(videoID: previousID, position: currentTime)
+            } else {
+                watchReporter.cancel()
+            }
         }
         loadToken += 1
         let token = loadToken
@@ -469,7 +474,9 @@ final class PlayerController {
         player.replaceCurrentItem(with: nil)
         itemStatusObservation = nil
         isPlayerUIDetached = false
+        refreshPiPState()
         stopPiP()
+        if !isPiPRunning { releasePiPAnchorWindow() }
 
         self.videoID = videoID
         self.playlistID = playlistID
@@ -486,8 +493,7 @@ final class PlayerController {
         speed = min(2.5, max(0.25, settings.data.defaultSpeed))
         volume = min(1, max(0, settings.data.volume))
         player.volume = Float(volume)
-        player.isMuted = false
-        isMuted = false
+        player.isMuted = isMuted
         isLooping = mode == .short
         selectedVariantID = nil
         isHDRPlaybackActive = false
@@ -685,8 +691,8 @@ final class PlayerController {
         guard item === player.currentItem else { return }
         if let target = pendingSeek {
             pendingSeek = nil
-            let upper = duration > 0 ? duration : target
-            let clamped = min(max(0, target), upper)
+            let safeTarget = target.isFinite ? target : 0
+            let clamped = duration > 0 ? min(max(0, safeTarget), duration) : max(0, safeTarget)
             currentTime = clamped
             readySeekGeneration &+= 1
             let generation = readySeekGeneration
@@ -699,6 +705,7 @@ final class PlayerController {
                           self.readySeekGeneration == generation,
                           item === self.player.currentItem else { return }
                     self.isApplyingPendingSeek = false
+                    self.refreshCaption(at: clamped)
                     let shouldPlay = self.pendingAutoplayAfterSeek
                     self.pendingAutoplayAfterSeek = false
                     if shouldPlay {
@@ -909,8 +916,8 @@ final class PlayerController {
 
     func seek(to target: Double, playAfter: Bool? = nil) {
         guard let item = player.currentItem else { return }
-        let upper = duration > 0 ? duration : target
-        let clamped = min(max(0, target), upper)
+        let safeTarget = target.isFinite ? target : 0
+        let clamped = duration > 0 ? min(max(0, safeTarget), duration) : max(0, safeTarget)
         activeSkipToast = nil
         let shouldPlay = playAfter
             ?? (playbackIntent || isPlaying
@@ -955,6 +962,7 @@ final class PlayerController {
                       self.readySeekGeneration == generation,
                       self.player.currentItem != nil else { return }
                 self.isApplyingPendingSeek = false
+                self.refreshCaption(at: clamped)
                 let playAfter = self.pendingAutoplayAfterSeek
                 self.pendingAutoplayAfterSeek = false
                 if playAfter {
@@ -1130,9 +1138,10 @@ final class PlayerController {
                 self.captionCues = cues
                 self.captionCursor = 0
                 self.captionLoading = false
+                self.refreshCaption(at: self.currentTime)
                 if cues.isEmpty { self.onToast?("This caption track is empty") }
             } catch {
-                guard !Task.isCancelled, self.loadToken == token else { return }
+                guard !Task.isCancelled, self.loadToken == token, self.selectedCaptionID == track.id else { return }
                 self.captionLoading = false
                 self.currentCaption = ""
                 self.onToast?("Captions could not be loaded")
@@ -1223,19 +1232,27 @@ final class PlayerController {
         let time = max(0, seconds)
         if abs(time - currentTime) > 0.0001 { currentTime = time }
         updateDurationFromItem()
-        if let item = player.currentItem, let range = item.loadedTimeRanges.last {
-            let end = CMTimeRangeGetEnd(range.timeRangeValue).seconds
-            if end.isFinite {
-                let loaded = max(0, end)
+        if let item = player.currentItem {
+            var bestEnd: Double?
+            for value in item.loadedTimeRanges {
+                let range = value.timeRangeValue
+                let start = range.start.seconds
+                let end = CMTimeRangeGetEnd(range).seconds
+                guard start.isFinite, end.isFinite else { continue }
+                if start <= time + 0.5 && end >= time - 0.5 {
+                    bestEnd = bestEnd.map { max($0, end) } ?? end
+                }
+            }
+            if bestEnd == nil, let lastRange = item.loadedTimeRanges.last?.timeRangeValue {
+                let end = CMTimeRangeGetEnd(lastRange).seconds
+                if end.isFinite { bestEnd = end }
+            }
+            if let bestEnd {
+                let loaded = max(0, bestEnd)
                 if abs(loaded - loadedTime) > 0.01 { loadedTime = loaded }
             }
         }
-        if captionsEnabled, !captionCues.isEmpty {
-            let caption = captionText(at: seconds + 0.05)
-            if caption != currentCaption { currentCaption = caption }
-        } else if !currentCaption.isEmpty {
-            currentCaption = ""
-        }
+        refreshCaption(at: seconds)
         if isPlaying {
             evaluateSponsorBlock(at: seconds)
             persistProgress(force: false)
@@ -1245,6 +1262,15 @@ final class PlayerController {
             if settings.data.historyEnabled, let id = videoID {
                 watchReporter.progress(videoID: id, position: seconds, playing: true, force: false)
             }
+        }
+    }
+
+    private func refreshCaption(at seconds: Double) {
+        if captionsEnabled, !captionCues.isEmpty {
+            let caption = captionText(at: seconds + 0.05)
+            if caption != currentCaption { currentCaption = caption }
+        } else if !currentCaption.isEmpty {
+            currentCaption = ""
         }
     }
 
@@ -1273,7 +1299,15 @@ final class PlayerController {
             }
         }
         let cue = cues[captionCursor]
-        return cue.contains(time) ? cue.text : ""
+        if cue.contains(time) { return cue.text }
+        // Handle overlapping cues where an earlier cue extends past a shorter later cue.
+        var back = captionCursor - 1
+        let lowerBound = max(0, captionCursor - 16)
+        while back >= lowerBound {
+            if cues[back].contains(time) { return cues[back].text }
+            back -= 1
+        }
+        return ""
     }
 
     private func updateDurationFromItem() {
@@ -1292,7 +1326,7 @@ final class PlayerController {
         playbackIntent = false
         currentTime = duration
         persistProgress(force: true)
-        if isLooping || mode == .short {
+        if isLooping {
             seek(to: 0, playAfter: true)
         } else {
             endCounter += 1
@@ -1352,7 +1386,13 @@ final class PlayerController {
             return
         }
         guard item.status == .readyToPlay, pendingSeek == nil,
-              !isApplyingPendingSeek, !pendingAutoplayAfterSeek else {
+              !isApplyingPendingSeek, !pendingAutoplayAfterSeek, !isLive else {
+            stallDetector.reset()
+            return
+        }
+        // Treat active buffering with healthy forward buffer as non-stalled.
+        if player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+           item.isPlaybackLikelyToKeepUp {
             stallDetector.reset()
             return
         }
@@ -1589,6 +1629,7 @@ final class PlayerController {
                 } else {
                     // Nothing to stop: don't leave a stale stop marker behind.
                     self.piPStopsRequested.remove(id)
+                    self.releasePiPAnchorWindow()
                 }
                 return
             }
@@ -1624,18 +1665,13 @@ final class PlayerController {
             }
         }
         delegate.onRestoreUserInterface = { [weak self] in
-            guard let self else { return }
-            // The PiP window's "back to window" control: bring SwifTube and
-            // its player window to the front (the window may be on another
-            // desktop Space or behind other apps) and show the player page
-            // again if the user navigated away while floating. Clear
-            // detachment first so the resulting didStop keeps playback alive;
-            // if no window could be restored, treat playback as detached so
-            // the PiP stop ends it instead of stranding audio.
+            guard let self else { return false }
             self.isPlayerUIDetached = false
-            if self.onRequestRestorePlayerUI?() == false {
+            let restored = self.onRequestRestorePlayerUI?() ?? true
+            if !restored {
                 self.isPlayerUIDetached = true
             }
+            return restored
         }
         return delegate
     }
@@ -1653,6 +1689,10 @@ final class PlayerController {
         controller.delegate = pipDelegate
     }
 
+    func cancelWatchHistoryReporting() {
+        watchReporter.cancel()
+    }
+
     func togglePictureInPicture() {
         guard AVPictureInPictureController.isPictureInPictureSupported(), let pipController else {
             onToast?("Picture in Picture is not available right now")
@@ -1662,6 +1702,10 @@ final class PlayerController {
         if isPiPRunning {
             stopPiP()
         } else {
+            guard phase == .ready, player.currentItem != nil, pipController.isPictureInPicturePossible else {
+                onToast?("Picture in Picture is not available right now")
+                return
+            }
             isPiPStartPending = true
             pipStartRequestedAt = Date()
             pipStartedAutomatically = false
@@ -1977,6 +2021,7 @@ final class PlayerController {
         stallWatchTask?.cancel()
         stallWatchTask = nil
         stop()
+        releasePiPAnchorWindow()
         displaySleepPrevention.setPreventing(false)
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
@@ -2027,7 +2072,13 @@ final class PlayerController {
             return
         }
         persistProgress(force: true)
-        if let id = videoID { watchReporter.stop(videoID: id, position: currentTime) }
+        if let id = videoID {
+            if settings.data.historyEnabled {
+                watchReporter.stop(videoID: id, position: currentTime)
+            } else {
+                watchReporter.cancel()
+            }
+        }
         loadToken += 1
         infoTask?.cancel()
         recommendationsTask?.cancel()
@@ -2087,15 +2138,18 @@ final class PlayerController {
         selectedVariantID = nil
         isHDRPlaybackActive = false
         isUsingDefaultQuality = false
+        let pipStillStopping = isPiPRunning
         isPiPActive = false
         skipHandledIDs.removeAll()
         skipIgnoredIDs.removeAll()
         askShownIDs.removeAll()
-        activePiPController = nil
+        if !pipStillStopping {
+            activePiPController = nil
+            piPStopsRequested.removeAll()
+        }
         pipStartRequestedAt = nil
         isPlayerUIDetached = false
         pipStartedAutomatically = false
-        piPStopsRequested.removeAll()
         if Self.activePlayer === self {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
@@ -2287,26 +2341,38 @@ enum AutoPiPDecision {
     }
 }
 
+@MainActor
 private final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate {
     var onStart: ((AVPictureInPictureController) -> Void)?
     var onStop: ((AVPictureInPictureController) -> Void)?
-    var onRestoreUserInterface: (() -> Void)?
+    var onRestoreUserInterface: (() -> Bool)?
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        onStart?(pictureInPictureController)
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        nonisolated(unsafe) let controller = pictureInPictureController
+        MainActor.assumeIsolated {
+            self.onStart?(controller)
+        }
     }
 
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        onStop?(pictureInPictureController)
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        nonisolated(unsafe) let controller = pictureInPictureController
+        MainActor.assumeIsolated {
+            self.onStop?(controller)
+        }
     }
 
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        onStop?(pictureInPictureController)
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        nonisolated(unsafe) let controller = pictureInPictureController
+        MainActor.assumeIsolated {
+            self.onStop?(controller)
+        }
     }
 
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
-                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        onRestoreUserInterface?()
-        completionHandler(true)
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                                restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        let restored = MainActor.assumeIsolated {
+            self.onRestoreUserInterface?() ?? false
+        }
+        completionHandler(restored)
     }
 }

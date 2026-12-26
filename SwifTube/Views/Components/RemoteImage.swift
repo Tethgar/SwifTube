@@ -103,6 +103,7 @@ final class ImageLoader {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
         ]
         var cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         if cgImage == nil {
@@ -227,12 +228,13 @@ struct RemoteImage: View {
         // Reloads when the URL, the active fallback or the failure epoch changes.
         .task(id: "\(activeURL ?? "")|\(loader.failureEpoch)") {
             guard let target = activeURL else { return }
+            if loader.image(for: target) != nil { return }
             let result = await loader.loadAndWait(target)
             guard !Task.isCancelled, activeURL == target else { return }
             if let result {
                 image = result
                 loadedURL = target
-            } else if let url, target == url {
+            } else if let url, target == url, loader.hasFailed(target) {
                 failedURL = url
                 failedEpoch = loader.failureEpoch
             }

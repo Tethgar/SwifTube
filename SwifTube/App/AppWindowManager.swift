@@ -89,7 +89,7 @@ enum SingleInstanceGuard {
     /// continue.
     static func claimInstance() -> StartupResult {
         var replacementAttempts = 0
-        let deadline = Date().addingTimeInterval(2.0)
+        var deadline = Date().addingTimeInterval(2.0)
         while true {
             switch SingleInstanceLock.acquire(at: lockFileURL) {
             case .acquired(let lock):
@@ -111,6 +111,8 @@ enum SingleInstanceGuard {
                         return .deferToExisting
                     }
                     replacementAttempts += 1
+                    // Give the kernel a fresh window to reap the terminated process's lock fd.
+                    deadline = Date().addingTimeInterval(1.5)
                     continue
                 }
                 // The lock holder may still be registering with LaunchServices.

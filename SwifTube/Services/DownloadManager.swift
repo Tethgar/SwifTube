@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 
@@ -57,14 +58,22 @@ final class DownloadManager {
 
     @ObservationIgnored private var processes: [UUID: Process] = [:]
     @ObservationIgnored private var pipes: [UUID: Pipe] = [:]
-    @ObservationIgnored private var buffers: [UUID: String] = [:]
+    @ObservationIgnored private var buffers: [UUID: Data] = [:]
     @ObservationIgnored private var finalPaths: [UUID: String] = [:]
+    @ObservationIgnored private var taskDirectories: [UUID: String] = [:]
+    @ObservationIgnored private var pendingQueue: [(id: UUID, executable: String, video: VideoItem, quality: DownloadQuality, directory: String)] = []
+    @ObservationIgnored private var lastProgressUpdate: [UUID: TimeInterval] = [:]
+    @ObservationIgnored private var killTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored nonisolated(unsafe) private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private let pipeQueue = DispatchQueue(label: "com.swiftube.downloads.pipes", qos: .utility)
     @ObservationIgnored private var cachedYtDlp: (revision: Int, custom: String, path: String?)?
     @ObservationIgnored private var cachedFfmpeg: (revision: Int, custom: String, path: String?)?
     @ObservationIgnored private var cachedBrew: (revision: Int, path: String?)?
 
     private static let maxInstallLogLength = 16_384
+    private static let maxConcurrentDownloads = 2
+    private static let maxLineBufferBytes = 64 * 1024
+    private static let progressUpdateInterval: TimeInterval = 0.1
 
     init(settings: AppSettings, library: LibraryStore) {
         self.settings = settings
@@ -152,23 +161,45 @@ final class DownloadManager {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let readHandle = pipe.fileHandleForReading
+        let queue = pipeQueue
+        readHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
             Task { @MainActor [weak self] in self?.appendInstallLog(text) }
         }
-        defer { pipe.fileHandleForReading.readabilityHandler = nil }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            process.terminationHandler = { _ in continuation.resume() }
+        defer { readHandle.readabilityHandler = nil }
+        let exitStatus: Int32? = await withCheckedContinuation { continuation in
+            process.terminationHandler = { finished in
+                queue.async {
+                    readHandle.readabilityHandler = nil
+                    let tail = (try? readHandle.readToEnd()) ?? Data()
+                    try? readHandle.close()
+                    if !tail.isEmpty {
+                        let text = String(decoding: tail, as: UTF8.self)
+                        Task { @MainActor [weak self] in self?.appendInstallLog(text) }
+                    }
+                    continuation.resume(returning: finished.terminationStatus)
+                }
+            }
             do {
                 try process.run()
             } catch {
-                appendInstallLog("\nCould not launch Homebrew: \(error.localizedDescription)\n")
-                continuation.resume()
+                readHandle.readabilityHandler = nil
+                try? readHandle.close()
+                Task { @MainActor [weak self] in
+                    self?.appendInstallLog("\nCould not launch Homebrew: \(error.localizedDescription)\n")
+                }
+                continuation.resume(returning: nil)
             }
         }
-        let status = process.terminationStatus
-        appendInstallLog(status == 0 ? "\nyt-dlp installed.\n" : "\nHomebrew exited with status \(status).\n")
+        if let status = exitStatus {
+            appendInstallLog(status == 0 ? "\nyt-dlp installed.\n" : "\nHomebrew exited with status \(status).\n")
+        }
         isInstallingYtDlp = false
         refreshTools()
     }
@@ -177,18 +208,47 @@ final class DownloadManager {
 
     func enqueue(video: VideoItem, quality: DownloadQuality) {
         guard let executable = ytDlpPath else { return }
-        let directory = settings.data.downloadDirectory
-        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        guard JSONHelpers.isVideoID(video.id) else {
+            let id = UUID()
+            let item = ActiveDownload(id: id, videoID: video.id, title: video.title, channelName: video.channelName, quality: quality.rawValue, status: .failed("Invalid video ID."), detail: "Invalid video ID.")
+            active.insert(item, at: 0)
+            return
+        }
+        // Avoid spawning duplicate concurrent downloads targeting the same output file.
+        if active.contains(where: {
+            $0.videoID == video.id && $0.quality == quality.rawValue && ($0.status == .queued || $0.status == .running)
+        }) {
+            return
+        }
+        let rawDirectory = settings.data.downloadDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directory = (rawDirectory as NSString).expandingTildeInPath
+        do {
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        } catch {
+            let id = UUID()
+            let message = "Could not create download folder: \(error.localizedDescription)"
+            let item = ActiveDownload(id: id, videoID: video.id, title: video.title, channelName: video.channelName, quality: quality.rawValue, status: .failed(message), detail: message)
+            active.insert(item, at: 0)
+            return
+        }
         let id = UUID()
         let item = ActiveDownload(id: id, videoID: video.id, title: video.title, channelName: video.channelName, quality: quality.rawValue)
         active.insert(item, at: 0)
-        launch(id: id, executable: executable, video: video, quality: quality, directory: directory)
+        pendingQueue.append((id, executable, video, quality, directory))
+        drainQueue()
+    }
+
+    private func drainQueue() {
+        while processes.count < Self.maxConcurrentDownloads, !pendingQueue.isEmpty {
+            let next = pendingQueue.removeFirst()
+            guard !shouldIgnoreOutput(for: next.id) else { continue }
+            launch(id: next.id, executable: next.executable, video: next.video, quality: next.quality, directory: next.directory)
+        }
     }
 
     private func launch(id: UUID, executable: String, video: VideoItem, quality: DownloadQuality, directory: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        let outputTemplate = "\(directory)/%(title).150B [%(id)s].%(ext)s"
         let ffmpeg = ffmpegPath
         let usesMerge = quality != .audio && ffmpeg != nil
         var arguments = [
@@ -206,7 +266,9 @@ final class DownloadManager {
             arguments += ["--extractor-args", "youtube:player_client=android", "-f", quality.muxedSelector]
         }
         arguments += [
-            "-o", outputTemplate,
+            "-P", directory,
+            "-o", "%(title).150B [%(id)s].%(ext)s",
+            "--",
             "https://www.youtube.com/watch?v=\(video.id)",
         ]
         process.arguments = arguments
@@ -217,22 +279,44 @@ final class DownloadManager {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-        buffers[id] = ""
+        buffers[id] = Data()
         processes[id] = process
         pipes[id] = pipe
+        taskDirectories[id] = directory
 
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let readHandle = pipe.fileHandleForReading
+        let queue = pipeQueue
+        let chunkBox = PipeChunkQueue()
+
+        readHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                self?.consume(text, for: id)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            chunkBox.enqueue(data)
+            queue.async { [weak self] in
+                let drained = chunkBox.drain()
+                guard !drained.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.consume(drained, for: id)
+                }
             }
         }
 
         process.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
-            Task { @MainActor [weak self] in
-                self?.handleTermination(id: id, status: status, video: video, quality: quality)
+            queue.async { [weak self] in
+                readHandle.readabilityHandler = nil
+                var finalData = chunkBox.drain()
+                if let tail = try? readHandle.readToEnd(), !tail.isEmpty {
+                    finalData.append(tail)
+                }
+                try? readHandle.close()
+                Task { @MainActor [weak self] in
+                    if !finalData.isEmpty { self?.consume(finalData, for: id) }
+                    self?.handleTermination(id: id, status: status, video: video, quality: quality)
+                }
             }
         }
 
@@ -247,12 +331,22 @@ final class DownloadManager {
                 item.status = .failed("Could not start yt-dlp: \(error.localizedDescription)")
                 item.detail = item.status.message
             }
-            pipe.fileHandleForReading.readabilityHandler = nil
-            buffers[id] = nil
-            finalPaths[id] = nil
-            pipes[id] = nil
-            processes[id] = nil
+            cleanupTaskState(id)
+            drainQueue()
         }
+    }
+
+    private func cleanupTaskState(_ id: UUID) {
+        killTasks.removeValue(forKey: id)?.cancel()
+        if let pipe = pipes.removeValue(forKey: id) {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+        }
+        buffers[id] = nil
+        finalPaths[id] = nil
+        taskDirectories[id] = nil
+        lastProgressUpdate[id] = nil
+        processes[id] = nil
     }
 
     private func shouldIgnoreOutput(for id: UUID) -> Bool {
@@ -263,60 +357,94 @@ final class DownloadManager {
         }
     }
 
-    private func consume(_ text: String, for id: UUID) {
+    private func consume(_ data: Data, for id: UUID) {
         guard !shouldIgnoreOutput(for: id) else { return }
-        var buffer = buffers[id] ?? ""
-        buffer += text
-        let lines = buffer.components(separatedBy: CharacterSet.newlines)
-        buffers[id] = lines.last ?? ""
-        for line in lines.dropLast() { handleLine(line, for: id) }
+        var buffer = buffers[id] ?? Data()
+        buffer.append(data)
+        while let newlineIndex = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let lineData = buffer[..<newlineIndex]
+            buffer.removeSubrange(...newlineIndex)
+            if !lineData.isEmpty {
+                let line = String(decoding: lineData, as: UTF8.self)
+                handleLine(line, for: id)
+            }
+        }
+        if buffer.count > Self.maxLineBufferBytes {
+            buffer.removeFirst(buffer.count - Self.maxLineBufferBytes)
+        }
+        buffers[id] = buffer
     }
 
     private func handleLine(_ rawLine: String, for id: UUID) {
         guard !shouldIgnoreOutput(for: id) else { return }
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return }
-        if let range = line.range(of: "SWIFTFILE:") {
-            let path = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("SWIFTFILE:") {
+            let path = String(line.dropFirst("SWIFTFILE:".count)).trimmingCharacters(in: .whitespaces)
             if !path.isEmpty { finalPaths[id] = path }
             return
         }
-        if let percentText = Regex.firstMatch(#"(\d{1,3}(?:\.\d+)?)%"#, in: line), let percent = Double(percentText) {
+        if line.hasPrefix("[download] Destination:") {
+            let path = String(line.dropFirst("[download] Destination:".count)).trimmingCharacters(in: .whitespaces)
+            if !path.isEmpty { finalPaths[id] = path }
+            return
+        }
+        if line.hasPrefix("[download] "), line.hasSuffix(" has already been downloaded") {
+            let trimmed = line.dropFirst("[download] ".count)
+            let path = String(trimmed.dropLast(" has already been downloaded".count)).trimmingCharacters(in: .whitespaces)
+            if !path.isEmpty, FileManager.default.fileExists(atPath: path) { finalPaths[id] = path }
+            update(id) { item in
+                item.progress = 1
+                item.detail = "Already downloaded"
+            }
+            return
+        }
+        if let percentText = Regex.firstMatch(#"^\[download\]\s+(\d{1,3}(?:\.\d+)?)%"#, in: line),
+           let percent = Double(percentText) {
             let progress = min(1, max(0, percent / 100))
+            let now = ProcessInfo.processInfo.systemUptime
+            let lastTime = lastProgressUpdate[id] ?? 0
+            let previousProgress = active.first(where: { $0.id == id })?.progress ?? 0
+            guard progress >= 1 || progress - previousProgress >= 0.01 || now - lastTime >= Self.progressUpdateInterval else {
+                return
+            }
+            lastProgressUpdate[id] = now
             let speed = Regex.firstMatch(#"at\s+(\S+)"#, in: line)
             update(id) { item in
                 item.status = .running
                 item.progress = progress
                 item.detail = speed.map { "\(Int(percent))% · \($0)" } ?? "\(Int(percent))%"
             }
-            return
-        }
-        if line.contains("has already been downloaded") {
-            let path = line.replacingOccurrences(of: "[download] ", with: "").replacingOccurrences(of: " has already been downloaded", with: "")
-            if FileManager.default.fileExists(atPath: path) { finalPaths[id] = path }
-            update(id) { item in
-                item.progress = 1
-                item.detail = "Already downloaded"
-            }
-        } else if line.hasPrefix("[download] Destination:") {
-            finalPaths[id] = line.replacingOccurrences(of: "[download] Destination:", with: "").trimmingCharacters(in: .whitespaces)
         }
     }
 
     private func handleTermination(id: UUID, status: Int32, video: VideoItem, quality: DownloadQuality) {
-        if let pipe = pipes[id] {
+        killTasks.removeValue(forKey: id)?.cancel()
+        if let pipe = pipes.removeValue(forKey: id) {
             pipe.fileHandleForReading.readabilityHandler = nil
-            pipes[id] = nil
+            try? pipe.fileHandleForReading.close()
         }
         // Flush a trailing line without newline.
-        if let remainder = buffers[id], !remainder.isEmpty { handleLine(remainder, for: id) }
+        if let remainder = buffers.removeValue(forKey: id), !remainder.isEmpty {
+            let line = String(decoding: remainder, as: UTF8.self)
+            handleLine(line, for: id)
+        }
+        let directory = taskDirectories.removeValue(forKey: id)
+        let candidatePath = finalPaths.removeValue(forKey: id)
+        lastProgressUpdate[id] = nil
         processes[id] = nil
-        buffers[id] = nil
-        defer { finalPaths[id] = nil }
+        defer { drainQueue() }
+
         guard let index = active.firstIndex(where: { $0.id == id }) else { return }
         if case .cancelled = active[index].status { return }
-        let finalPath = finalPaths[id] ?? active[index].filePath
-        if status == 0, let finalPath, FileManager.default.fileExists(atPath: finalPath) {
+        let rawPath = candidatePath ?? active[index].filePath
+        let validatedPath: String?
+        if let rawPath, let directory, Self.isPath(rawPath, containedIn: directory) {
+            validatedPath = rawPath
+        } else {
+            validatedPath = nil
+        }
+        if status == 0, let finalPath = validatedPath, FileManager.default.fileExists(atPath: finalPath) {
             let size = (try? FileManager.default.attributesOfItem(atPath: finalPath)[.size] as? Int64) ?? nil
             active[index].status = .finished
             active[index].progress = 1
@@ -330,9 +458,24 @@ final class DownloadManager {
             // The persistent Completed list takes over from the live row.
             active.removeAll { $0.id == id }
         } else {
-            active[index].status = .failed(status == 0 ? "yt-dlp finished but the output file was not found." : "yt-dlp exited with status \(status).")
-            active[index].detail = active[index].status.message
+            let reason: String
+            if status == 0 {
+                reason = rawPath != nil && validatedPath == nil
+                    ? "yt-dlp returned a path outside the download folder."
+                    : "yt-dlp finished but the output file was not found."
+            } else {
+                reason = "yt-dlp exited with status \(status)."
+            }
+            active[index].status = .failed(reason)
+            active[index].detail = reason
         }
+    }
+
+    private static func isPath(_ candidate: String, containedIn directory: String) -> Bool {
+        let root = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
+        let target = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return target.hasPrefix(prefix)
     }
 
     private func update(_ id: UUID, _ mutate: (inout ActiveDownload) -> Void) {
@@ -344,11 +487,23 @@ final class DownloadManager {
 
     func cancel(_ id: UUID) {
         guard let index = active.firstIndex(where: { $0.id == id }) else { return }
+        pendingQueue.removeAll { $0.id == id }
         if active[index].status == .queued || active[index].status == .running {
-            processes[id]?.terminate()
-            processes[id] = nil
+            let process = processes[id]
             active[index].status = .cancelled
             active[index].detail = "Cancelled"
+            cleanupTaskState(id)
+            if let process, process.isRunning {
+                let pid = process.processIdentifier
+                process.terminate()
+                killTasks[id] = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    if process.isRunning, pid > 0 { kill(pid, SIGKILL) }
+                    await MainActor.run { self?.killTasks[id] = nil }
+                }
+            }
+            drainQueue()
         }
     }
 
@@ -374,14 +529,25 @@ final class DownloadManager {
     }
 
     func open(_ record: DownloadRecord) {
-        NSWorkspace.shared.open(URL(fileURLWithPath: record.filePath))
+        let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        if values?.isDirectory == true || values?.isPackage == true { return }
+        NSWorkspace.shared.open(url)
     }
 
-    func delete(_ record: DownloadRecord) {
-        if FileManager.default.fileExists(atPath: record.filePath) {
-            try? FileManager.default.trashItem(at: URL(fileURLWithPath: record.filePath), resultingItemURL: nil)
+    @discardableResult
+    func delete(_ record: DownloadRecord) -> Bool {
+        let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            } catch {
+                return false
+            }
         }
         library.removeDownloadRecord(record.id)
+        return true
     }
 
     func revealActive(_ item: ActiveDownload) {
@@ -390,14 +556,39 @@ final class DownloadManager {
     }
 
     func shutdown() {
+        pendingQueue.removeAll()
+        for (_, task) in killTasks { task.cancel() }
+        killTasks.removeAll()
         for (_, process) in processes where process.isRunning { process.terminate() }
         processes.removeAll()
         for (_, pipe) in pipes {
             pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
         }
         pipes.removeAll()
         buffers.removeAll()
         finalPaths.removeAll()
+        taskDirectories.removeAll()
+        lastProgressUpdate.removeAll()
+    }
+}
+
+private final class PipeChunkQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func enqueue(_ data: Data) {
+        lock.lock()
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func drain() -> Data {
+        lock.lock()
+        let out = buffer
+        buffer.removeAll(keepingCapacity: true)
+        lock.unlock()
+        return out
     }
 }
 

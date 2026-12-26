@@ -461,7 +461,8 @@ struct PlayerGestureTracker: Equatable, Sendable {
             lastTime = time
             velocity = 0
         } else if dt > 0.0005 {
-            let instantaneous = (distance - previousRawDistance) / fullTravel / CGFloat(dt)
+            let rawInstant = (distance - previousRawDistance) / fullTravel / CGFloat(dt)
+            let instantaneous = min(6, max(-6, rawInstant))
             // Light smoothing removes pointer jitter while keeping release
             // velocity responsive.
             velocity = velocity == 0 ? instantaneous : velocity * 0.55 + instantaneous * 0.45

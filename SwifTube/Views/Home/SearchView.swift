@@ -260,6 +260,7 @@ struct SearchResultsView: View {
 
     private func load(reset: Bool) async {
         if reset {
+            items = []
             loading = true
             errorMessage = nil
             continuation = nil
@@ -282,10 +283,14 @@ struct SearchResultsView: View {
     private func loadMore(token: String) async {
         guard !loadingMore, continuation == token else { return }
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            if continuation == token || Task.isCancelled {
+                loadingMore = false
+            }
+        }
         do {
             let page = try await InnerTubeClient.shared.searchContinue(token)
-            guard continuation == token else { return }
+            guard !Task.isCancelled, continuation == token else { return }
             let existing = Set(items.compactMap(\.video?.id))
             let newItems = page.items.filter { item in
                 guard let video = item.video else { return true }

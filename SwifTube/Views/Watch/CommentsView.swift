@@ -21,6 +21,7 @@ struct CommentsSection: View {
     @State private var repliesByComment: [String: [Comment]] = [:]
     @State private var replyContinuation: [String: String] = [:]
     @State private var loadingReplies: Set<String> = []
+    @State private var requestGeneration = 0
 
     private var loadKey: String { "\(watchInfo.id)|\(sortMode)|\(app.refreshID)" }
 
@@ -238,10 +239,16 @@ struct CommentsSection: View {
 
     private func fetchReplies(for comment: Comment, token: String, append: Bool) async {
         guard !loadingReplies.contains(comment.id) else { return }
+        let generation = requestGeneration
         loadingReplies.insert(comment.id)
-        defer { loadingReplies.remove(comment.id) }
+        defer {
+            if generation == requestGeneration {
+                loadingReplies.remove(comment.id)
+            }
+        }
         do {
             let page = try await InnerTubeClient.shared.comments(token)
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             if append {
                 let existing = Set((repliesByComment[comment.id] ?? []).map(\.id))
                 repliesByComment[comment.id, default: []].append(contentsOf: page.comments.filter { !existing.contains($0.id) })
@@ -250,12 +257,16 @@ struct CommentsSection: View {
             }
             replyContinuation[comment.id] = page.continuation
         } catch {
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             app.showToast("Could not load replies", style: .error)
         }
     }
 
     private func load(reset: Bool) async {
         if reset {
+            requestGeneration += 1
+            comments = []
+            countText = nil
             loading = true
             errorMessage = nil
             continuation = nil
@@ -263,32 +274,40 @@ struct CommentsSection: View {
             loadingMore = false
             resetReplies()
         }
+        let generation = requestGeneration
         do {
             let page = try await InnerTubeClient.shared.comments(tokenForLoad)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             comments = page.comments
             continuation = page.continuation
             if let text = page.countText { countText = text }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             if comments.isEmpty { errorMessage = error.localizedDescription }
         }
-        loading = false
+        if generation == requestGeneration {
+            loading = false
+        }
     }
 
     private func loadMore(token: String) async {
         guard !loadingMore, continuation == token else { return }
+        let generation = requestGeneration
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            if generation == requestGeneration {
+                loadingMore = false
+            }
+        }
         do {
             let page = try await InnerTubeClient.shared.comments(token)
-            guard continuation == token else { return }
+            guard !Task.isCancelled, generation == requestGeneration, continuation == token else { return }
             let existing = Set(comments.map(\.id))
             comments.append(contentsOf: page.comments.filter { !existing.contains($0.id) })
             failedLoadMoreToken = nil
             continuation = page.continuation == token ? nil : page.continuation
         } catch {
-            guard !Task.isCancelled, continuation == token else { return }
+            guard !Task.isCancelled, generation == requestGeneration, continuation == token else { return }
             failedLoadMoreToken = token
             app.showToast("Could not load more comments", style: .error)
         }

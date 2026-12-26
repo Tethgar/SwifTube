@@ -96,6 +96,8 @@ actor VideoAuthorService {
     static let shared = VideoAuthorService()
 
     private var cache: [String: String] = [:]
+    private var cacheOrder: [String] = []
+    private let maxCacheEntries = 512
     private var pending: [String: Task<String?, Never>] = [:]
     private let session: URLSession
 
@@ -148,7 +150,16 @@ actor VideoAuthorService {
         pending[videoID] = task
         let name = await task.value
         pending[videoID] = nil
-        if let name { cache[videoID] = name }
+        if let name {
+            if cache[videoID] == nil {
+                cacheOrder.append(videoID)
+            }
+            cache[videoID] = name
+            while cacheOrder.count > maxCacheEntries {
+                let oldest = cacheOrder.removeFirst()
+                cache.removeValue(forKey: oldest)
+            }
+        }
         return name
     }
 }
@@ -432,8 +443,9 @@ final class DeArrowService {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
+              let http = response as? HTTPURLResponse else { return .failed }
+        if http.statusCode == 404 { return .none }
+        guard (200..<300).contains(http.statusCode),
               let json = try? JSONValue.parse(data) else { return .failed }
         guard let entry = json[videoID] else { return .none }
         if let branding = parseBranding(entry) { return .found(branding) }

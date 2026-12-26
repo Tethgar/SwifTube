@@ -517,36 +517,7 @@ struct SettingsView: View {
     // MARK: - Player
 
     private func theaterDarknessRow(_ title: String, isWindowFullScreen: Bool) -> some View {
-        let percentage = Int((app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen) * 100).rounded())
-        return HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                Text("\(percentage)% black when the pointer isn't over the page")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.textSecondary)
-            }
-            Slider(
-                value: Binding(
-                    get: { app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen) },
-                    set: { newValue in
-                        let clamped = min(max(newValue, 0), 1)
-                        var data = app.settings.data
-                        data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
-                        if clamped > 0.001 { data.theaterDimmingEnabled = true }
-                        app.settings.data = data
-                    }
-                ),
-                in: 0...1
-            )
-            .tint(theme.accent)
-            .frame(width: 190)
-            Image(systemName: "moon.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 11)
+        TheaterDarknessSliderRow(title: title, isWindowFullScreen: isWindowFullScreen)
     }
 
     @ViewBuilder
@@ -1105,5 +1076,61 @@ struct SettingsView: View {
             .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct TheaterDarknessSliderRow: View {
+    let title: String
+    let isWindowFullScreen: Bool
+    @Environment(AppState.self) private var app
+    @Environment(\.theme) private var theme
+    @State private var draftValue: Double?
+
+    private var currentValue: Double {
+        draftValue ?? app.settings.data.theaterFadeDarkness(isWindowFullScreen: isWindowFullScreen)
+    }
+
+    private func commit(_ value: Double) {
+        let clamped = min(max(value, 0), 1)
+        var data = app.settings.data
+        data.setTheaterFadeDarkness(clamped, isWindowFullScreen: isWindowFullScreen)
+        if clamped > 0.001 { data.theaterDimmingEnabled = true }
+        app.settings.data = data
+        draftValue = nil
+    }
+
+    var body: some View {
+        let percentage = Int((currentValue * 100).rounded())
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(percentage)% black when the pointer isn't over the page")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { currentValue },
+                    set: { draftValue = min(max($0, 0), 1) }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in
+                    if !editing, let draftValue {
+                        commit(draftValue)
+                    }
+                }
+            )
+            .tint(theme.accent)
+            .frame(width: 190)
+            Image(systemName: "moon.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
+        .onDisappear {
+            if let draftValue { commit(draftValue) }
+        }
     }
 }

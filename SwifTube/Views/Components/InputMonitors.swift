@@ -382,13 +382,29 @@ struct ShortsSwipeMonitor: NSViewRepresentable {
                 return event
             }
             guard event.hasPreciseScrollingDeltas else { return event }
+            guard !view.isHiddenOrHasHiddenAncestor else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
-            guard view.bounds.contains(location) else { return event }
+            guard view.visibleRect.contains(location) else { return event }
 
             let phase = event.phase
             guard !phase.isEmpty else { return event }
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
+
+            if phase.contains(.cancelled) {
+                tracker.cancel()
+                return abs(dy) >= abs(dx) ? nil : event
+            }
+            if phase.contains(.ended) {
+                guard tracker.isTracking else { return event }
+                if abs(dy) >= abs(dx) {
+                    tracker.add(horizontal: dx, vertical: dy)
+                }
+                if let action = tracker.end() {
+                    onSwipe(action)
+                }
+                return nil
+            }
             // Horizontal gestures belong to back/forward navigation and the
             // surrounding scroll view; only consume gestures led by vertical.
             guard abs(dy) >= abs(dx) else { return event }
@@ -399,18 +415,6 @@ struct ShortsSwipeMonitor: NSViewRepresentable {
             if phase.contains(.began) || phase.contains(.changed) {
                 guard tracker.isTracking else { return event }
                 tracker.add(horizontal: dx, vertical: dy)
-                return nil
-            }
-            if phase.contains(.cancelled) {
-                tracker.cancel()
-                return nil
-            }
-            if phase.contains(.ended) {
-                guard tracker.isTracking else { return event }
-                tracker.add(horizontal: dx, vertical: dy)
-                if let action = tracker.end() {
-                    onSwipe(action)
-                }
                 return nil
             }
             return event
@@ -479,9 +483,10 @@ struct MiddleClickMonitor: NSViewRepresentable {
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard let view, let window = view.window,
                   event.window === window,
+                  !view.isHiddenOrHasHiddenAncestor,
                   event.buttonNumber == 2 else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
-            guard view.bounds.contains(location) else { return event }
+            guard view.visibleRect.contains(location) else { return event }
             action()
             return nil
         }
@@ -560,9 +565,10 @@ struct RightClickMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard let view, let window = view.window,
-                  event.window === window else { return event }
+                  event.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else { return event }
             let location = view.convert(event.locationInWindow, from: nil)
-            guard view.bounds.contains(location) else { return event }
+            guard view.visibleRect.contains(location) else { return event }
             action()
             return nil
         }
@@ -713,7 +719,7 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
         func detach() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            MainActor.assumeIsolated { cancelTracking(notify: true) }
+            MainActor.assumeIsolated { cancelTracking(notify: true, deferred: true) }
         }
 
         @MainActor
@@ -728,12 +734,12 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
             self.onEnd = onEnd
             self.onCancel = onCancel
             if !isEnabled {
-                cancelTracking(notify: true)
+                cancelTracking(notify: true, deferred: true)
             }
         }
 
         @MainActor
-        private func cancelTracking(notify: Bool) {
+        private func cancelTracking(notify: Bool, deferred: Bool = false) {
             wheelResetTask?.cancel()
             wheelResetTask = nil
             let shouldNotify = didBeginTransition
@@ -741,7 +747,12 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
             rawDistance = 0
             didBeginTransition = false
             if notify, shouldNotify {
-                onCancel()
+                if deferred {
+                    let callback = onCancel
+                    Task { @MainActor in callback() }
+                } else {
+                    onCancel()
+                }
             }
         }
 
@@ -781,21 +792,22 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
                 if shouldNotify { onCancel() }
                 return event
             }
+            guard isEnabled, let view, let window = view.window, event.window === window else {
+                return event
+            }
             if !event.momentumPhase.isEmpty {
                 if suppressMomentum {
-                    if event.momentumPhase.contains(.ended) {
+                    if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
                         suppressMomentum = false
                     }
                     return nil
                 }
                 return event
             }
-            guard isEnabled, let view, let window = view.window, event.window === window else {
-                return event
-            }
+            guard !view.isHiddenOrHasHiddenAncestor else { return event }
             let inside = MiniPlayerExpandScrollMonitor.isPointerInside(
                 view.convert(event.locationInWindow, from: nil),
-                bounds: view.bounds
+                bounds: view.visibleRect
             )
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
@@ -880,7 +892,6 @@ struct MiniPlayerExpandScrollMonitor: NSViewRepresentable {
                     onBegin()
                 }
                 onUpdate(tracker.progress, tracker.velocity)
-                suppressMomentum = true
             }
             scheduleWheelReset()
             return nil
@@ -1083,12 +1094,12 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             self.onEnd = onEnd
             self.onCancel = onCancel
             if !isEnabled || !isAtTop {
-                cancelTracking(notify: true)
+                cancelTracking(notify: true, deferred: true)
             }
         }
 
         @MainActor
-        private func cancelTracking(notify: Bool) {
+        private func cancelTracking(notify: Bool, deferred: Bool = false) {
             wheelResetTask?.cancel()
             wheelResetTask = nil
             let shouldNotify = didBeginTransition
@@ -1098,7 +1109,12 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
             didBeginTransition = false
             pullRequiresConfirmation = false
             if notify, shouldNotify {
-                onCancel()
+                if deferred {
+                    let callback = onCancel
+                    Task { @MainActor in callback() }
+                } else {
+                    onCancel()
+                }
             }
         }
 
@@ -1138,7 +1154,8 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
             guard event.momentumPhase.isEmpty else { return event }
-            guard isEnabled, let view, let window = view.window, event.window === window else {
+            guard isEnabled, let view, let window = view.window, event.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else {
                 return event
             }
             guard !isOverNestedScrollView(event, in: window) else {
@@ -1149,7 +1166,7 @@ struct WatchMiniPlayerPullMonitor: NSViewRepresentable {
                 cancelTracking(notify: true)
                 return event
             }
-            let inside = view.bounds.contains(view.convert(event.locationInWindow, from: nil))
+            let inside = view.visibleRect.contains(view.convert(event.locationInWindow, from: nil))
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
 
@@ -1369,7 +1386,8 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
 
         @MainActor
         private func handle(_ event: NSEvent) -> NSEvent? {
-            guard isEnabled, let view, let window = view.window, event.window === window else { return event }
+            guard isEnabled, let view, let window = view.window, event.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else { return event }
             guard !SearchOverlayScrollGate.isActive else {
                 wheelResetTask?.cancel()
                 wheelResetTask = nil
@@ -1377,7 +1395,7 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
                 return event
             }
             let location = view.convert(event.locationInWindow, from: nil)
-            let inside = view.bounds.contains(location)
+            let inside = view.visibleRect.contains(location)
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
 
@@ -1764,9 +1782,19 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             }
         }
 
+        private var lastForeignWindowCheck: (pointer: CGPoint, mainWindowNumber: Int, timestamp: TimeInterval, covered: Bool)?
+
         @MainActor
         private func isPointerCoveredByForeignWindow(_ pointer: CGPoint,
                                                      mainWindow: NSWindow) -> Bool {
+            let now = CACurrentMediaTime()
+            if let cached = lastForeignWindowCheck,
+               cached.mainWindowNumber == mainWindow.windowNumber,
+               abs(cached.pointer.x - pointer.x) < 1,
+               abs(cached.pointer.y - pointer.y) < 1,
+               now - cached.timestamp < 0.25 {
+                return cached.covered
+            }
             let topWindowNumber = NSWindow.windowNumber(
                 at: pointer,
                 belowWindowWithWindowNumber: 0
@@ -1775,6 +1803,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             guard topWindowNumber > 0,
                   topWindowNumber != mainWindow.windowNumber,
                   !ownedWindowNumbers.contains(topWindowNumber) else {
+                lastForeignWindowCheck = (pointer, mainWindow.windowNumber, now, false)
                 return false
             }
             let list = CGWindowListCopyWindowInfo(
@@ -1789,13 +1818,15 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                     ownerPID: Int32(pid)
                 )
             }
-            return DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
+            let covered = DynamicTheaterGeometry.isPointerCoveredByForeignWindow(
                 topWindowNumber: topWindowNumber,
                 mainWindowNumber: mainWindow.windowNumber,
                 ownedWindowNumbers: ownedWindowNumbers,
                 ownPID: ProcessInfo.processInfo.processIdentifier,
                 onScreenWindows: onScreenWindows
             )
+            lastForeignWindowCheck = (pointer, mainWindow.windowNumber, now, covered)
+            return covered
         }
 
         @MainActor
