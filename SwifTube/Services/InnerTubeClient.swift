@@ -66,14 +66,21 @@ final class InnerTubeClient: @unchecked Sendable {
 
     // MARK: - Low-level requests
 
-    private func webContext(language: String? = nil) -> [String: Any] {
-        let locale = currentLocale()
-        return ["client": [
+    static func makeWebContext(language: String, region: String,
+                               timeZone: TimeZone = .autoupdatingCurrent) -> [String: Any] {
+        var client: [String: Any] = [
             "clientName": "WEB",
             "clientVersion": Self.webVersion,
-            "hl": language ?? locale.language,
-            "gl": locale.region,
-        ]]
+            "hl": language,
+            "gl": region,
+        ]
+        client.merge(AccountParsing.timeZoneContextFields(timeZone: timeZone)) { _, new in new }
+        return ["client": client]
+    }
+
+    private func webContext(language: String? = nil) -> [String: Any] {
+        let locale = currentLocale()
+        return Self.makeWebContext(language: language ?? locale.language, region: locale.region)
     }
 
     func call(_ endpoint: String, body: sending [String: Any], headers: [String: String] = [:],

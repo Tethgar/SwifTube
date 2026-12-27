@@ -66,7 +66,7 @@ Theater screenshots use an anonymous sample gradient clip and generic demo metad
 - **Community & system integration**: **SponsorBlock** (per-category Auto skip/Ask/Mark/Off, Undo, seek-bar markers), **DeArrow** (lazy cached titles/thumbnails with optional original-title display), **Return YouTube Dislike** counts, **PiP** with optional auto-PiP (Space switch / focus loss), Now Playing & media keys, and display-sleep prevention during playback.
 
 ### Account (optional)
-- **Sign in with Google**: Choose between in-app browser login or TV device activation (`youtube.com/activate`). Credentials are stored locally under Application Support (`account.json`, owner-only permissions; no Keychain prompts) with multi-account switching.
+- **Sign in with Google**: Choose between in-app browser login or TV device activation (`youtube.com/activate`). Credentials are stored in the macOS Keychain with multi-account switching.
 - **Sync & fallback**: Personal Home and subscriptions feeds, account playlists (including *Watch later* and *Liked videos*), Subscribe/Like/Dislike actions, recent searches, bidirectional watch-history sync/reporting (TV bearer and browser cookie sessions), and signed-in playback fallback for age-restricted or bot-checked videos.
 
 ### Library, downloads & macOS integration
@@ -122,7 +122,9 @@ open build/Build/Products/Debug/SwifTube.app
 xcodegen generate
 ```
 
-The app is ad-hoc signed for local development. Set a development team in Xcode if you want to distribute a signed build.
+The Release configuration is ad-hoc signed. Debug builds use the local Apple Development team configured in `project.yml` so the login-keychain ACL trusts rebuilt Debug apps after clicking **Always Allow** once. Set `DEVELOPMENT_TEAM` to your own team if building elsewhere. Because each Release signature changes, macOS may ask for Keychain access to stored account credentials after installing a new release.
+
+The app currently ships with App Sandbox disabled (`com.apple.security.app-sandbox` is `false`). The Downloads and user-selected file entitlements and security-scoped bookmarks for custom download folders are in place for a future sandboxed build; single-instance enforcement activates an existing copy instead of terminating it.
 
 For the embedded Safari extension, run the built app once, then allow ad-hoc builds in Safari under **Settings → Developer → Allow unsigned extensions** (re-enable it after each Safari quit, or sign with a development team). Enable **SwifTube** in Safari → Settings → Extensions and allow access on the websites you browse.
 
@@ -195,9 +197,9 @@ Menu shortcuts: `⌘T` new tab, `⌘W` close tab/window, `⌃Tab` / `⇧⌃Tab` 
 | --- | --- |
 | SQLite database | `~/Library/Application Support/SwifTube/swiftube.sqlite3` |
 | Settings | `UserDefaults` (`com.tethgar.swiftube`, key `swiftube.settings.v1`), encoded as one JSON blob |
-| Signed-in Google accounts (TV grants and browser sessions) | `~/Library/Application Support/SwifTube/account.json` (owner-only permissions; no Keychain access) |
+| Signed-in Google accounts (TV grants and browser sessions) | macOS Keychain generic password (service `com.tethgar.swiftube.credentials`, account `account`); legacy `account.json` is migrated and deleted on first launch |
 | Single-instance lock | `~/Library/Application Support/SwifTube/instance.lock` |
-| Download folder | `~/Downloads/SwifTube` (configurable) |
+| Download folder | `~/Downloads/SwifTube` (configurable; custom folders are stored as security-scoped bookmarks) |
 | HTTP/image cache | System `URLCache` (anonymous requests) plus an in-memory `NSCache` (up to 96 MB / 512 images); auth sessions use ephemeral cookie/cache-isolated `URLSession`s |
 
 Without an account nothing in the library is uploaded anywhere; the only outbound requests are to YouTube/Google (including sign-in and suggestion fallback), SponsorBlock/DeArrow, Return YouTube Dislike, and yt-dlp when downloading or playing a signed-in browser-account fallback. When signed in, the account's YouTube data (Home feed, subscriptions, playlists, likes, search history, watch history import and playback/watchtime reporting for both TV and browser sign-ins) is exchanged with YouTube only.

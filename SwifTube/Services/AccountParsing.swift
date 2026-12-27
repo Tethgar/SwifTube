@@ -9,7 +9,7 @@ struct AccountInfo: Codable, Hashable, Sendable {
     var avatar: String?
 }
 
-/// A saved Google sign-in (TV OAuth grant + profile). Stored locally on disk.
+/// A saved Google sign-in (TV OAuth grant + profile). Stored in the macOS Keychain.
 struct StoredAccount: Codable, Equatable, Sendable {
     var accessToken: String
     var refreshToken: String
@@ -282,6 +282,17 @@ enum AccountParsing {
     static func browserIdentity(_ browser: BrowserAccount) -> String {
         let cookie = browser.cookies["SAPISID"] ?? browser.cookies["__Secure-3PAPISID"] ?? ""
         return "browser:" + (cookie.isEmpty ? (accountKey(for: browser.account) ?? "") : cookie)
+    }
+
+    /// Client context so YouTube's date-section grouping (for example the
+    /// History "Today" / "Yesterday" headings) uses the same local timezone as
+    /// the app instead of UTC.
+    static func timeZoneContextFields(timeZone: TimeZone = .autoupdatingCurrent,
+                                      now: Date = Date()) -> [String: Any] {
+        [
+            "timeZone": timeZone.identifier,
+            "utcOffsetMinutes": timeZone.secondsFromGMT(for: now) / 60,
+        ]
     }
 
     // MARK: Search history

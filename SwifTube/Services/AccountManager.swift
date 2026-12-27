@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import Observation
 import OSLog
+import Security
 
 private let accountLogger = Logger(subsystem: "com.swiftube.app", category: "AccountManager")
 
@@ -20,78 +21,113 @@ protocol AccountCredentialStore {
     func clear()
 }
 
-/// Stores the sign-in grants and browser sessions in a local JSON file under
-/// Application Support. Kept out of the Keychain so launching the app never
-/// triggers a Keychain access prompt.
-final class FileCredentialStore: AccountCredentialStore {
-    private let url: URL?
+/// Stores the account state (TV OAuth grants and browser session cookies) as a
+/// single generic password item in the user's login Keychain. On first launch
+/// after upgrading from the old file-based store, an existing `account.json`
+/// is copied into the Keychain and then deleted.
+final class KeychainCredentialStore: AccountCredentialStore {
+    private static let defaultService = "com.tethgar.swiftube.credentials"
+    private static let defaultAccount = "account"
 
-    init(url: URL? = nil) {
-        if let url {
-            self.url = url
+    private let baseQuery: [String: Any]
+    private let legacyFileURL: URL?
+
+    init(service: String = KeychainCredentialStore.defaultService,
+         account: String = KeychainCredentialStore.defaultAccount,
+         legacyFileURL: URL? = nil) {
+        baseQuery = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let legacyFileURL {
+            self.legacyFileURL = legacyFileURL
         } else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            self.url = support.appendingPathComponent("SwifTube", isDirectory: true)
+            self.legacyFileURL = support.appendingPathComponent("SwifTube", isDirectory: true)
                 .appendingPathComponent("account.json")
         } else {
-            accountLogger.error("Application Support directory unavailable; refusing to persist credentials in temp storage.")
-            self.url = nil
+            self.legacyFileURL = nil
         }
     }
 
     func load() -> Data? {
-        guard let url else { return nil }
-        return try? Data(contentsOf: url)
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data else {
+                accountLogger.error("Keychain returned an unexpected credential item type.")
+                return nil
+            }
+            removeLegacyFile()
+            return data
+        case errSecItemNotFound:
+            return migrateLegacyFileIfPresent()
+        default:
+            accountLogger.error("Failed to read credentials from Keychain: \(status)")
+            return nil
+        }
     }
 
     func save(_ data: Data) {
-        guard let url else { return }
-        let directory = url.deletingLastPathComponent()
-        let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: directory.path) {
-            do {
-                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-            } catch {
-                accountLogger.error("Failed to create account directory: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-        }
-        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let temp = directory.appendingPathComponent(".account-\(UUID().uuidString).tmp")
-        guard fileManager.createFile(atPath: temp.path, contents: nil,
-                                     attributes: [.posixPermissions: 0o600]) else {
-            accountLogger.error("Failed to create temporary credential file")
+        guard write(data) else {
+            accountLogger.error("Failed to save credentials to Keychain.")
             return
-        }
-        do {
-            let handle = try FileHandle(forWritingTo: temp)
-            do {
-                try handle.write(contentsOf: data)
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            if fileManager.fileExists(atPath: url.path) {
-                _ = try fileManager.replaceItemAt(url, withItemAt: temp)
-            } else {
-                try fileManager.moveItem(at: temp, to: url)
-            }
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        } catch {
-            // A failed write leaves the previous session untouched; the next
-            // sign-in attempt will try again.
-            accountLogger.error("Failed to save credentials: \(error.localizedDescription, privacy: .public)")
-            try? fileManager.removeItem(at: temp)
         }
     }
 
+    private func write(_ data: Data) -> Bool {
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        var status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var query = baseQuery
+            query[kSecValueData as String] = data
+            query[kSecAttrLabel as String] = "SwifTube Account Credentials"
+            query[kSecAttrDescription as String] = "YouTube account grants and browser session cookies"
+            // Legacy login-keychain item: no data-protection keychain
+            // attributes; access is governed by the app's signed ACL.
+            status = SecItemAdd(query as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else {
+            accountLogger.error("Keychain write failed: \(status)")
+            return false
+        }
+        removeLegacyFile()
+        return true
+    }
+
     func clear() {
-        guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            accountLogger.error("Failed to clear credentials from Keychain: \(status)")
+        }
+        removeLegacyFile()
+    }
+
+    /// Copies credentials left by the old file-based store into the Keychain
+    /// before removing the plaintext file. The file is kept if the Keychain
+    /// write fails so a later launch can retry the migration.
+    private func migrateLegacyFileIfPresent() -> Data? {
+        guard let legacyFileURL, let data = try? Data(contentsOf: legacyFileURL) else { return nil }
+        if write(data) {
+            accountLogger.info("Migrated account credentials from account.json to the Keychain.")
+        } else {
+            accountLogger.error("Could not migrate account credentials to the Keychain; keeping legacy file for retry.")
+        }
+        return data
+    }
+
+    private func removeLegacyFile() {
+        guard let legacyFileURL else { return }
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: legacyFileURL.path) else { return }
         do {
-            try FileManager.default.removeItem(at: url)
+            try fileManager.removeItem(at: legacyFileURL)
         } catch {
-            accountLogger.error("Failed to clear credentials: \(error.localizedDescription, privacy: .public)")
+            accountLogger.error("Failed to remove legacy credential file: \(error.localizedDescription, privacy: .public)")
         }
     }
 }
@@ -100,6 +136,7 @@ final class FileCredentialStore: AccountCredentialStore {
 final class MemoryCredentialStore: AccountCredentialStore {
     private var data: Data?
     init(initial: Data? = nil) { data = initial }
+    var savedData: Data? { data }
     func load() -> Data? { data }
     func save(_ newData: Data) { data = newData }
     func clear() { data = nil }
@@ -119,6 +156,10 @@ final class AccountManager {
 
     private static let subscriptionsRecordKey = "account_subscriptions"
     private static let historySyncAccountKey = "history_sync_account"
+    /// One-time marker set after a complete history scan made with the local
+    /// timezone in the request context. Older imports grouped History headings
+    /// in UTC, which placed local evening watches under the previous day.
+    private static let historyTimeZoneSyncKey = "history_timezone_sync_v1"
     private static let historyImportLanguage = "en"
 
     private struct HistoryImportWaiter {
@@ -182,7 +223,7 @@ final class AccountManager {
         var saved: [StoredCredential] = []
     }
 
-    init(credentials: AccountCredentialStore = FileCredentialStore()) {
+    init(credentials: AccountCredentialStore = KeychainCredentialStore()) {
         self.credentials = credentials
         let oauth = URLSessionConfiguration.ephemeral
         oauth.timeoutIntervalForRequest = 20
@@ -593,8 +634,16 @@ final class AccountManager {
         return nil
     }
 
-    private nonisolated static func tvContext(language: String, region: String) -> [String: Any] {
-        ["client": ["clientName": "TVHTML5", "clientVersion": AccountParsing.tvVersion, "hl": language, "gl": region]]
+    nonisolated static func makeTVContext(language: String, region: String,
+                                          timeZone: TimeZone = .autoupdatingCurrent) -> [String: Any] {
+        var client: [String: Any] = [
+            "clientName": "TVHTML5",
+            "clientVersion": AccountParsing.tvVersion,
+            "hl": language,
+            "gl": region,
+        ]
+        client.merge(AccountParsing.timeZoneContextFields(timeZone: timeZone)) { _, new in new }
+        return ["client": client]
     }
 
     /// Authorized call to the TV Innertube client for the active account.
@@ -605,7 +654,7 @@ final class AccountManager {
 
     private func tvCall(_ endpoint: String, body: sending [String: Any], token: String,
                         language: String? = nil) async throws -> JSONValue {
-        let context = Self.tvContext(language: language ?? client.language, region: client.region)
+        let context = Self.makeTVContext(language: language ?? client.language, region: client.region)
         let payload = Self.mergeContext(body, context: context)
         let headers = [
             "User-Agent": AccountParsing.tvUserAgent,
@@ -951,8 +1000,10 @@ final class AccountManager {
         // automatic refreshes walk from the newest page only until they reach
         // an entry already present. Missing reconciliation metadata (upgrade
         // or account switch) and legacy rows still trigger a full backfill.
+        let timeZoneSynced = library.kvValue(forKey: Self.historyTimeZoneSyncKey) != nil
         let canStopAtKnownEntry = !existingHistoryIDs.isEmpty
             && library.kvValue(forKey: Self.historySyncAccountKey) == identity
+            && timeZoneSynced
             && !library.hasLegacyImportedHistory
         var requestedIDs = Set<String>()
         var allFresh: [RemoteHistoryEntry] = []
@@ -1016,6 +1067,7 @@ final class AccountManager {
         }
         if scanComplete, !allFresh.isEmpty, activeIdentity == identity {
             library.setKV(identity, forKey: Self.historySyncAccountKey)
+            library.setKV("1", forKey: Self.historyTimeZoneSyncKey)
         }
         let capped = Array(allFresh.prefix(Self.maxHistoryImportEntries))
         guard !capped.isEmpty, activeIdentity == identity else { return 0 }

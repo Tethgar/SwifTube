@@ -28,19 +28,22 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         // If another copy of SwifTube (for example an older build) is already
-        // running, force Launch Services to start the containing app. Its
-        // single-instance guard replaces the stale copy and keeps one instance.
+        // running, target that running copy directly so Launch Services delivers
+        // the link to it. The single-instance guard never terminates other
+        // copies (Apple Events automation is unavailable in sandboxed builds),
+        // so forcing a new instance here would defer and exit before receiving
+        // the URL. If Launch Services does launch this copy instead, its
+        // deferred launch forwards the URL via distributed notification.
         let hostBundleID = Bundle(url: hostApp)?.bundleIdentifier ?? "com.tethgar.swiftube"
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: hostBundleID)
             .filter { !$0.isTerminated }
-        if !running.isEmpty, running.contains(where: { Self.isDifferentApp($0, from: hostApp) }) {
-            configuration.createsNewApplicationInstance = true
-        }
+        let differentRunningCopy = running.first { Self.isDifferentApp($0, from: hostApp) }
+        let targetApp = differentRunningCopy?.bundleURL ?? hostApp
 
         logger.info("Opening YouTube link in SwifTube: \(deepLink.absoluteString, privacy: .private)")
         let logger = self.logger
         let contextBox = ExtensionContextBox(context: context)
-        NSWorkspace.shared.open([deepLink], withApplicationAt: hostApp, configuration: configuration) { _, error in
+        let completion: (NSRunningApplication?, Error?) -> Void = { _, error in
             if let error {
                 logger.error("Failed to open SwifTube: \(error.localizedDescription, privacy: .public)")
             }
@@ -49,6 +52,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 Self.complete(contextBox.context, opened: opened)
             }
         }
+        NSWorkspace.shared.open([deepLink], withApplicationAt: targetApp, configuration: configuration, completionHandler: completion)
     }
 
     nonisolated private static func complete(_ context: NSExtensionContext, opened: Bool) {

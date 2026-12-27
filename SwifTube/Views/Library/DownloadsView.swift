@@ -18,7 +18,7 @@ struct DownloadsView: View {
                     )
                     Spacer()
                     Button {
-                        openFolder(app.settings.data.downloadDirectory)
+                        app.downloads.openDownloadFolder()
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: "folder").font(.system(size: 12.5, weight: .semibold))
@@ -194,11 +194,6 @@ struct DownloadsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(theme)
         }
-    }
-
-    private func openFolder(_ path: String) {
-        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 }
 

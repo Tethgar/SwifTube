@@ -949,16 +949,21 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: app.settings.data.downloadDirectory)
+        let folder = app.settings.resolvedDownloadFolder()
+        let access = folder.beginAccess()
+        panel.directoryURL = folder.url
         panel.prompt = "Choose"
-        if panel.runModal() == .OK, let url = panel.url {
-            app.settings.data.downloadDirectory = url.path
+        let response = withExtendedLifetime(access) { panel.runModal() }
+        guard response == .OK, let url = panel.url else { return }
+        do {
+            try app.settings.setDownloadDirectory(url)
+        } catch {
+            app.showToast("Could not save folder access: \(error.localizedDescription)", style: .error)
         }
     }
 
     private func openDownloadFolder() {
-        try? FileManager.default.createDirectory(atPath: app.settings.data.downloadDirectory, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: app.settings.data.downloadDirectory))
+        app.downloads.openDownloadFolder()
     }
 
     // MARK: - About

@@ -2308,6 +2308,47 @@ struct BrandingSettingsTests {
         #expect(settings.data.brandingMode == .swiftube)
     }
 
+    @Test func downloadFolderBookmarkPersistsAndResolves() throws {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftube-download-folder-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let settings = AppSettings(store: defaults)
+        try settings.setDownloadDirectory(directory)
+        let bookmark = try #require(settings.data.downloadDirectoryBookmark)
+        #expect(!bookmark.isEmpty)
+        #expect(settings.data.downloadDirectory == directory.standardizedFileURL.path)
+        let resolved = settings.resolvedDownloadFolder()
+        #expect(resolved.url.standardizedFileURL.path == directory.standardizedFileURL.path)
+        #expect(resolved.requiresSecurityScope)
+
+        let reopened = AppSettings(store: defaults)
+        #expect(reopened.data.downloadDirectoryBookmark == bookmark)
+        let reopenedFolder = reopened.resolvedDownloadFolder()
+        #expect(reopenedFolder.url.standardizedFileURL.path == directory.standardizedFileURL.path)
+        #expect(reopenedFolder.requiresSecurityScope)
+
+        // The default Downloads folder relies on the Downloads entitlement and
+        // does not keep a security-scoped bookmark.
+        let defaultURL = URL(fileURLWithPath: AppSettingsData.defaultDownloadDirectory, isDirectory: true)
+        try settings.setDownloadDirectory(defaultURL)
+        #expect(settings.data.downloadDirectoryBookmark == nil)
+        let defaultFolder = settings.resolvedDownloadFolder()
+        #expect(defaultFolder.url.path == defaultURL.path)
+        #expect(!defaultFolder.requiresSecurityScope)
+
+        // Legacy saves with only a raw path still resolve for non-sandboxed runs.
+        defaults.set(Data(#"{"downloadDirectory":"/tmp/swiftube-legacy-downloads"}"#.utf8),
+                     forKey: AppSettings.storageKey)
+        let legacy = AppSettings(store: defaults)
+        let legacyFolder = legacy.resolvedDownloadFolder()
+        #expect(legacyFolder.url.path == "/tmp/swiftube-legacy-downloads")
+        #expect(!legacyFolder.requiresSecurityScope)
+    }
+
     @Test func brandingChoicesPersistAcrossLaunches() {
         let (defaults, name) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: name) }
@@ -3251,6 +3292,7 @@ struct AccountTests {
         let knownWatchedAt = store.historyEntry(for: known.id)!.watchedAt
         let identity = try #require(manager.activeIdentity)
         store.setKV(identity, forKey: "history_sync_account")
+        store.setKV("1", forKey: "history_timezone_sync_v1")
 
         var requestedTokens: [String?] = []
         manager.historyPageFetcher = { body in
@@ -3301,6 +3343,87 @@ struct AccountTests {
         #expect(newEntry.watchedAt >= todayStart && newEntry.watchedAt <= nowInt)
         #expect(store.historyEntry(for: known.id)?.watchedAt == knownWatchedAt)
         #expect(store.historyEntry(for: "shouldNot01") == nil)
+    }
+
+    @Test @MainActor func historyImportFullScansOnceAfterTimeZoneFix() async throws {
+        let browserJSON = """
+        {"active":{"browser":{"_0":{"account":{"name":"Test User","handle":"@test","avatar":null},"cookies":{"SID":"sid-value","SAPISID":"sapi-value"}}}},"saved":[]}
+        """
+        let manager = AccountManager(credentials: MemoryCredentialStore(initial: Data(browserJSON.utf8)))
+        let path = NSTemporaryDirectory() + "swiftube-tests-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = LibraryStore(path: path)
+        let calendar = Calendar.current
+        let now = Date()
+        let todayStart = Int(calendar.startOfDay(for: now).timeIntervalSince1970)
+        let yesterdayStart = Int(calendar.date(byAdding: .day, value: -1,
+                                               to: calendar.startOfDay(for: now))!.timeIntervalSince1970)
+        let known = VideoItem(id: "knownVid001", title: "Known", durationSeconds: 300)
+        let older = VideoItem(id: "olderVid001", title: "Older", durationSeconds: 300)
+        #expect(store.mergeRemoteHistory([
+            RemoteHistoryEntry(video: known, watchedDay: yesterdayStart),
+            RemoteHistoryEntry(video: older, watchedDay: yesterdayStart),
+        ], importedAt: Int(now.timeIntervalSince1970)) == 2)
+        let identity = try #require(manager.activeIdentity)
+        // Simulate a library imported before the local-timezone request fix:
+        // the account scan was complete, but the timezone repair never ran.
+        store.setKV(identity, forKey: "history_sync_account")
+
+        func section(_ title: String, _ ids: [String]) -> [String: Any] {
+            [
+                "itemSectionRenderer": [
+                    "header": ["itemSectionHeaderRenderer": ["title": ["simpleText": title]]],
+                    "contents": ids.map { id in
+                        ["videoRenderer": ["videoId": id, "title": ["simpleText": id]]]
+                    },
+                ],
+            ]
+        }
+        var requestedTokens: [String?] = []
+        manager.historyPageFetcher = { body in
+            let token = body["continuation"] as? String
+            requestedTokens.append(token)
+            let root: [String: Any] = token == nil
+                ? ["contents": [
+                    "twoColumnBrowseResultsRenderer": [
+                        "tabs": [[
+                            "tabRenderer": [
+                                "content": [
+                                    "sectionListRenderer": [
+                                        "contents": [
+                                            section("Today", ["newToday001", "knownVid001"]),
+                                            ["continuationItemRenderer": [
+                                                "continuationEndpoint": ["continuationCommand": ["token": "older-page"]],
+                                            ]],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ]],
+                    ],
+                ]]
+                : ["onResponseReceivedActions": [[
+                    "appendContinuationItemsAction": [
+                        "continuationItems": [section("Yesterday", ["olderVid001"])],
+                    ],
+                ]]]
+            let data = try JSONSerialization.data(withJSONObject: root)
+            return try JSONValue.parse(data)
+        }
+        let imported = await manager.importWatchHistory(into: store)
+        #expect(requestedTokens == [nil, "older-page"], "runs one full scan to relabel older imports")
+        #expect(imported == 2)
+        #expect(store.kvValue(forKey: "history_timezone_sync_v1") == "1")
+        let knownAfter = try #require(store.historyEntry(for: "knownVid001"))
+        #expect(calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(knownAfter.watchedAt)))
+            == calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(todayStart))))
+        #expect(store.historyEntry(for: "newToday001") != nil)
+        #expect(store.historyEntry(for: "olderVid001") != nil)
+
+        // Later automatic refreshes return to incremental single-page imports.
+        requestedTokens.removeAll()
+        _ = await manager.importWatchHistory(into: store)
+        #expect(requestedTokens == [nil])
     }
 
     @Test @MainActor func historyImportCoalescesConcurrentRefreshes() async throws {
@@ -3896,6 +4019,26 @@ struct AccountTests {
         #expect(!afterSignOut.isSignedIn)
     }
 
+    @Test func innerTubeContextsIncludeLocalTimeZone() throws {
+        let timeZone = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        let fields = AccountParsing.timeZoneContextFields(
+            timeZone: timeZone,
+            now: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        #expect(fields["timeZone"] as? String == "Asia/Kolkata")
+        #expect(fields["utcOffsetMinutes"] as? Int == 330)
+
+        let web = InnerTubeClient.makeWebContext(language: "en", region: "US", timeZone: timeZone)
+        let webClient = try #require(web["client"] as? [String: Any])
+        #expect(webClient["timeZone"] as? String == "Asia/Kolkata")
+        #expect(webClient["utcOffsetMinutes"] as? Int == 330)
+
+        let tv = AccountManager.makeTVContext(language: "en", region: "US", timeZone: timeZone)
+        let tvClient = try #require(tv["client"] as? [String: Any])
+        #expect(tvClient["timeZone"] as? String == "Asia/Kolkata")
+        #expect(tvClient["utcOffsetMinutes"] as? Int == 330)
+    }
+
     @Test func browserSignInHelpersAndWebAccountParsing() throws {
         let cookies = [
             "SAPISID": "s",
@@ -3980,34 +4123,62 @@ struct AccountTests {
         #expect(!AccountManager(credentials: store).isSignedIn)
     }
 
-    @Test func credentialFileStorePersistsWithoutKeychain() {
+    @Test func keychainCredentialStorePersistsAndClears() throws {
+        let service = "com.tethgar.swiftube.tests.\(UUID().uuidString)"
         let directory = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("swiftube-credential-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("swiftube-legacy-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("account.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyURL = directory.appendingPathComponent("account.json")
         let expiry = Int(Date().timeIntervalSince1970) + 3600
+        let store = KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL)
+        defer { store.clear() }
 
-        let manager = AccountManager(credentials: FileCredentialStore(url: url))
+        let manager = AccountManager(credentials: store)
         #expect(!manager.isSignedIn)
         manager.activate(StoredAccount(accessToken: "a", refreshToken: "r", expiresAt: expiry,
-                                       account: AccountInfo(name: "Disk User", handle: "@disk", avatar: nil)))
-        #expect(FileManager.default.fileExists(atPath: url.path))
-        let fileAttributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let permissions = fileAttributes?[.posixPermissions] as? NSNumber
-        #expect(permissions?.intValue == 0o600)
-        let directoryPermissions = (try? FileManager.default.attributesOfItem(atPath: directory.path))?[.posixPermissions] as? NSNumber
-        #expect(directoryPermissions?.intValue == 0o700)
+                                       account: AccountInfo(name: "Keychain User", handle: "@keychain", avatar: nil)))
+        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
 
-        let reopened = AccountManager(credentials: FileCredentialStore(url: url))
-        #expect(reopened.account?.name == "Disk User")
+        let reopened = AccountManager(credentials: KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL))
+        #expect(reopened.account?.name == "Keychain User")
         reopened.activate(StoredAccount(accessToken: "b", refreshToken: "r2", expiresAt: expiry,
-                                        account: AccountInfo(name: "Disk User 2", handle: "@disk2", avatar: nil)))
-        #expect(reopened.otherAccounts.map(\.name) == ["Disk User"])
-        let reopenedAgain = AccountManager(credentials: FileCredentialStore(url: url))
-        #expect(reopenedAgain.account?.name == "Disk User 2")
-        #expect((try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber == 0o600)
+                                        account: AccountInfo(name: "Keychain User 2", handle: "@keychain2", avatar: nil)))
+        #expect(reopened.otherAccounts.map(\.name) == ["Keychain User"])
+        let reopenedAgain = AccountManager(credentials: KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL))
+        #expect(reopenedAgain.account?.name == "Keychain User 2")
         reopenedAgain.signOut()
-        #expect(!AccountManager(credentials: FileCredentialStore(url: url)).isSignedIn)
+        #expect(KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL).load() == nil)
+        #expect(!AccountManager(credentials: KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL)).isSignedIn)
+    }
+
+    @Test func keychainCredentialStoreMigratesLegacyFileAndDeletesIt() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("swiftube-credential-migration-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyURL = directory.appendingPathComponent("account.json")
+        let service = "com.tethgar.swiftube.tests.\(UUID().uuidString)"
+        let expiry = Int(Date().timeIntervalSince1970) + 3600
+
+        // Seed the old plaintext file with the blob AccountManager used to write.
+        let memory = MemoryCredentialStore()
+        let seedManager = AccountManager(credentials: memory)
+        seedManager.activate(StoredAccount(accessToken: "a", refreshToken: "r", expiresAt: expiry,
+                                           account: AccountInfo(name: "Legacy User", handle: "@legacy", avatar: nil)))
+        let legacyData = try #require(memory.savedData)
+        try legacyData.write(to: legacyURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: legacyURL.path)
+
+        let store = KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL)
+        defer { store.clear() }
+        let migrated = AccountManager(credentials: store)
+        #expect(migrated.account?.name == "Legacy User")
+        #expect(!FileManager.default.fileExists(atPath: legacyURL.path))
+
+        // The migrated account is read from the Keychain without the legacy file.
+        let reopened = AccountManager(credentials: KeychainCredentialStore(service: service, account: "account", legacyFileURL: legacyURL))
+        #expect(reopened.account?.name == "Legacy User")
     }
 
     @Test func accountPlaylistsIncludeWebLockupLayout() throws {

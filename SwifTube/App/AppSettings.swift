@@ -164,13 +164,74 @@ struct AppSettingsData: Codable, Equatable, Sendable {
 
     // Downloads
     var downloadDirectory: String = AppSettingsData.defaultDownloadDirectory
+    /// Security-scoped bookmark for a user-selected download folder outside
+    /// `~/Downloads`. Nil for the default folder (covered by the Downloads
+    /// entitlement) or legacy settings saved before bookmarks were stored.
+    var downloadDirectoryBookmark: Data? = nil
     var downloadQuality: String = DownloadQuality.best.rawValue
     var ytDlpPath: String = ""
 
-    static var defaultDownloadDirectory: String {
+    static var downloadsDirectoryURL: URL {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
-        return downloads.appendingPathComponent("SwifTube", isDirectory: true).path
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads", isDirectory: true)
+        return downloads.standardizedFileURL
+    }
+
+    static var defaultDownloadDirectory: String {
+        downloadsDirectoryURL.appendingPathComponent("SwifTube", isDirectory: true).path
+    }
+
+    static func downloadDirectoryURL(forPath path: String) -> URL {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard !expanded.isEmpty else {
+            return downloadsDirectoryURL.appendingPathComponent("SwifTube", isDirectory: true)
+        }
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+
+    /// Whether `url` is inside the user's Downloads directory, which the
+    /// Downloads entitlement already covers without a security-scoped bookmark.
+    static func isInsideDownloadsDirectory(_ url: URL) -> Bool {
+        let root = downloadsDirectoryURL.path
+        let target = url.standardizedFileURL.path
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        return target == root || target.hasPrefix(prefix)
+    }
+}
+
+/// A resolved download folder plus the bookmark (when one is required) used
+/// to create scoped accesses for file operations.
+struct ResolvedDownloadFolder {
+    let url: URL
+    let bookmarkData: Data?
+
+    var requiresSecurityScope: Bool { bookmarkData != nil }
+
+    func beginAccess() -> DownloadFolderAccess {
+        DownloadFolderAccess(url: url, securityScoped: requiresSecurityScope)
+    }
+}
+
+/// Keeps security-scoped access alive for the duration of a file or download
+/// operation. Closing the access in `deinit` balances `startAccessing...`.
+final class DownloadFolderAccess {
+    private let url: URL
+    private let didStartAccessing: Bool
+
+    init(url: URL, securityScoped: Bool) {
+        self.url = url
+        if securityScoped {
+            didStartAccessing = url.startAccessingSecurityScopedResource()
+        } else {
+            didStartAccessing = false
+        }
+    }
+
+    deinit {
+        if didStartAccessing {
+            url.stopAccessingSecurityScopedResource()
+        }
     }
 }
 
@@ -244,6 +305,70 @@ final class AppSettings {
 
     func reset() {
         data = AppSettingsData()
+    }
+
+    /// Saves a folder chosen in `NSOpenPanel`. Custom folders outside
+    /// `~/Downloads` are persisted as a security-scoped bookmark so the
+    /// sandbox can reach them again after relaunching.
+    func setDownloadDirectory(_ url: URL) throws {
+        let target = url.standardizedFileURL
+        let bookmark: Data?
+        if AppSettingsData.isInsideDownloadsDirectory(target) {
+            bookmark = nil
+        } else {
+            bookmark = try target.bookmarkData(
+                options: [.withSecurityScope],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
+        var updated = data
+        updated.downloadDirectory = target.path
+        updated.downloadDirectoryBookmark = bookmark
+        data = updated
+    }
+
+    /// Resolves the configured download folder, refreshing a stale
+    /// security-scoped bookmark when possible. Callers must keep the returned
+    /// access token alive while touching files in the folder.
+    func resolvedDownloadFolder() -> ResolvedDownloadFolder {
+        if let bookmark = data.downloadDirectoryBookmark {
+            do {
+                var isStale = false
+                let url = try URL(
+                    resolvingBookmarkData: bookmark,
+                    options: [.withSecurityScope],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                )
+                if isStale {
+                    let access = DownloadFolderAccess(url: url, securityScoped: true)
+                    var refreshed: Data?
+                    withExtendedLifetime(access) {
+                        refreshed = try? url.bookmarkData(
+                            options: [.withSecurityScope],
+                            includingResourceValuesForKeys: nil,
+                            relativeTo: nil
+                        )
+                    }
+                    if let refreshed {
+                        var updated = data
+                        updated.downloadDirectory = url.path
+                        updated.downloadDirectoryBookmark = refreshed
+                        data = updated
+                        return ResolvedDownloadFolder(url: url, bookmarkData: refreshed)
+                    }
+                }
+                return ResolvedDownloadFolder(url: url, bookmarkData: bookmark)
+            } catch {
+                // Corrupt or unavailable bookmark: fall back to the recorded
+                // path so legacy/non-sandboxed setups still work.
+            }
+        }
+        return ResolvedDownloadFolder(
+            url: AppSettingsData.downloadDirectoryURL(forPath: data.downloadDirectory),
+            bookmarkData: nil
+        )
     }
 
     var resolvedColorScheme: ColorScheme? {

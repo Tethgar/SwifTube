@@ -7,25 +7,51 @@ fileprivate struct MainQueueNotificationBox: @unchecked Sendable {
     let note: Notification
 }
 
+private let forwardOpenURLNotification = Notification.Name("com.tethgar.swiftube.forward-open-url")
+private let forwardOpenURLKey = "url"
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) lazy var appState = AppState()
     private var instanceLock: SingleInstanceLock?
     private var searchMenuController: SearchMenuController?
+    private static var pendingLaunchLock: SingleInstanceLock?
+    private static var hasPendingLaunch = false
     nonisolated(unsafe) private var menuObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var activationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var forwardedURLsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var reinstallWorkItem: DispatchWorkItem?
+
+    static func configureLaunch(lock: SingleInstanceLock?) {
+        pendingLaunchLock = lock
+        hasPendingLaunch = true
+    }
 
     override init() {
         super.init()
-        guard SingleInstanceGuard.shouldEnforce else { return }
-        switch SingleInstanceGuard.claimInstance() {
-        case .acquired(let lock):
-            instanceLock = lock
-        case .deferToExisting:
-            exit(EXIT_SUCCESS)
-        case .unavailable:
-            instanceLock = nil
+        guard Self.hasPendingLaunch else { return }
+        instanceLock = Self.pendingLaunchLock
+        Self.pendingLaunchLock = nil
+        Self.hasPendingLaunch = false
+        observeForwardedURLs()
+    }
+
+    private func observeForwardedURLs() {
+        guard forwardedURLsObserver == nil else { return }
+        forwardedURLsObserver = DistributedNotificationCenter.default().addObserver(
+            forName: forwardOpenURLNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let box = MainQueueNotificationBox(note: note)
+            MainActor.assumeIsolated {
+                guard let self,
+                      let rawURL = box.note.userInfo?[forwardOpenURLKey] as? String,
+                      let url = URL(string: rawURL) else { return }
+                MainWindowRouter.shared.openMainWindow()
+                self.appState.syncHistoryOnOpen()
+                self.appState.handleIncomingURL(url)
+            }
         }
     }
 
@@ -66,6 +92,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     deinit {
         if let activationObserver {
             NotificationCenter.default.removeObserver(activationObserver)
+        }
+        if let forwardedURLsObserver {
+            DistributedNotificationCenter.default().removeObserver(forwardedURLsObserver)
         }
         menuObservers.forEach(NotificationCenter.default.removeObserver)
         reinstallWorkItem?.cancel()
@@ -295,7 +324,77 @@ enum AppWindowMetrics {
     }
 }
 
+/// Minimal AppKit host used when a secondary launch is handing open-URL events
+/// to the already-running instance. It never initializes the SwiftUI app,
+/// AppState, database, or Keychain.
+@MainActor
+private final class DeferredInstanceDelegate: NSObject, NSApplicationDelegate {
+    private var exitWorkItem: DispatchWorkItem?
+
+    private func scheduleExit(after delay: TimeInterval) {
+        exitWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            exit(EXIT_SUCCESS)
+        }
+        exitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let center = DistributedNotificationCenter.default()
+        for url in urls {
+            center.postNotificationName(
+                forwardOpenURLNotification,
+                object: nil,
+                userInfo: [forwardOpenURLKey: url.absoluteString],
+                deliverImmediately: true
+            )
+        }
+        scheduleExit(after: 0.1)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Give Launch Services a short window to deliver open-URL events to
+        // this secondary process, then exit.
+        scheduleExit(after: 0.35)
+    }
+}
+
+@MainActor
+private enum DeferredInstanceForwarder {
+    static func run() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let delegate = DeferredInstanceDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+        exit(EXIT_SUCCESS)
+    }
+}
+
 @main
+struct SwifTubeLauncher {
+    @MainActor
+    static func main() {
+        guard SingleInstanceGuard.shouldEnforce else {
+            SwifTubeApp.main()
+            return
+        }
+        switch SingleInstanceGuard.claimInstance() {
+        case .acquired(let lock):
+            AppDelegate.configureLaunch(lock: lock)
+            SwifTubeApp.main()
+        case .deferToExisting:
+            DeferredInstanceForwarder.run()
+        case .unavailable:
+            AppDelegate.configureLaunch(lock: nil)
+            SwifTubeApp.main()
+        }
+    }
+}
+
 struct SwifTubeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 

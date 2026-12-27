@@ -38,9 +38,10 @@ final class SingleInstanceLock {
     }
 }
 
-/// Enforces a single SwifTube process. Launching the same app bundle again
-/// activates it; launching a newer/different copy replaces stale instances so
-/// links from a build's Safari extension always open that build.
+/// Enforces a single SwifTube process. Launching another copy activates the
+/// existing instance and exits the new one. It never terminates other copies:
+/// doing so needs Apple Events automation permission, which is unavailable in
+/// a sandboxed Mac App Store build.
 @MainActor
 enum SingleInstanceGuard {
     /// Automated tests and SwiftUI previews host the app executable without
@@ -63,22 +64,11 @@ enum SingleInstanceGuard {
             .appendingPathComponent("instance.lock")
     }
 
-    static var currentAppURL: URL {
-        Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
-    }
-
     static func otherRunningInstances() -> [NSRunningApplication] {
         guard let bundleID = Bundle.main.bundleIdentifier else { return [] }
         let currentPID = ProcessInfo.processInfo.processIdentifier
         return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
-    }
-
-    static func isSameApplication(_ app: NSRunningApplication) -> Bool {
-        guard let url = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else {
-            return false
-        }
-        return url.path == currentAppURL.path
     }
 
     enum StartupResult {
@@ -88,16 +78,17 @@ enum SingleInstanceGuard {
     }
 
     /// Makes the advisory lock the source of truth for single-instance
-    /// startup. A same-path copy is activated; a stale different-path copy is
-    /// terminated while this process holds the lock, so two copies cannot both
-    /// continue.
+    /// startup. An existing copy is activated and this launch defers to it;
+    /// cross-copy termination is avoided so sandboxed builds need no Apple
+    /// Events automation permission.
     static func claimInstance() -> StartupResult {
-        var replacementAttempts = 0
-        var deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(2.0)
         while true {
             switch SingleInstanceLock.acquire(at: lockFileURL) {
             case .acquired(let lock):
-                return resolveWithLock(lock, replacementAttempts: &replacementAttempts)
+                // No other instance holds the lock. A concurrently launching
+                // copy will see it and defer, so never defer to that copy here.
+                return .acquired(lock)
             case .unavailable:
                 if let existing = otherRunningInstances().first {
                     existing.activate(options: [.activateAllWindows])
@@ -105,62 +96,15 @@ enum SingleInstanceGuard {
                 }
                 return .unavailable
             case .alreadyHeld:
-                if let same = otherRunningInstances().first(where: isSameApplication) {
-                    same.activate(options: [.activateAllWindows])
+                if let existing = otherRunningInstances().first {
+                    existing.activate(options: [.activateAllWindows])
                     return .deferToExisting
-                }
-                if let stale = otherRunningInstances().first(where: { !isSameApplication($0) }) {
-                    if replacementAttempts >= 3 || !terminate(stale) {
-                        stale.activate(options: [.activateAllWindows])
-                        return .deferToExisting
-                    }
-                    replacementAttempts += 1
-                    // Give the kernel a fresh window to reap the terminated process's lock fd.
-                    deadline = Date().addingTimeInterval(1.5)
-                    continue
                 }
                 // The lock holder may still be registering with LaunchServices.
                 if Date() >= deadline { return .deferToExisting }
                 RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             }
         }
-    }
-
-    private static func resolveWithLock(_ lock: SingleInstanceLock,
-                                        replacementAttempts: inout Int) -> StartupResult {
-        if let same = otherRunningInstances().first(where: isSameApplication) {
-            same.activate(options: [.activateAllWindows])
-            return .deferToExisting
-        }
-        for stale in otherRunningInstances() where !isSameApplication(stale) {
-            guard replacementAttempts < 3, terminate(stale) else {
-                stale.activate(options: [.activateAllWindows])
-                return .deferToExisting
-            }
-            replacementAttempts += 1
-        }
-        if let remaining = otherRunningInstances().first {
-            remaining.activate(options: [.activateAllWindows])
-            return .deferToExisting
-        }
-        return .acquired(lock)
-    }
-
-    private static func terminate(_ app: NSRunningApplication) -> Bool {
-        if app.isTerminated { return true }
-        _ = app.terminate()
-        if waitForTermination(app, timeout: 1.0) { return true }
-        _ = app.forceTerminate()
-        return waitForTermination(app, timeout: 0.6)
-    }
-
-    private static func waitForTermination(_ app: NSRunningApplication, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !app.isTerminated {
-            if Date() >= deadline { return false }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
-        return true
     }
 }
 

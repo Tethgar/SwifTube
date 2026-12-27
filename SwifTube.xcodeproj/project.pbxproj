@@ -468,15 +468,12 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					190480BE2B742F3A5CBB02D6 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					B5BF7AE308F438881860D424 = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					FA9A67CAD4255428F619A81C = {
-						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -728,12 +725,12 @@
 				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = D22C86B4FC;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;

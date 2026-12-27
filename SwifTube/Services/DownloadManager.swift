@@ -61,6 +61,7 @@ final class DownloadManager {
     @ObservationIgnored private var buffers: [UUID: Data] = [:]
     @ObservationIgnored private var finalPaths: [UUID: String] = [:]
     @ObservationIgnored private var taskDirectories: [UUID: String] = [:]
+    @ObservationIgnored private var folderAccess: [UUID: DownloadFolderAccess] = [:]
     @ObservationIgnored private var pendingQueue: [(id: UUID, executable: String, video: VideoItem, quality: DownloadQuality, directory: String)] = []
     @ObservationIgnored private var lastProgressUpdate: [UUID: TimeInterval] = [:]
     @ObservationIgnored private var killTasks: [UUID: Task<Void, Never>] = [:]
@@ -220,10 +221,11 @@ final class DownloadManager {
         }) {
             return
         }
-        let rawDirectory = settings.data.downloadDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        let directory = (rawDirectory as NSString).expandingTildeInPath
+        let folder = settings.resolvedDownloadFolder()
+        let access = folder.beginAccess()
+        let directory = folder.url.path
         do {
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
         } catch {
             let id = UUID()
             let message = "Could not create download folder: \(error.localizedDescription)"
@@ -234,6 +236,7 @@ final class DownloadManager {
         let id = UUID()
         let item = ActiveDownload(id: id, videoID: video.id, title: video.title, channelName: video.channelName, quality: quality.rawValue)
         active.insert(item, at: 0)
+        folderAccess[id] = access
         pendingQueue.append((id, executable, video, quality, directory))
         drainQueue()
     }
@@ -336,7 +339,7 @@ final class DownloadManager {
         }
     }
 
-    private func cleanupTaskState(_ id: UUID) {
+    private func cleanupTaskState(_ id: UUID, releaseFolderAccess: Bool = true) {
         killTasks.removeValue(forKey: id)?.cancel()
         if let pipe = pipes.removeValue(forKey: id) {
             pipe.fileHandleForReading.readabilityHandler = nil
@@ -347,6 +350,9 @@ final class DownloadManager {
         taskDirectories[id] = nil
         lastProgressUpdate[id] = nil
         processes[id] = nil
+        if releaseFolderAccess {
+            folderAccess.removeValue(forKey: id)
+        }
     }
 
     private func shouldIgnoreOutput(for id: UUID) -> Bool {
@@ -419,6 +425,7 @@ final class DownloadManager {
     }
 
     private func handleTermination(id: UUID, status: Int32, video: VideoItem, quality: DownloadQuality) {
+        defer { folderAccess.removeValue(forKey: id) }
         killTasks.removeValue(forKey: id)?.cancel()
         if let pipe = pipes.removeValue(forKey: id) {
             pipe.fileHandleForReading.readabilityHandler = nil
@@ -492,7 +499,9 @@ final class DownloadManager {
             let process = processes[id]
             active[index].status = .cancelled
             active[index].detail = "Cancelled"
-            cleanupTaskState(id)
+            // If the child is still running, keep the folder's security scope
+            // until its termination handler fires.
+            cleanupTaskState(id, releaseFolderAccess: !(process?.isRunning ?? false))
             if let process, process.isRunning {
                 let pid = process.processIdentifier
                 process.terminate()
@@ -524,35 +533,59 @@ final class DownloadManager {
         }
     }
 
+    /// Runs `body` with the configured download folder's security scope held.
+    private func withResolvedDownloadFolder<T>(_ body: (URL) throws -> T) rethrows -> T {
+        let folder = settings.resolvedDownloadFolder()
+        let access = folder.beginAccess()
+        return try withExtendedLifetime(access) {
+            try body(folder.url)
+        }
+    }
+
+    func openDownloadFolder() {
+        withResolvedDownloadFolder { url in
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func revealInFinder(_ record: DownloadRecord) {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.filePath)])
+        withResolvedDownloadFolder { _ in
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.filePath)])
+        }
     }
 
     func open(_ record: DownloadRecord) {
-        let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-        if values?.isDirectory == true || values?.isPackage == true { return }
-        NSWorkspace.shared.open(url)
+        withResolvedDownloadFolder { _ in
+            let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
+            guard FileManager.default.fileExists(atPath: url.path) else { return }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            if values?.isDirectory == true || values?.isPackage == true { return }
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @discardableResult
     func delete(_ record: DownloadRecord) -> Bool {
-        let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
-        if FileManager.default.fileExists(atPath: url.path) {
-            do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-            } catch {
-                return false
+        withResolvedDownloadFolder { _ in
+            let url = URL(fileURLWithPath: record.filePath).resolvingSymlinksInPath().standardizedFileURL
+            if FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } catch {
+                    return false
+                }
             }
+            library.removeDownloadRecord(record.id)
+            return true
         }
-        library.removeDownloadRecord(record.id)
-        return true
     }
 
     func revealActive(_ item: ActiveDownload) {
         guard let path = item.filePath, !path.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        withResolvedDownloadFolder { _ in
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        }
     }
 
     func shutdown() {
@@ -569,6 +602,7 @@ final class DownloadManager {
         buffers.removeAll()
         finalPaths.removeAll()
         taskDirectories.removeAll()
+        folderAccess.removeAll()
         lastProgressUpdate.removeAll()
     }
 }
