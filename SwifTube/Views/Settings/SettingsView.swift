@@ -44,6 +44,9 @@ struct SettingsView: View {
         .onChange(of: initialSection) { _, newValue in section = newValue }
         .onChange(of: app.settings.data.language) { _, _ in app.applyLocale() }
         .onChange(of: app.settings.data.region) { _, _ in app.applyLocale() }
+        .onChange(of: app.settings.data.autoCheckForUpdates) { _, enabled in
+            app.updater.setAutomaticallyChecksForUpdates(enabled)
+        }
         .confirmationDialog("Reset all settings to their defaults?", isPresented: $showResetConfirmation) {
             Button("Reset Settings", role: .destructive) {
                 app.settings.reset()
@@ -968,6 +971,14 @@ struct SettingsView: View {
 
     // MARK: - About
 
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    private var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+    }
+
     @ViewBuilder
     private var aboutSection: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1000,6 +1011,51 @@ struct SettingsView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(theme)
+
+            VStack(alignment: .leading, spacing: 8) {
+                cardHeader("Software Update")
+                card {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 16) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Version \(appVersion) (build \(appBuild))")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text("Updates are downloaded from GitHub Releases and verified with Sparkle's EdDSA signature before installing.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 12)
+                            Button {
+                                app.updater.checkForUpdates()
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text("Check for Updates…")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                .foregroundStyle(theme.textPrimary)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(theme.chip))
+                                .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!app.updater.canCheckForUpdates)
+                            .opacity(app.updater.canCheckForUpdates ? 1 : 0.5)
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        DividerLine()
+                        toggleRow(
+                            "Check for updates automatically",
+                            subtitle: "Looks for a new release about once a day while SwifTube is running.",
+                            isOn: binding(\.autoCheckForUpdates)
+                        )
+                    }
+                }
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 cardHeader("About this fork")

@@ -134,6 +134,7 @@ final class AppServices {
     let settings: AppSettings
     let library: LibraryStore
     let downloads: DownloadManager
+    let updater: AppUpdater
 
     private init() {
         let settings = AppSettings()
@@ -141,6 +142,7 @@ final class AppServices {
         self.settings = settings
         self.library = library
         self.downloads = DownloadManager(settings: settings, library: library)
+        self.updater = AppUpdater()
     }
 }
 
@@ -188,6 +190,7 @@ final class AppState {
     let client: InnerTubeClient
     let player: PlayerController
     let downloads: DownloadManager
+    let updater: AppUpdater
 
     @ObservationIgnored weak var hostWindow: NSWindow?
     @ObservationIgnored private var windowCloseObserver: NSObjectProtocol?
@@ -271,6 +274,7 @@ final class AppState {
         self.client = InnerTubeClient.shared
         self.player = PlayerController(settings: settings, library: library)
         self.downloads = services.downloads
+        self.updater = services.updater
         let surfaceOwner = PlayerSurfaceOwner(player: self.player)
         let presentation = PlayerPresentationCoordinator()
         self.playerSurfaceOwner = surfaceOwner

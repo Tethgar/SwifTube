@@ -23,6 +23,11 @@ settings:
       CODE_SIGN_IDENTITY: "-"
       DEVELOPMENT_TEAM: ""
 
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: "2.11.1"
+
 targets:
   SwifTube:
     type: application
@@ -32,6 +37,8 @@ targets:
     dependencies:
       - target: SwifTubeSafariExtension
         embed: true
+      - package: Sparkle
+        product: Sparkle
     info:
       path: SwifTube/Info.plist
       properties:
@@ -49,6 +56,11 @@ targets:
             CFBundleURLSchemes:
               - swiftube
         SFSafariWebExtensionConverterVersion: "27.3"
+        SUFeedURL: "https://raw.githubusercontent.com/Tethgar/SwifTube/main/appcast.xml"
+        SUPublicEDKey: "de+sd3PeN1d2tvMwpjQgdQtqR0TTJSZZBW6YjoMtIIY="
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
+        SUVerifyUpdateBeforeExtraction: true
     entitlements:
       path: SwifTube/SwifTube.entitlements
       properties:

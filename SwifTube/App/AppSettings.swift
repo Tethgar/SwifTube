@@ -162,6 +162,10 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     var historyEnabled: Bool = true
     var searchHistoryEnabled: Bool = true
 
+    // Updates
+    /// Mirrors Sparkle's automatic update-check preference; defaults to on.
+    var autoCheckForUpdates: Bool = true
+
     // Downloads
     var downloadDirectory: String = AppSettingsData.defaultDownloadDirectory
     /// Security-scoped bookmark for a user-selected download folder outside

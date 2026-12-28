@@ -2210,6 +2210,7 @@ struct BrandingSettingsTests {
         #expect(settings.data.dearrowShowOriginalTitle == true)
         #expect(settings.data.showHeatmap == true)
         #expect(settings.data.sponsorBlockActions == SponsorCategory.defaultActions)
+        #expect(settings.data.autoCheckForUpdates)
     }
 
     @Test func legacyTheaterDarknessMigratesToBothModes() {
@@ -2361,6 +2362,17 @@ struct BrandingSettingsTests {
         settings.reset()
         #expect(settings.data.brandingMode == .swiftube)
         #expect(settings.data.appIcon == .swiftube)
+    }
+
+    @Test func automaticUpdateChecksPersistAndResetToDefault() {
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        #expect(AppSettingsData().autoCheckForUpdates)
+        let settings = AppSettings(store: defaults)
+        settings.data.autoCheckForUpdates = false
+        #expect(!AppSettings(store: defaults).data.autoCheckForUpdates)
+        settings.reset()
+        #expect(settings.data.autoCheckForUpdates)
     }
 
     @Test func brandArtAndDisplayNames() {

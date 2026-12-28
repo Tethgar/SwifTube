@@ -84,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         appState.syncHistoryOnOpen()
+        appState.updater.start(automaticallyChecks: appState.settings.data.autoCheckForUpdates)
         DispatchQueue.main.async { [weak self] in
             self?.installMenuBarItems(attemptsRemaining: 20)
         }
@@ -1553,6 +1554,10 @@ struct AppCommands: Commands {
                 Button("Show Tab \(index + 1)") { runInWindow { $0.selectTab(number: index + 1) } }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
             }
+        }
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") { app.updater.checkForUpdates() }
+                .disabled(!app.updater.canCheckForUpdates)
         }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { runInWindow { $0.goRoot(.settings(.general)) } }

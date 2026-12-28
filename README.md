@@ -74,6 +74,7 @@ Theater screenshots use an anonymous sample gradient clip and generic demo metad
 - **Content filters**: Hide Shorts, live streams, upcoming premieres, members-only, watched videos, view counts, or comments, and block keywords across titles and channel names.
 - **Downloads** (`yt-dlp`): Live progress, cancel, deduplicated queue (up to 2 concurrent), Reveal in Finder, open, move to Trash, and persistent Completed history. Add `ffmpeg` for merged high-resolution and **Best (HDR)** downloads.
 - **Settings**: Theme/AMOLED/accent colors, branding & dock icon, start page, locale, icons-only sidebar, playback/HDR/theater defaults, tabs, privacy, captions, SponsorBlock/DeArrow, filters, downloads, and shortcut reference.
+- **Auto-updates (Sparkle)**: Checks the signed GitHub Releases appcast daily (toggle in **Settings → About**), or on demand from the app menu's **Check for Updates…**. Sparkle verifies the update's EdDSA signature, downloads the DMG, replaces the app in place, and relaunches.
 - **Safari extension & native chrome**: Minimal title-bar layout, icons-only expandable sidebar with hover labels, single-instance enforcement, `swiftube://` URL scheme, and an embedded Safari Web Extension that intercepts YouTube links (`youtube.com`, `www.youtube.com`, `m.youtube.com`, `youtu.be`, including SPA navigations) and opens them as new tabs.
 
 ### Optional: install yt-dlp (and ffmpeg)
@@ -94,7 +95,7 @@ Requirements:
 
 - macOS 15 or newer
 - Xcode 26 or newer (developed with Xcode 27.3 / Swift 6.4.4 in Swift 6 language mode)
-- No third-party Swift packages
+- One third-party Swift package: [Sparkle](https://sparkle-project.org) 2.11.1 (SwiftPM), used for auto-updates
 
 The generated `SwifTube.xcodeproj` is included in the repository, so you can open it directly:
 
@@ -123,6 +124,18 @@ xcodegen generate
 ```
 
 The Release configuration is ad-hoc signed. Debug builds use the local Apple Development team configured in `project.yml` so the login-keychain ACL trusts rebuilt Debug apps after clicking **Always Allow** once. Set `DEVELOPMENT_TEAM` to your own team if building elsewhere. Because each Release signature changes, macOS may ask for Keychain access to stored account credentials after installing a new release.
+
+### Auto-updates and the appcast
+
+SwifTube uses Sparkle 2 with an EdDSA-signed appcast at `https://raw.githubusercontent.com/Tethgar/SwifTube/main/appcast.xml`. `project.yml` carries the public key (`SUPublicEDKey`); the matching private key lives only in the login Keychain (`ed25519` account) and must be backed up — losing it means future releases cannot sign updates. Never commit or export the private key into the repository.
+
+After bumping versions in `project.yml`, building the Release app, and packaging `SwifTube-X.Y.Z.dmg` (with the app inside carrying the same `SUPublicEDKey`), upload the DMG to the GitHub release and regenerate the feed:
+
+```bash
+scripts/update-appcast.sh path/to/SwifTube-X.Y.Z.dmg vX.Y.Z [release-notes.html]
+```
+
+The script signs the archive, writes `appcast.xml` at the repository root (a single latest-release item pointing at the GitHub release asset), and refuses to emit an unsigned feed. Commit `appcast.xml` together with the release. Sparkle requires the app bundle's public key to match the Keychain key during appcast generation; `ALLOW_UNSIGNED=1` exists only for bootstrapping a feed from older pre-Sparkle builds.
 
 The app currently ships with App Sandbox disabled (`com.apple.security.app-sandbox` is `false`). The Downloads and user-selected file entitlements and security-scoped bookmarks for custom download folders are in place for a future sandboxed build; single-instance enforcement activates an existing copy instead of terminating it.
 
@@ -159,7 +172,7 @@ Menu shortcuts: `⌘T` new tab, `⌘W` close tab/window, `⌃Tab` / `⇧⌃Tab` 
 
 | Path | Purpose |
 | --- | --- |
-| `SwifTube/App/` | App entry point, single-instance guard and window routing, browser tabs and navigation stack, settings, theme, menu commands and menu-bar search |
+| `SwifTube/App/` | App entry point, single-instance guard and window routing, browser tabs and navigation stack, settings, theme, menu commands, menu-bar search and Sparkle auto-update state |
 | `SwifTube/Models/` | Codable feed/library models, search-filter protobuf encoding, time helpers |
 | `SwifTube/Services/InnerTubeClient.swift` | Async anonymous Innertube client (search, browse, next, comments, Shorts, resolve URL, suggestions) |
 | `SwifTube/Services/InnerTubeParser.swift` | Schema-free parsing of YouTube renderers, lockups, TV tiles, channels, playlists, comments and chapters |
@@ -199,10 +212,11 @@ Menu shortcuts: `⌘T` new tab, `⌘W` close tab/window, `⌃Tab` / `⇧⌃Tab` 
 | Settings | `UserDefaults` (`com.tethgar.swiftube`, key `swiftube.settings.v1`), encoded as one JSON blob |
 | Signed-in Google accounts (TV grants and browser sessions) | macOS Keychain generic password (service `com.tethgar.swiftube.credentials`, account `account`); legacy `account.json` is migrated and deleted on first launch |
 | Single-instance lock | `~/Library/Application Support/SwifTube/instance.lock` |
+| Update state | Sparkle's check preferences and timestamps in the app's `UserDefaults` (`com.tethgar.swiftube`); `autoCheckForUpdates` is in the settings JSON; the EdDSA update-signing private key lives in the login Keychain |
 | Download folder | `~/Downloads/SwifTube` (configurable; custom folders are stored as security-scoped bookmarks) |
 | HTTP/image cache | System `URLCache` (anonymous requests) plus an in-memory `NSCache` (up to 96 MB / 512 images); auth sessions use ephemeral cookie/cache-isolated `URLSession`s |
 
-Without an account nothing in the library is uploaded anywhere; the only outbound requests are to YouTube/Google (including sign-in and suggestion fallback), SponsorBlock/DeArrow, Return YouTube Dislike, and yt-dlp when downloading or playing a signed-in browser-account fallback. When signed in, the account's YouTube data (Home feed, subscriptions, playlists, likes, search history, watch history import and playback/watchtime reporting for both TV and browser sign-ins) is exchanged with YouTube only.
+Without an account nothing in the library is uploaded anywhere; the only outbound requests are to YouTube/Google (including sign-in and suggestion fallback), SponsorBlock/DeArrow, Return YouTube Dislike, GitHub (`raw.githubusercontent.com` for the appcast and `github.com` release assets when Sparkle checks for or downloads an update), and yt-dlp when downloading or playing a signed-in browser-account fallback. Sparkle's optional system profiling is not enabled. When signed in, the account's YouTube data (Home feed, subscriptions, playlists, likes, search history, watch history import and playback/watchtime reporting for both TV and browser sign-ins) is exchanged with YouTube only.
 
 ### URL scheme
 
@@ -236,7 +250,7 @@ SwifTube is a complete native viewing client, and it works fully **local-first a
 - Music mode / Now Playing view for audio mixes
 - Simultaneous playback from multiple tabs in one window (tabs share a single player and mini player)
 - Import/export (NewPipe, FreeTube, OPML, YouTube CSV/Takeout)
-- In-app updater and tray/minimize-to-tray behavior (macOS menu bar extras are a future enhancement)
+- Tray/minimize-to-tray behavior (macOS menu bar extras are a future enhancement)
 
 Downloads require an external yt-dlp binary and are therefore optional; high-resolution merged downloads also need ffmpeg. Browser-session signed-in playback fallback also uses yt-dlp when it is installed; TV sign-ins use the authorized TV client instead. YouTube's internal web endpoints and stream manifests change from time to time, so parser and client versions may need refreshing when YouTube changes them.
 
