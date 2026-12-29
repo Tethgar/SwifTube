@@ -151,6 +151,94 @@ private struct ScrubTooltipWidthKey: PreferenceKey {
     }
 }
 
+/// Coalescing scrub-preview loader. A fetch already in flight is allowed to
+/// finish while pointer movement keeps replacing `latestSeconds`; as soon as
+/// it returns, the newest target is fetched immediately. That lets previews
+/// keep updating while the mouse is moving instead of waiting for movement
+/// to stop (no debounce reset loop and no cancellation on every bucket).
+@MainActor
+private final class ScrubPreviewLoader {
+    private var drainTask: Task<Void, Never>?
+    private var latestSeconds: Double?
+    private var latestIdentity = ""
+    private var completedSeconds: Double?
+    private var completedIdentity = ""
+    private var provider: (@MainActor (Double) async -> CGImage?)?
+    private var onImage: (@MainActor (Double, String, CGImage) -> Void)?
+    private var generation = 0
+
+    func update(seconds: Double?,
+                identity: String,
+                provider: (@MainActor (Double) async -> CGImage?)?,
+                onImage: @escaping @MainActor (Double, String, CGImage) -> Void) {
+        if identity != latestIdentity {
+            generation += 1
+            latestIdentity = identity
+            latestSeconds = nil
+            completedIdentity = ""
+            completedSeconds = nil
+            // Drop any in-flight decode for the old item immediately so the
+            // new item's first preview does not wait behind it.
+            drainTask?.cancel()
+            drainTask = nil
+        }
+        self.provider = provider
+        self.onImage = onImage
+        latestSeconds = seconds
+        guard seconds != nil else {
+            drainTask?.cancel()
+            drainTask = nil
+            completedSeconds = nil
+            return
+        }
+        startDrainIfNeeded()
+    }
+
+    func cancel() {
+        drainTask?.cancel()
+        drainTask = nil
+        latestSeconds = nil
+        provider = nil
+        onImage = nil
+    }
+
+    private var needsFetch: Bool {
+        guard let latestSeconds, provider != nil else { return false }
+        return !(completedIdentity == latestIdentity && completedSeconds == latestSeconds)
+    }
+
+    private func startDrainIfNeeded() {
+        guard drainTask == nil, needsFetch else { return }
+        drainTask = Task { [weak self] in
+            guard let self else { return }
+            await self.drain()
+        }
+    }
+
+    private func drain() async {
+        while !Task.isCancelled {
+            guard let seconds = latestSeconds, let provider else { break }
+            let identity = latestIdentity
+            let gen = generation
+            let image = await provider(seconds)
+            guard !Task.isCancelled else { return }
+            if gen == generation, identity == latestIdentity {
+                completedSeconds = seconds
+                completedIdentity = identity
+                if let image {
+                    onImage?(seconds, identity, image)
+                }
+            }
+            if latestSeconds == seconds && latestIdentity == identity { break }
+        }
+        // Cancellation paths already cleared or replaced `drainTask`; an old
+        // cancelled task must never clobber the newer one.
+        guard !Task.isCancelled else { return }
+        drainTask = nil
+        startDrainIfNeeded()
+    }
+}
+
 struct PlayerScrubBar: View {
     static let heatmapHeight: CGFloat = 36
 
@@ -162,11 +250,28 @@ struct PlayerScrubBar: View {
     let heatmap: [HeatMarker]
     let heatmapEnabled: Bool
     let onSeek: (Double) -> Void
+    /// Optional scrub preview still provider at a timeline second.
+    /// Nil means time/chapter tooltip only.
+    var previewFrameProvider: (@MainActor (Double) async -> CGImage?)? = nil
+    /// Identifies the playing item/session so a preview from a previous item
+    /// is never shown under the next item's timeline.
+    var previewIdentity: String = ""
+    /// Bumps when the preview extractor is rebuilt so a failed/stale still is
+    /// retried even while the pointer stays on the same item.
+    var previewSourceVersion: String = ""
+    /// Called when the hovered/dragged preview closes so the preview session
+    /// can wrap up; storyboard previews keep their cached sheets and frames.
+    var previewEndProvider: (@MainActor () async -> Void)? = nil
 
     @State private var dragFraction: Double?
     @State private var hoverFraction: Double?
     @State private var tooltipWidth: CGFloat = 0
     @State private var hovering = false
+    @State private var previewImage: CGImage?
+    @State private var previewImageIdentity = ""
+    @State private var previewLoader = ScrubPreviewLoader()
+    @State private var previewWasActive = false
+    @State private var previewEndTask: Task<Void, Never>?
 
     nonisolated static func chapter(at time: Double, in chapters: [Chapter]) -> Chapter? {
         chapters
@@ -266,6 +371,33 @@ struct PlayerScrubBar: View {
 
     private var previewFraction: Double? {
         dragFraction ?? hoverFraction
+    }
+
+    /// Quantized 0.5s request bucket so pointer movement does not hammer
+    /// image extraction; the preview follows the pointer when the bucket moves.
+    nonisolated static func previewRequestSeconds(fraction: Double?, duration: Double) -> Double? {
+        guard let fraction, fraction.isFinite, duration.isFinite, duration > 0 else { return nil }
+        let target = min(1, max(0, fraction)) * duration
+        return (target * 2).rounded() / 2
+    }
+
+    private var previewRequestSeconds: Double? {
+        Self.previewRequestSeconds(fraction: previewFraction, duration: duration)
+    }
+
+    private var previewTaskKey: String {
+        guard let seconds = previewRequestSeconds else {
+            return "none|\(previewIdentity)|\(previewSourceVersion)"
+        }
+        return "\(previewIdentity)|\(previewSourceVersion)|\(seconds)"
+    }
+
+    /// The last decoded still for this item stays up while the next 0.5s
+    /// bucket decodes (and across hover-exit so re-entering starts with a
+    /// card immediately). A different item/session never reuses it.
+    private var currentPreviewImage: CGImage? {
+        guard previewImageIdentity == previewIdentity else { return nil }
+        return previewImage
     }
 
     private var previewChapterTitle: String? {
@@ -411,46 +543,39 @@ struct PlayerScrubBar: View {
                    let timeText = Self.previewTimeText(fraction: previewFraction, duration: duration),
                    playedTrackWidth > 0 {
                     let chapterTitle = previewChapterTitle
-                    let measured = tooltipWidth > 0 ? tooltipWidth : 120
-                    let clampedWidth = min(measured, max(60, width - 8))
-                    let half = clampedWidth / 2
-                    let minX = min(width / 2, half + 4)
-                    let maxX = max(minX, width - half - 4)
-                    let x = min(max(playedInset + playedTrackWidth * previewFraction, minX), maxX)
-                    HStack(spacing: 5) {
-                        Text(timeText)
-                            .monospacedDigit()
-                            .fixedSize(horizontal: true, vertical: false)
-                        if let chapterTitle {
-                            Text("·")
-                                .foregroundStyle(Color.white.opacity(0.45))
-                            Text(chapterTitle)
-                                .lineLimit(1)
-                        }
+                    if let previewImage = currentPreviewImage {
+                        // Fixed 192×136 card (192×108 16:9 still + 28pt
+                        // time/chapter strip), bottom edge 10pt above the rail
+                        // or heatmap when visible.
+                        let cardWidth: CGFloat = 192
+                        let cardHeight: CGFloat = 136
+                        let half = cardWidth / 2
+                        let minX = min(width / 2, half + 4)
+                        let maxX = max(minX, width - half - 4)
+                        let x = min(max(playedInset + playedTrackWidth * previewFraction, minX), maxX)
+                        let heatmapTop = (20 - barHeight) / 2 - 1 - Self.heatmapHeight
+                        let y = heatmapVisible
+                            ? heatmapTop - 10 - cardHeight / 2
+                            : -cardHeight / 2 - 10
+                        imagePreviewTooltip(timeText: timeText,
+                                            chapterTitle: chapterTitle,
+                                            image: previewImage)
+                            .frame(width: cardWidth, height: cardHeight)
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    } else {
+                        let measured = tooltipWidth > 0 ? tooltipWidth : 120
+                        let clampedWidth = min(measured, max(60, width - 8))
+                        let half = clampedWidth / 2
+                        let minX = min(width / 2, half + 4)
+                        let maxX = max(minX, width - half - 4)
+                        let x = min(max(playedInset + playedTrackWidth * previewFraction, minX), maxX)
+                        textPreviewTooltip(timeText: timeText, chapterTitle: chapterTitle)
+                            .position(x: x, y: heatmapVisible ? -42 : -8)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
                     }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.black.opacity(0.82))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                    .frame(maxWidth: 260)
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(key: ScrubTooltipWidthKey.self, value: proxy.size.width)
-                        }
-                    )
-                    .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
-                    .position(x: x, y: heatmapVisible ? -42 : -8)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
                 }
             }
             .contentShape(Rectangle())
@@ -485,6 +610,127 @@ struct PlayerScrubBar: View {
         }
         .frame(height: 20)
         .opacity(duration > 0 ? 1 : 0.45)
+        .onChange(of: previewTaskKey, initial: true) { _, _ in
+            syncPreviewLoader()
+        }
+        .onDisappear {
+            previewLoader.cancel()
+            let needsEnd = previewWasActive || previewEndTask != nil
+            previewWasActive = false
+            previewEndTask?.cancel()
+            previewEndTask = nil
+            if needsEnd {
+                let end = previewEndProvider
+                Task { await end?() }
+            }
+        }
+    }
+
+    // MARK: - Preview tooltip
+
+    private func imagePreviewTooltip(timeText: String,
+                                     chapterTitle: String?,
+                                     image: CGImage) -> some View {
+        VStack(spacing: 0) {
+            Image(decorative: image, scale: 1, orientation: .up)
+                .resizable()
+                .aspectRatio(16 / 9, contentMode: .fill)
+                .frame(width: 192, height: 108)
+                .clipped()
+            previewLabel(timeText: timeText, chapterTitle: chapterTitle)
+                .frame(width: 192, height: 28, alignment: .leading)
+        }
+        .background(Color.black.opacity(0.86))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+    }
+
+    private func textPreviewTooltip(timeText: String, chapterTitle: String?) -> some View {
+        previewLabel(timeText: timeText, chapterTitle: chapterTitle)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.black.opacity(0.82))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+            .frame(maxWidth: 260)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ScrubTooltipWidthKey.self, value: proxy.size.width)
+                }
+            )
+            .onPreferenceChange(ScrubTooltipWidthKey.self) { tooltipWidth = $0 }
+    }
+
+    private func previewLabel(timeText: String, chapterTitle: String?) -> some View {
+        HStack(spacing: 5) {
+            Text(timeText)
+                .monospacedDigit()
+                .fixedSize(horizontal: true, vertical: false)
+            if let chapterTitle {
+                Text("·")
+                    .foregroundStyle(Color.white.opacity(0.45))
+                Text(chapterTitle)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+    }
+
+    /// Feeds the coalescing preview loader whenever the target bucket/item
+    /// changes. The loader starts immediately (no debounce wait) and keeps a
+    /// single fetch in flight so rapid mouse movement updates the card as fast
+    /// as decodes complete; the newest target runs right after each result.
+    private func syncPreviewLoader() {
+        let identity = previewIdentity
+        let loaderIdentity = "\(identity)|\(previewSourceVersion)"
+        // Never carry a still across an item/session change. A same-item
+        // extractor rebuild keeps the last still visible until the new one
+        // arrives, while the loader identity change retries its bucket.
+        if previewImageIdentity != identity {
+            previewImage = nil
+            previewImageIdentity = ""
+        }
+        guard let seconds = previewRequestSeconds,
+              let previewFrameProvider,
+              duration > 0 else {
+            previewLoader.update(seconds: nil, identity: loaderIdentity, provider: nil,
+                                 onImage: { _, _, _ in })
+            if previewWasActive {
+                previewWasActive = false
+                if let previewEndProvider {
+                    // Small grace period + cancellation check: a quick
+                    // hover-exit → re-enter cancels the teardown instead of
+                    // racing the next fetch's fresh extractor.
+                    previewEndTask?.cancel()
+                    previewEndTask = Task {
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                        await previewEndProvider()
+                    }
+                }
+            }
+            return
+        }
+        previewWasActive = true
+        previewEndTask?.cancel()
+        previewEndTask = nil
+        previewLoader.update(seconds: seconds, identity: loaderIdentity,
+                             provider: previewFrameProvider) { seconds, _, image in
+            previewImage = image
+            previewImageIdentity = identity
+        }
     }
 }
 
@@ -763,10 +1009,19 @@ private struct PlayerScrubBarHost: View {
             chapters: player.chapters,
             segments: player.markerSegments,
             heatmap: player.heatmap,
-            heatmapEnabled: player.settings.data.showHeatmap
-        ) { target in
-            player.seek(to: target)
-        }
+            heatmapEnabled: player.settings.data.showHeatmap,
+            onSeek: { target in
+                player.seek(to: target)
+            },
+            previewFrameProvider: { seconds in
+                await player.scrubPreviewImage(at: seconds)
+            },
+            previewIdentity: player.scrubPreviewIdentity,
+            previewSourceVersion: String(player.scrubPreviewSourceVersion),
+            previewEndProvider: {
+                player.endScrubPreview()
+            }
+        )
     }
 }
 

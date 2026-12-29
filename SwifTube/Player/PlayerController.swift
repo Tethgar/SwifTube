@@ -105,6 +105,8 @@ final class PlayerController {
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private var playlistLoader: HLSPlaylistLoader?
+    @ObservationIgnored private var scrubPreviewExtractor: ScrubPreviewExtractor?
+    @ObservationIgnored private var scrubPreviewStoryboardLevel: StoryboardLevel?
     @ObservationIgnored private var hdrEligibilityObserver: NSObjectProtocol?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var infoTask: Task<Void, Never>?
@@ -178,6 +180,9 @@ final class PlayerController {
 
     // Published playback state
     var videoID: String?
+    /// Bumped when the scrub-preview extractor is rebuilt (stream install,
+    /// quality rebuild, reset) so a failed or stale still is retried.
+    private(set) var scrubPreviewSourceVersion = 0
     var playlistID: String?
     var mode: PlaybackMode = .watch
     var watchInfo: WatchInfo?
@@ -473,6 +478,7 @@ final class PlayerController {
         player.pause()
         player.replaceCurrentItem(with: nil)
         itemStatusObservation = nil
+        resetScrubPreview()
         isPlayerUIDetached = false
         refreshPiPState()
         stopPiP()
@@ -600,6 +606,7 @@ final class PlayerController {
         let loader: HLSPlaylistLoader?
         let selectedVariantID: String?
         let isHDR: Bool
+        let previewStoryboards: [StoryboardLevel]
     }
 
     /// Builds an AVPlayerItem for the current display/settings. HLS sources
@@ -646,7 +653,8 @@ final class PlayerController {
         Self.applyQualityLimits(to: item, variant: limitVariant)
         return PreparedItem(item: item, loader: loader,
                             selectedVariantID: selection.selectedVariantID,
-                            isHDR: selection.isHDR)
+                            isHDR: selection.isHDR,
+                            previewStoryboards: info.storyboards)
     }
 
     private static func applyQualityLimits(to item: AVPlayerItem, variant: VideoVariant?) {
@@ -739,7 +747,48 @@ final class PlayerController {
         itemStatusObservation = observeStatus(of: prepared.item, token: token)
         selectedVariantID = prepared.selectedVariantID
         isHDRPlaybackActive = prepared.isHDR
+        configureScrubPreview(levels: prepared.previewStoryboards)
         player.replaceCurrentItem(with: prepared.item)
+    }
+
+    private func configureScrubPreview(levels: [StoryboardLevel]) {
+        let chosen = StoryboardLevel.preferred(from: levels)
+        guard chosen != scrubPreviewStoryboardLevel else { return }
+        let previous = scrubPreviewExtractor
+        scrubPreviewStoryboardLevel = chosen
+        scrubPreviewExtractor = chosen.map { ScrubPreviewExtractor(level: $0) }
+        scrubPreviewSourceVersion &+= 1
+        previous?.shutdown()
+    }
+
+    private func resetScrubPreview() {
+        let previous = scrubPreviewExtractor
+        scrubPreviewExtractor = nil
+        scrubPreviewStoryboardLevel = nil
+        scrubPreviewSourceVersion &+= 1
+        previous?.shutdown()
+    }
+
+    /// Identity for scrub-bar preview stills. A new item never reuses the
+    /// previous item's still; a quality rebuild of the same video may.
+    var scrubPreviewIdentity: String { videoID ?? "" }
+
+    /// Scrub preview still at a timeline second. Nil falls back to the
+    /// text-only tooltip.
+    func scrubPreviewImage(at seconds: Double, maxWidth: Int = 320) async -> CGImage? {
+        guard phase == .ready, duration > 0, seconds.isFinite,
+              let extractor = scrubPreviewExtractor else { return nil }
+        let identity = scrubPreviewIdentity
+        let image = await extractor.image(at: seconds, maxWidth: maxWidth)
+        guard !Task.isCancelled, identity == scrubPreviewIdentity,
+              scrubPreviewExtractor === extractor else { return nil }
+        return image
+    }
+
+    /// Storyboard previews use static sprite sheets; cached sheets and frames
+    /// stay for the next hover and there is no decoder to release.
+    func endScrubPreview() {
+        scrubPreviewExtractor?.release()
     }
 
     private func installStream(_ info: StreamInfo, token: Int) {
@@ -2099,6 +2148,7 @@ final class PlayerController {
         player.replaceCurrentItem(with: nil)
         itemStatusObservation = nil
         playlistLoader = nil
+        resetScrubPreview()
         pendingAutoplayAfterSeek = false
         pendingSeek = nil
         isApplyingPendingSeek = false

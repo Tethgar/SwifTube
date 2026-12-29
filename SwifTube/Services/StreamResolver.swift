@@ -343,6 +343,7 @@ final class StreamResolver: @unchecked Sendable {
             masterPlaylist: normalizedMaster,
             captions: details.captions,
             originalLanguage: details.originalLanguage,
+            storyboards: details.storyboards,
             source: source
         )
     }
@@ -570,7 +571,8 @@ final class StreamResolver: @unchecked Sendable {
             channelID: details.channelID, lengthSeconds: details.lengthSeconds,
             description: details.description, isLive: details.isLive,
             hlsURL: best.url, variants: [variant], captions: details.captions,
-            originalLanguage: details.originalLanguage, source: "tv-account"
+            originalLanguage: details.originalLanguage,
+            storyboards: details.storyboards, source: "tv-account"
         )
     }
 
@@ -646,7 +648,8 @@ final class StreamResolver: @unchecked Sendable {
             videoID: videoID, title: details.title, author: details.author, channelID: details.channelID,
             lengthSeconds: details.lengthSeconds, description: details.description, isLive: details.isLive,
             hlsURL: best.url, variants: [variant], captions: details.captions,
-            originalLanguage: details.originalLanguage, source: "android"
+            originalLanguage: details.originalLanguage,
+            storyboards: details.storyboards, source: "android"
         )
     }
 
@@ -673,6 +676,37 @@ final class StreamResolver: @unchecked Sendable {
         var isLive = false
         var captions: [CaptionTrack] = []
         var originalLanguage: String?
+        var storyboards: [StoryboardLevel] = []
+    }
+
+    static func parseStoryboards(from response: JSONValue) -> [StoryboardLevel] {
+        guard let spec = response.pointer("/storyboards/playerStoryboardSpecRenderer/spec")?.stringValue,
+              !spec.isEmpty else { return [] }
+        return parseStoryboardSpec(spec)
+    }
+
+    static func parseStoryboardSpec(_ spec: String) -> [StoryboardLevel] {
+        let parts = spec.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else { return [] }
+        let base = parts[0]
+        guard base.contains("$L"), base.contains("$N") else { return [] }
+        var levels: [StoryboardLevel] = []
+        for (index, raw) in parts.dropFirst().enumerated() {
+            let fields = raw.split(separator: "#", maxSplits: 7, omittingEmptySubsequences: false).map(String.init)
+            guard fields.count >= 8,
+                  let width = Int(fields[0]), let height = Int(fields[1]),
+                  let count = Int(fields[2]), let columns = Int(fields[3]),
+                  let rows = Int(fields[4]), let interval = Int(fields[5]),
+                  width > 0, height > 0, count > 0, columns > 0, rows > 0, interval > 0 else { continue }
+            let name = fields[6]
+            guard !name.isEmpty else { continue }
+            levels.append(StoryboardLevel(
+                baseURL: base, level: index, tileWidth: width, tileHeight: height,
+                frameCount: count, columns: columns, rows: rows, intervalMs: interval,
+                nameTemplate: name, signature: fields[7]
+            ))
+        }
+        return levels
     }
 
     static func playerDetails(from response: JSONValue, fallbackID: String) -> PlayerDetails {
@@ -684,6 +718,7 @@ final class StreamResolver: @unchecked Sendable {
         out.lengthSeconds = Int(details["lengthSeconds"]?.stringValue ?? "") ?? details["lengthSeconds"]?.intValue ?? 0
         out.description = details["shortDescription"]?.stringValue ?? ""
         out.isLive = details["isLive"]?.boolValue ?? false
+        out.storyboards = parseStoryboards(from: response)
         var seen = Set<String>()
         for track in response.pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")?.arrayValue ?? [] {
             guard let base = track["baseUrl"]?.stringValue, !base.isEmpty else { continue }

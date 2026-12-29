@@ -303,6 +303,75 @@ struct CaptionCue: Hashable, Sendable {
     }
 }
 
+/// One YouTube storyboard level (`playerStoryboardSpecRenderer.spec`). The
+/// sprite sheets are static JPEG grids; the scrub bar crops a tile instead of
+/// decoding video with a second AVPlayer.
+struct StoryboardLevel: Hashable, Sendable {
+    var baseURL: String
+    var level: Int
+    var tileWidth: Int
+    var tileHeight: Int
+    var frameCount: Int
+    var columns: Int
+    var rows: Int
+    var intervalMs: Int
+    var nameTemplate: String
+    var signature: String
+
+    var framesPerSheet: Int { max(1, columns * rows) }
+    var sheetCount: Int {
+        max(1, (max(1, frameCount) + framesPerSheet - 1) / framesPerSheet)
+    }
+
+    func frameIndex(at seconds: Double) -> Int {
+        guard frameCount > 0, intervalMs > 0 else { return 0 }
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let raw = Int((clamped * 1000 / Double(intervalMs)).rounded(.down))
+        return min(max(raw, 0), frameCount - 1)
+    }
+
+    func sheetIndex(forFrame index: Int) -> Int {
+        min(max(0, index) / framesPerSheet, sheetCount - 1)
+    }
+
+    func tileIndex(forFrame index: Int) -> Int {
+        max(0, index) % framesPerSheet
+    }
+
+    func sheetURL(sheetIndex: Int) -> URL? {
+        let sheet = min(max(0, sheetIndex), sheetCount - 1)
+        let name = nameTemplate.replacingOccurrences(of: "$M", with: String(sheet))
+        var value = baseURL
+            .replacingOccurrences(of: "$L", with: String(level))
+            .replacingOccurrences(of: "$N", with: name)
+        if !signature.isEmpty {
+            value += (value.contains("?") ? "&" : "?") + "sigh=" + signature
+        }
+        return URL(string: value)
+    }
+
+    /// Best storyboard level for the 192×108 scrub card: highest resolution
+    /// at or below `maxTileWidth`, otherwise the smallest available level.
+    static func preferred(from levels: [StoryboardLevel],
+                          maxTileWidth: Int = 320) -> StoryboardLevel? {
+        let valid = levels.filter {
+            $0.tileWidth > 0 && $0.tileHeight > 0 && $0.frameCount > 0
+                && $0.columns > 0 && $0.rows > 0 && $0.intervalMs > 0
+                && $0.baseURL.contains("$L") && $0.baseURL.contains("$N")
+        }
+        guard !valid.isEmpty else { return nil }
+        let capped = valid.filter { $0.tileWidth <= maxTileWidth }
+        if let best = capped.max(by: {
+            ($0.tileWidth * $0.tileHeight, $0.level) < ($1.tileWidth * $1.tileHeight, $1.level)
+        }) {
+            return best
+        }
+        return valid.min(by: {
+            ($0.tileWidth * $0.tileHeight, $0.level) < ($1.tileWidth * $1.tileHeight, $1.level)
+        })
+    }
+}
+
 struct StreamInfo: Sendable {
     var videoID: String
     var title: String = ""
@@ -319,6 +388,7 @@ struct StreamInfo: Sendable {
     var masterPlaylist: String? = nil
     var captions: [CaptionTrack] = []
     var originalLanguage: String?
+    var storyboards: [StoryboardLevel] = []
     var source: String
 }
 

@@ -59,7 +59,7 @@ Theater screenshots use an anonymous sample gradient clip and generic demo metad
 
 ### Watch
 - **Native HDR playback**: Uses `AVPlayer` with HLS manifests (`visionOS` → `iOS` → signed-in TV/`yt-dlp` fallback → Android muxed stream). Keeps HDR10/HLG (VP9.2, HEVC Main10, hardware-decoded AV1) alongside SDR with EDR rendering on HDR displays and automatic SDR tone mapping.
-- **Quality & controls**: Separate SDR/HDR quality menu (up to 4K) plus Auto (`Auto · HDR` when active), play/pause, ±10 s, speed (0.25×–2.5×), volume, captions (selectable + auto-generated), chapters, Up Next with Autoplay, playlist queue panel, and Most Replayed heatmap. Liquid Glass controls on macOS 26+ (translucent fallback on older systems).
+- **Quality & controls**: Separate SDR/HDR quality menu (up to 4K) plus Auto (`Auto · HDR` when active), play/pause, ±10 s, speed (0.25×–2.5×), volume, captions (selectable + auto-generated), chapters, Up Next with Autoplay, playlist queue panel, Most Replayed heatmap, and hover/drag scrub-bar preview stills from YouTube storyboards with time and chapter labels. Liquid Glass controls on macOS 26+ (translucent fallback on older systems).
 - **Theater & Dynamic Theater Mode**: Toggle wide theater with `T` or pinch gesture. The eye button toggles **Theater dimming** and **Dynamic Theater Mode** together (right-click for strength sliders and toggle). Windowed **Dynamic Theater Mode** shrinks the window to the video when the pointer leaves the page and restores cleanly on hover, disable, full screen, mini player, close, or quit.
 - **Floating mini player**: Leaving a Watch page (or pressing `I` / scrolling up past the top) morphs the same persistent `AVPlayerLayer` into a bottom-right mini dock without interrupting playback. Expanding returns to the video's original tab (preserving other tabs and theater mode). Respects Reduce Motion.
 - **Comments**: Top/Newest sorting, infinite pagination, pinned/creator/hearted badges, attachments, and expandable reply threads.
@@ -187,7 +187,8 @@ Menu shortcuts: `⌘T` new tab, `⌘W` close tab/window, `⌃Tab` / `⇧⌃Tab` 
 | `SwifTube/Services/DownloadManager.swift` | yt-dlp discovery/installation, process management, progress parsing, ffmpeg-aware format selection |
 | `SwifTube/Services/CaptionParser.swift` | WebVTT to overlay cues |
 | `SwifTube/Player/PlayerController.swift` | `AVPlayer` lifecycle, resume, SponsorBlock, captions, Now Playing, PiP, history and watch-history reporting |
-| `SwifTube/Player/PlayerSurface.swift` | Player chrome, custom scrub bar, control bar, mini-player chrome, skip banner |
+| `SwifTube/Player/PlayerSurface.swift` | Player chrome, custom scrub bar with preview stills, control bar, mini-player chrome, skip banner |
+| `SwifTube/Player/ScrubPreviewExtractor.swift` | YouTube storyboard sprite-sheet fetching, tile cropping, and frame caching for scrub-bar previews |
 | `SwifTube/Player/PlayerSurfacePortal.swift` | Single persistent `AVPlayerLayer` owner and inline, Shorts and stage portal host views |
 | `SwifTube/Player/PlayerPresentationCoordinator.swift` | Measured mini-player transition phases, interactive progress, spring driver and restore-anchor handshake |
 | `SwifTube/Player/PlayerTransitionModel.swift` | Pure surface geometry, corner interpolation, spring solver, gesture trackers and release projection |

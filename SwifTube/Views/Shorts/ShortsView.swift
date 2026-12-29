@@ -773,10 +773,19 @@ private struct ShortsPlaybackControls: View {
             PlayerScrubBar(
                 duration: player.duration, currentTime: player.currentTime, loadedTime: player.loadedTime,
                 chapters: [], segments: player.markerSegments,
-                heatmap: [], heatmapEnabled: false
-            ) { target in
-                player.seek(to: target)
-            }
+                heatmap: [], heatmapEnabled: false,
+                onSeek: { target in
+                    player.seek(to: target)
+                },
+                previewFrameProvider: { seconds in
+                    await player.scrubPreviewImage(at: seconds)
+                },
+                previewIdentity: player.scrubPreviewIdentity,
+                previewSourceVersion: String(player.scrubPreviewSourceVersion),
+                previewEndProvider: {
+                    player.endScrubPreview()
+                }
+            )
             HStack(spacing: 2) {
                 PlayerIconButton(symbol: player.isPlaying ? "pause.fill" : "play.fill", size: 16) {
                     player.togglePlayPause()

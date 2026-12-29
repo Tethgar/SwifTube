@@ -947,6 +947,61 @@ struct SwifTubeCoreTests {
         #expect(PlayerScrubBar.previewTimeText(fraction: 0.5, duration: .nan) == nil)
     }
 
+    @Test func scrubBarPreviewRequestBuckets() {
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0, duration: 120) == 0)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.5, duration: 120) == 60)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.25, duration: 10) == 2.5)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.253, duration: 10) == 2.5)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.26, duration: 10) == 2.5)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.28, duration: 10) == 3)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: -1, duration: 10) == 0)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 2, duration: 10) == 10)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: nil, duration: 10) == nil)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.5, duration: 0) == nil)
+        #expect(PlayerScrubBar.previewRequestSeconds(fraction: 0.5, duration: .nan) == nil)
+    }
+
+    @Test func storyboardSpecParsingAndTileMapping() throws {
+        let base = "https://i.ytimg.com/sb/abc/storyboard3_L$L/$N.jpg?sqp=xyz"
+        let spec = "\(base)|48#27#100#10#10#0#default#rs$A|80#45#128#10#10#5000#M$M#rs$B|160#90#128#5#5#5000#M$M#rs$C"
+        let levels = StreamResolver.parseStoryboardSpec(spec)
+        #expect(levels.count == 2)
+        #expect(levels[0].level == 1)
+        #expect(levels[0].tileWidth == 80 && levels[0].tileHeight == 45)
+        #expect(levels[1].level == 2)
+        #expect(levels[1].columns == 5 && levels[1].rows == 5 && levels[1].intervalMs == 5000)
+        let preferred = StoryboardLevel.preferred(from: levels)
+        #expect(preferred?.level == 2)
+        #expect(preferred?.framesPerSheet == 25)
+        #expect(preferred?.sheetCount == 6)
+        #expect(preferred?.frameIndex(at: 0) == 0)
+        #expect(preferred?.frameIndex(at: 4.9) == 0)
+        #expect(preferred?.frameIndex(at: 5.0) == 1)
+        #expect(preferred?.frameIndex(at: -5) == 0)
+        #expect(preferred?.frameIndex(at: .nan) == 0)
+        #expect(preferred?.frameIndex(at: 10_000) == 127)
+        #expect(preferred?.sheetIndex(forFrame: 127) == 5)
+        #expect(preferred?.tileIndex(forFrame: 127) == 2)
+        #expect(preferred?.sheetURL(sheetIndex: 123)?.absoluteString
+                == "https://i.ytimg.com/sb/abc/storyboard3_L2/M5.jpg?sqp=xyz&sigh=rs$C")
+
+        let high = StoryboardLevel(baseURL: base, level: 3, tileWidth: 480, tileHeight: 270,
+                                   frameCount: 10, columns: 5, rows: 2, intervalMs: 5000,
+                                   nameTemplate: "M$M", signature: "rs$H")
+        #expect(StoryboardLevel.preferred(from: [high])?.level == 3)
+        #expect(StoryboardLevel.preferred(from: []) == nil)
+        let invalid = StoryboardLevel(baseURL: "https://example.com/no-placeholders", level: 0,
+                                      tileWidth: 160, tileHeight: 90, frameCount: 10, columns: 5,
+                                      rows: 2, intervalMs: 5000, nameTemplate: "M$M", signature: "")
+        #expect(StoryboardLevel.preferred(from: [invalid]) == nil)
+
+        let json = try JSONValue.parse(Data(#"""
+        {"storyboards":{"playerStoryboardSpecRenderer":{"spec":"\#(spec)"}}}
+        """#.utf8))
+        #expect(StreamResolver.parseStoryboards(from: json).count == 2)
+        #expect(StreamResolver.parseStoryboardSpec("").isEmpty)
+    }
+
     @Test func scrubBarHeatmapSmoothingAndVisibility() {
         let markers = [
             HeatMarker(start: 0, duration: 20, intensity: 0),
