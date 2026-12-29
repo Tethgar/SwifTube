@@ -3,22 +3,22 @@
     <channel>
         <title>SwifTube</title>
         <item>
-            <title>1.3.0</title>
-            <pubDate>Sun, 27 Dec 2026 22:07:29 -0500</pubDate>
-            <sparkle:version>16</sparkle:version>
-            <sparkle:shortVersionString>1.3.0</sparkle:shortVersionString>
+            <title>1.4.0</title>
+            <pubDate>Tue, 29 Dec 2026 18:37:00 -0500</pubDate>
+            <sparkle:version>17</sparkle:version>
+            <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<h3>SwifTube 1.3.0</h3>
-<p>Starting with 1.3.0, SwifTube can update itself.</p>
+            <description><![CDATA[<h3>SwifTube 1.4.0</h3>
+<p>Scrub-bar preview stills are here, powered by YouTube storyboards with no second video player or decoder.</p>
 <ul>
-  <li>Sparkle 2.11.1 auto-updates check GitHub Releases about once a day by default, verify each download with an EdDSA signature, then install in place and relaunch.</li>
-  <li><strong>Check for Updates…</strong> is in the app menu, and <strong>Settings → About</strong> has a Software Update card with the automatic-check toggle.</li>
-  <li>Sparkle is the app's only third-party Swift package; releases are published with a signed appcast.</li>
-  <li>App and Safari extension version 1.3.0 (build 16).</li>
+  <li>Hover or drag the scrub bar to see a preview still with its timestamp and chapter title on Watch and Shorts.</li>
+  <li>Previews use YouTube storyboard sprite sheets, cached per video for fast revisiting and smooth playback.</li>
+  <li>Streams without storyboards fall back to the time/chapter tooltip.</li>
+  <li>App and Safari extension version 1.4.0 (build 17).</li>
 </ul>
 ]]></description>
-            <enclosure url="https://github.com/Tethgar/SwifTube/releases/download/v1.3.0/SwifTube-1.3.0.dmg" length="5960471" type="application/octet-stream" sparkle:edSignature="Q9WYeIw+vBiyyCnXiXU2ZMqHuwWkO+kCDZxEQ2NOiJ+DGWNsrCGR3/MGz8Z0wLaZds5XRaPDEnOUbAqkOfijAg=="/>
+            <enclosure url="https://github.com/Tethgar/SwifTube/releases/download/v1.4.0/SwifTube-1.4.0.dmg" length="6003302" type="application/octet-stream" sparkle:edSignature="Et+0ZSsdpBgcu+JcIYiQvH8J7j7PSx0aQT8Xs0bKLwsFBAuErxvD1aPyIRaismE4+PvHG0mEo6pc+I7YEofbAQ=="/>
         </item>
     </channel>
 </rss>
