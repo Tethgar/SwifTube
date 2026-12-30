@@ -933,6 +933,7 @@ struct WatchView: View {
             DynamicTheaterWindowMonitor(
                 isEnabled: dynamicTheaterModeActive,
                 videoFrame: theaterVideoFrame,
+                isAspectRatioLockEnabled: app.settings.data.dynamicTheaterAspectRatioLockEnabled,
                 onPhaseChange: { phase in
                     if dynamicTheaterWindowPhase != phase {
                         dynamicTheaterWindowPhase = phase
@@ -1824,6 +1825,17 @@ private struct TheaterDimmingButton: View {
         )
     }
 
+    private var aspectRatioLockBinding: Binding<Bool> {
+        Binding(
+            get: { app.settings.data.dynamicTheaterAspectRatioLockEnabled },
+            set: { newValue in
+                var data = app.settings.data
+                data.dynamicTheaterAspectRatioLockEnabled = newValue
+                app.settings.data = data
+            }
+        )
+    }
+
     private func toggleTheaterMode() {
         var data = app.settings.data
         data.toggleTheaterMode(isWindowFullScreen: isWindowFullScreen)
@@ -1897,6 +1909,21 @@ private struct TheaterDimmingButton: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .tint(theme.accent)
+                Toggle(isOn: aspectRatioLockBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Aspect Ratio Lock")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Resize the shrunk window QuickTime-style, keeping the video's shape")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(theme.accent)
+                .disabled(!app.settings.data.dynamicTheaterModeEnabled)
             }
             .padding(12)
             .frame(width: 232)

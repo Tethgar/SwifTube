@@ -333,13 +333,16 @@ enum DynamicTheaterGeometry {
     static let bottomPixelCrop: CGFloat = 1
 
     /// Same width, horizontal position, and top edge as the expanded frame,
-    /// with the bottom moved just past the video viewport's bottom edge by
-    /// one pixel. The video's own frame/layout is left untouched; only the
-    /// window border crops that bottom pixel.
+    /// with the bottom moved just past the video viewport's bottom edge. The
+    /// video's own frame/layout is left untouched; only the window border
+    /// crops the bottom `bottomCrop` points — one pixel by default, or exactly
+    /// the video's bottom edge (exact video aspect) while the QuickTime-style
+    /// aspect-ratio lock is on.
     static func shrunkWindowFrame(from expandedFrame: CGRect,
-                                  videoScreenRect: CGRect) -> CGRect {
+                                  videoScreenRect: CGRect,
+                                  bottomCrop: CGFloat = bottomPixelCrop) -> CGRect {
         guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return expandedFrame }
-        let croppedBottom = videoScreenRect.minY + bottomPixelCrop
+        let croppedBottom = videoScreenRect.minY + bottomCrop
         let targetHeight = min(expandedFrame.height,
                                max(1, expandedFrame.maxY - croppedBottom))
         return CGRect(
@@ -435,6 +438,116 @@ enum DynamicTheaterTiming {
 
     static func expandDelay(isFocused: Bool) -> CFTimeInterval {
         isFocused ? 0 : unfocusedExpandDelay
+    }
+
+    /// Never shrink below this window height (a window smaller than this is
+    /// not a useful video window). Also the height floor a shrunk window's
+    /// minimum size opens to, so a QuickTime-style aspect-locked resize can
+    /// scale the window down.
+    static let minimumShrinkHeight: CGFloat = 80
+    /// Grace window after a user live resize ends: SwiftUI's measured video
+    /// rect can lag the new window geometry mid-drag, so the video-visibility
+    /// restore guard is deferred until the resize settles.
+    static let liveResizeGracePeriod: CFTimeInterval = 0.25
+}
+
+/// Pure aspect-ratio lock policy and geometry for the shrunk Dynamic Theater
+/// window (QuickTime-style window scaling). Locked resizing constrains the
+/// window frame to the measured video viewport's aspect ratio; the AppKit
+/// constraint itself is applied by `DynamicTheaterWindowMonitor.Coordinator`.
+enum DynamicTheaterAspectLock {
+    /// Guard against corrupt/degenerate video rects producing an unusable ratio.
+    static let validAspectRange: ClosedRange<CGFloat> = 0.1...10.0
+
+    /// The aspect ratio (width / height) of a measured video viewport; nil
+    /// for degenerate or non-finite geometry.
+    static func aspectRatio(videoScreenRect: CGRect) -> CGFloat? {
+        guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return nil }
+        let ratio = videoScreenRect.width / videoScreenRect.height
+        guard ratio.isFinite, validAspectRange.contains(ratio) else { return nil }
+        return ratio
+    }
+
+    /// The lock is active only once Dynamic Theater has settled shrunk while
+    /// armed and the user's aspect-lock toggle is on.
+    static func isActive(phase: DynamicTheaterWindowPhase,
+                         gateArmed: Bool,
+                         lockEnabled: Bool) -> Bool {
+        gateArmed && lockEnabled && phase == .shrunk
+    }
+
+    /// Result of folding an observed window move/resize while shrunk into the
+    /// remembered expanded frame.
+    enum Fold: Equatable {
+        /// Nothing moved beyond noise; the shrunk target is untouched.
+        case noChange
+        /// Height-only change with a fixed width — AppKit's aspect-locked
+        /// vertical centering, or Dynamic Theater's own bottom-edge animation.
+        /// Only the shrunk target follows the window.
+        case targetOnly
+        /// The updated expanded frame to remember for the next expand.
+        case foldedExpanded(CGRect)
+    }
+
+    /// Folds a user move/resize observed while settled shrunk into the
+    /// remembered expanded frame. Pure moves offset both axes; width changes
+    /// fold the new width while preserving the fixed or centered horizontal
+    /// edge, never altering the expanded page height. Track the top edge
+    /// rather than the bottom edge: Dynamic Theater's own animations move the
+    /// bottom edge while keeping the top anchored, so top-edge deltas are user
+    /// moves and height-only changes are not moves.
+    static func fold(expanded: CGRect, last: CGRect, current: CGRect) -> Fold {
+        let dx = current.minX - last.minX
+        let dy = current.maxY - last.maxY
+        let widthDelta = current.width - last.width
+        let heightDelta = current.height - last.height
+        guard abs(dx) > 0.01 || abs(dy) > 0.01 || abs(widthDelta) > 0.01 else { return .noChange }
+        // Aspect-locked edge resizes also move the top edge vertically
+        // (AppKit centers the perpendicular axis), which is not a user move:
+        // only the width/horizontal edge is folded into the expanded target.
+        guard abs(widthDelta) > 0.01 || abs(heightDelta) <= 0.01 else { return .targetOnly }
+        var updated = expanded
+        if abs(widthDelta) <= 0.01 {
+            // Pure move (no size change): offset both axes.
+            updated = expanded.offsetBy(dx: dx, dy: dy)
+        } else {
+            let newWidth = max(1, expanded.width + widthDelta)
+            let rightDelta = current.maxX - last.maxX
+            let expandedX: CGFloat
+            if abs(dx) <= 0.01 && abs(rightDelta) > 0.01 {
+                // Right edge dragged: keep the left edge.
+                expandedX = expanded.minX
+            } else if abs(rightDelta) <= 0.01 && abs(dx) > 0.01 {
+                // Left edge dragged: keep the right edge.
+                expandedX = expanded.maxX - newWidth
+            } else if abs(dx + rightDelta) <= 0.02 {
+                // Symmetric horizontal change (e.g. bottom/top edge drag):
+                // preserve the horizontal center.
+                expandedX = expanded.midX - newWidth / 2
+            } else {
+                expandedX = expanded.minX + dx
+            }
+            updated.origin.x = expandedX
+            updated.size.width = newWidth
+        }
+        return .foldedExpanded(updated)
+    }
+
+    /// Normalizes a window frame to `aspectRatio`, preserving the top edge and
+    /// horizontal origin. If the normalized height would drop below
+    /// `minimumHeight`, the width grows to keep the ratio.
+    static func normalizedFrame(_ frame: CGRect,
+                                aspectRatio: CGFloat,
+                                minimumHeight: CGFloat = 1) -> CGRect {
+        guard aspectRatio.isFinite, aspectRatio > 0 else { return frame }
+        let minHeight = max(1, minimumHeight)
+        let minWidth = minHeight * aspectRatio
+        let width = max(frame.width, minWidth)
+        let height = max(1, width / aspectRatio)
+        return CGRect(x: frame.minX,
+                      y: frame.maxY - height,
+                      width: width,
+                      height: height)
     }
 }
 

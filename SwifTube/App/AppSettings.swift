@@ -93,6 +93,11 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     /// Shrinks windowed theater down to the video viewport while the pointer
     /// is outside the details/page area, restoring the original frame on hover.
     var dynamicTheaterModeEnabled: Bool = false
+    /// QuickTime-style aspect-ratio lock for the Dynamic Theater shrunk
+    /// window: while shrunk, resizing constrains the window frame to the
+    /// video viewport's aspect ratio instead of cropping or free-resizing.
+    /// Defaults to on; only takes effect while Dynamic Theater is shrunk.
+    var dynamicTheaterAspectRatioLockEnabled: Bool = true
     /// How dark the non-video page fades in windowed theater, from 0 to 1.
     var theaterFadeDarknessWindowed: Double = 0.0
     /// How dark the non-video page fades in full-screen theater, from 0 to 1.

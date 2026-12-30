@@ -1470,12 +1470,16 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
 /// pointer is outside the details/page area (including while hovering the
 /// video), the window's bottom edge animates up to the video viewport bottom;
 /// placing the pointer near that bottom boundary restores the original frame.
-/// Runs whether or not the app is focused so the window can still collapse
-/// while unfocused; pauses only for attached sheets and full-screen
+/// While settled shrunk with `isAspectRatioLockEnabled` on, the window frame
+/// is constrained to the video viewport's aspect ratio (QuickTime-style
+/// scaling) and user resizes fold their width into the remembered expanded
+/// frame. Runs whether or not the app is focused so the window can still
+/// collapse while unfocused; pauses only for attached sheets and full-screen
 /// transitions.
 struct DynamicTheaterWindowMonitor: NSViewRepresentable {
     let isEnabled: Bool
     let videoFrame: CGRect
+    let isAspectRatioLockEnabled: Bool
     let onPhaseChange: @MainActor (DynamicTheaterWindowPhase) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1492,6 +1496,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         context.coordinator.update(
             isEnabled: isEnabled,
             videoFrame: videoFrame,
+            isAspectRatioLockEnabled: isAspectRatioLockEnabled,
             onPhaseChange: onPhaseChange
         )
     }
@@ -1528,8 +1533,29 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         private var frameSettleDeadline: CFTimeInterval = 0
         private var suppressUntil: CFTimeInterval = 0
         private var lastNotifiedPhase: DynamicTheaterWindowPhase = .expanded
+        /// Synchronous mirror of the notified phase for the pure aspect-lock
+        /// policy (notifyPhase dispatches its SwiftUI callback asynchronously).
+        private var phase: DynamicTheaterWindowPhase = .expanded
         private var isTerminating = false
         private var windowObservers: [NSObjectProtocol] = []
+        private var isAspectRatioLockEnabled = false
+        /// Window constraints saved while shrunk. SwiftUI's
+        /// `.windowResizability(.contentMinSize)` can land the content minimum
+        /// on either `minSize` or `contentMinSize`, so both are saved/lowered.
+        private var savedContentMinSize: NSSize?
+        private var loweredTargetHeight: CGFloat?
+        private var loweredTargetWidth: CGFloat?
+        /// Active window aspect ratio while the QuickTime-style resize lock is
+        /// engaged (nil when unlocked); applied only while settled shrunk.
+        private var lockedAspectRatio: CGFloat?
+        private var aspectConstraintApplied = false
+        /// Last measured video viewport in screen coordinates; the ratio
+        /// fallback when the lock engages between measurements.
+        private var lastVideoScreenRect: CGRect?
+        /// Suppresses the video-visibility restore guard for a short grace
+        /// window after a user live resize ends while SwiftUI's measured video
+        /// rect catches up with the new window geometry.
+        private var liveResizeGraceDeadline: CFTimeInterval = 0
 
         init(onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
             self.onPhaseChange = onPhaseChange
@@ -1585,6 +1611,17 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 }
             })
             windowObservers.append(center.addObserver(
+                forName: NSWindow.didEndLiveResizeNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                let box = MainThreadNotificationBox(note: note)
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.targetWindow,
+                          (box.note.object as? NSWindow) === window else { return }
+                    self.liveResizeGraceDeadline = CACurrentMediaTime()
+                        + DynamicTheaterTiming.liveResizeGracePeriod
+                }
+            })
+            windowObservers.append(center.addObserver(
                 forName: Notification.Name.restoreDynamicTheaterWindow, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -1606,10 +1643,12 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         }
 
         @MainActor
-        func update(isEnabled: Bool, videoFrame: CGRect, onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
+        func update(isEnabled: Bool, videoFrame: CGRect, isAspectRatioLockEnabled: Bool,
+                    onPhaseChange: @escaping @MainActor (DynamicTheaterWindowPhase) -> Void) {
             let wasEnabled = self.isEnabled
             self.isEnabled = isEnabled
             self.videoFrame = videoFrame
+            self.isAspectRatioLockEnabled = isAspectRatioLockEnabled
             self.onPhaseChange = onPhaseChange
             if let window = view?.window ?? trackedWindow { trackedWindow = window }
             if !isEnabled {
@@ -1651,7 +1690,11 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         private func tick() {
             guard isEnabled else { restoreIfNeeded(animated: false); return }
             guard let window = targetWindow else { return }
+            // Keep the AppKit aspect/size constraints in step with the lock
+            // state on every exit path; the restore paths disarm the lock.
+            defer { maintainAspectLock(window: window) }
             trackedWindow = window
+            reapplyLoweredMinSizeIfNeeded(window: window)
             let now = CACurrentMediaTime()
             guard window.attachedSheet == nil,
                   now >= suppressUntil,
@@ -1668,6 +1711,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 restoreIfNeeded(animated: false)
                 return
             }
+            lastVideoScreenRect = videoScreenRect
 
             if awaitingShrinkSettle {
                 let target = shrunkTargetFrame
@@ -1729,7 +1773,16 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 expandedFrame = window.frame
             }
             if isShrunk {
-                trackWindowMoveIfNeeded(window: window)
+                trackWindowChange(window: window)
+            }
+
+            // While the user is live-resizing the shrunk window, SwiftUI's
+            // measured video rect can lag the new window frame for a frame or
+            // two; defer the visibility restore guard and the pointer gates
+            // until the resize settles so a QuickTime-style aspect-locked
+            // drag never trips a spurious expand.
+            if isShrunk, window.inLiveResize || now < liveResizeGraceDeadline {
+                return
             }
 
             let expanded = expandedFrame ?? window.frame
@@ -1790,9 +1843,13 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                       now - started >= DynamicTheaterTiming.shrinkDelay else { return }
                 let target = DynamicTheaterGeometry.shrunkWindowFrame(
                     from: window.frame,
-                    videoScreenRect: videoScreenRect
+                    videoScreenRect: videoScreenRect,
+                    // The aspect lock shrinks to the video's exact aspect
+                    // ratio; the unlocked mode keeps the 1 pt bottom crop.
+                    bottomCrop: isAspectRatioLockEnabled ? 0 : DynamicTheaterGeometry.bottomPixelCrop
                 )
-                guard target.height >= 80, target.height < window.frame.height - 1 else { return }
+                guard target.height >= DynamicTheaterTiming.minimumShrinkHeight,
+                      target.height < window.frame.height - 1 else { return }
                 shrink(window: window, to: target, animated: true)
             }
         }
@@ -1870,24 +1927,31 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             return rectInScreen
         }
 
+        /// Tracks user moves and resizes of the window while settled shrunk,
+        /// folding them into the remembered expanded frame via
+        /// `DynamicTheaterAspectLock.fold`: moves offset both axes, resizes
+        /// fold the new width (preserving the fixed or centered horizontal
+        /// edge) while keeping the expanded page height, and height-only
+        /// changes from aspect-locked edge drags never alter it.
         @MainActor
-        private func trackWindowMoveIfNeeded(window: NSWindow) {
+        private func trackWindowChange(window: NSWindow) {
             let current = window.frame
             defer { lastObservedWindowFrame = current }
             guard let last = lastObservedWindowFrame,
                   let expanded = expandedFrame,
-                  let target = shrunkTargetFrame else { return }
-            let dx = current.minX - last.minX
-            // Track the top edge rather than the bottom edge: Dynamic
-            // Theater's own shrink/expand animations move the bottom edge
-            // while keeping the top anchored, so top-edge deltas are user
-            // moves only.
-            let dy = current.maxY - last.maxY
-            guard abs(dx) > 0.01 || abs(dy) > 0.01 else { return }
-            let movedExpanded = expanded.offsetBy(dx: dx, dy: dy)
-            expandedFrame = movedExpanded
-            shrunkTargetFrame = target.offsetBy(dx: dx, dy: dy)
-            DynamicTheaterWindowRecovery.rememberExpandedFrame(movedExpanded)
+                  shrunkTargetFrame != nil else { return }
+            switch DynamicTheaterAspectLock.fold(expanded: expanded, last: last, current: current) {
+            case .noChange:
+                return
+            case .targetOnly:
+                shrunkTargetFrame = current
+            case .foldedExpanded(let updated):
+                expandedFrame = updated
+                shrunkTargetFrame = current
+                if updated != expanded {
+                    DynamicTheaterWindowRecovery.rememberExpandedFrame(updated)
+                }
+            }
         }
 
         @MainActor
@@ -1903,10 +1967,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                     window.setFrameAutosaveName("")
                 }
             }
-            if target.height < window.minSize.height {
-                if savedMinSize == nil { savedMinSize = window.minSize }
-                window.minSize = NSSize(width: window.minSize.width, height: max(1, target.height))
-            }
+            lowerMinSizeIfNeeded(window: window, targetHeight: target.height)
             isShrunk = true
             shrunkTargetFrame = target
             lastObservedWindowFrame = window.frame
@@ -1929,7 +1990,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 awaitingExpandSettle = false
                 shrunkTargetFrame = nil
                 shrinkEligibleSince = nil
-                expandMinSizeIfNeeded(window: window)
+                restoreWindowConstraints(window: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 clearRecoveryMarkerIfAllowed()
                 notifyPhase(.expanded)
@@ -1941,7 +2002,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             shrinkEligibleSince = nil
             expandEligibleSince = nil
             awaitingShrinkSettle = false
-            expandMinSizeIfNeeded(window: window)
+            restoreWindowConstraints(window: window)
             if animated {
                 awaitingExpandSettle = true
                 expandFrameGeneration += 1
@@ -1972,8 +2033,18 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             }
         }
 
+        /// Drops the QuickTime-style aspect lock and restores the saved window
+        /// size constraints before any expanded-frame write, so AppKit cannot
+        /// clamp the restore to the video's aspect ratio.
         @MainActor
-        private func expandMinSizeIfNeeded(window: NSWindow) {
+        private func restoreWindowConstraints(window: NSWindow) {
+            clearAspectLock(on: window)
+            loweredTargetHeight = nil
+            loweredTargetWidth = nil
+            if let contentMin = savedContentMinSize {
+                window.contentMinSize = contentMin
+                savedContentMinSize = nil
+            }
             if let savedMinSize {
                 window.minSize = savedMinSize
                 self.savedMinSize = nil
@@ -2001,7 +2072,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             guard isShrunk || awaitingShrinkSettle || awaitingExpandSettle
                 || originalAutosaveName != nil else { return }
             if isShrunk, !awaitingShrinkSettle {
-                trackWindowMoveIfNeeded(window: window)
+                trackWindowChange(window: window)
             }
             guard let expanded = expandedFrame else { return }
             pendingFullScreenRestoreFrame = expanded
@@ -2049,7 +2120,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 return
             }
             if isShrunk, !awaitingShrinkSettle {
-                trackWindowMoveIfNeeded(window: window)
+                trackWindowChange(window: window)
             }
             let hadSuspendedState = isShrunk || awaitingShrinkSettle || awaitingExpandSettle
                 || originalAutosaveName != nil
@@ -2077,6 +2148,11 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 expandedFrame = nil
                 shrunkTargetFrame = nil
                 savedMinSize = nil
+                savedContentMinSize = nil
+                loweredTargetHeight = nil
+                loweredTargetWidth = nil
+                lockedAspectRatio = nil
+                aspectConstraintApplied = false
                 originalAutosaveName = nil
                 awaitingShrinkSettle = false
                 awaitingExpandSettle = false
@@ -2088,7 +2164,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             // deltas are animation progress, not user movement, and must not
             // be folded into expandedFrame during a quit/full-screen restore.
             if isShrunk, !awaitingShrinkSettle {
-                trackWindowMoveIfNeeded(window: window)
+                trackWindowChange(window: window)
             }
             let hadSuspendedState = isShrunk || awaitingShrinkSettle || awaitingExpandSettle
                 || originalAutosaveName != nil
@@ -2098,7 +2174,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 lastObservedWindowFrame = nil
                 awaitingShrinkSettle = false
                 awaitingExpandSettle = false
-                expandMinSizeIfNeeded(window: window)
+                restoreWindowConstraints(window: window)
                 window.setFrame(expanded, display: true, animate: false)
                 WindowContentViewContainer.fitIfNeeded(on: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
@@ -2110,7 +2186,7 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 lastObservedWindowFrame = nil
                 awaitingShrinkSettle = false
                 awaitingExpandSettle = false
-                expandMinSizeIfNeeded(window: window)
+                restoreWindowConstraints(window: window)
                 restoreAutosaveNameIfNeeded(window: window, save: true)
                 expandedFrame = nil
                 clearRecoveryMarkerIfAllowed()
@@ -2118,9 +2194,159 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             notifyPhase(.expanded)
         }
 
+        // MARK: - QuickTime-style aspect-ratio lock
+
+        /// Keeps the AppKit window aspect constraint in sync with the current
+        /// shrink phase and the aspect-lock toggle. Active only while settled
+        /// shrunk with Dynamic Theater armed; cleared before every expanded
+        /// frame write so AppKit cannot clamp the restore to the video's ratio.
+        @MainActor
+        private func maintainAspectLock(window: NSWindow) {
+            let active = DynamicTheaterAspectLock.isActive(
+                phase: phase, gateArmed: isEnabled, lockEnabled: isAspectRatioLockEnabled
+            )
+            if active {
+                let ratio = lockedAspectRatio ?? currentVideoAspect()
+                guard let ratio else { return }
+                if lockedAspectRatio == nil {
+                    lockedAspectRatio = ratio
+                    applyAspectConstraint(ratio, to: window)
+                    normalizeFrameIfNeeded(ratio, on: window)
+                } else {
+                    reassertAspectConstraint(ratio, on: window)
+                }
+            } else if lockedAspectRatio != nil {
+                clearAspectLock(on: window)
+                // Drop the ratio-aware height floor immediately instead of
+                // waiting for the next tick; the lowered constraints (if any)
+                // still apply while shrunk.
+                reapplyLoweredMinSizeIfNeeded(window: window)
+            }
+        }
+
+        @MainActor
+        private func currentVideoAspect() -> CGFloat? {
+            guard let last = lastVideoScreenRect else { return nil }
+            return DynamicTheaterAspectLock.aspectRatio(videoScreenRect: last)
+        }
+
+        @MainActor
+        private func applyAspectConstraint(_ ratio: CGFloat, to window: NSWindow) {
+            window.contentAspectRatio = .zero
+            window.aspectRatio = NSSize(width: ratio, height: 1)
+            aspectConstraintApplied = true
+        }
+
+        @MainActor
+        private func reassertAspectConstraint(_ ratio: CGFloat, on window: NSWindow) {
+            let desired = NSSize(width: ratio, height: 1)
+            let current = window.aspectRatio
+            // SwiftUI can reassert its own resizability after a layout pass;
+            // reinstall the ratio if it was cleared or changed externally.
+            if !aspectConstraintApplied
+                || abs(current.width - desired.width) > 0.001
+                || abs(current.height - desired.height) > 0.001 {
+                applyAspectConstraint(ratio, to: window)
+            }
+        }
+
+        @MainActor
+        private func normalizeFrameIfNeeded(_ ratio: CGFloat, on window: NSWindow) {
+            let current = window.frame
+            guard current.width > 1, current.height > 1 else { return }
+            let normalized = DynamicTheaterAspectLock.normalizedFrame(
+                current,
+                aspectRatio: ratio,
+                minimumHeight: DynamicTheaterTiming.minimumShrinkHeight
+            )
+            guard abs(normalized.width - current.width) > 0.5
+                    || abs(normalized.height - current.height) > 0.5
+                    || abs(normalized.minY - current.minY) > 0.5 else { return }
+            reapplyLoweredMinSizeIfNeeded(window: window)
+            window.setFrame(normalized, display: true)
+            lastObservedWindowFrame = window.frame
+            WindowContentViewContainer.fitIfNeeded(on: window)
+        }
+
+        @MainActor
+        private func clearAspectLock(on window: NSWindow?) {
+            lockedAspectRatio = nil
+            guard aspectConstraintApplied else { return }
+            aspectConstraintApplied = false
+            if let window {
+                window.aspectRatio = .zero
+                window.resizeIncrements = NSSize(width: 1, height: 1)
+            }
+        }
+
+        /// Lowest width allowed while shrunk: matches the app's root window
+        /// minimum width so QuickTime-style scaling cannot collapse the window
+        /// below the app's normal minimum width.
+        private static var minimumShrunkWindowWidth: CGFloat { AppWindowMetrics.minWidth }
+
+        /// Lowers whichever size constraints would clamp the shrunk window:
+        /// `minSize` and/or `contentMinSize` (SwiftUI's
+        /// `.windowResizability(.contentMinSize)` can set either), saving the
+        /// originals for `restoreWindowConstraints`. The width floor stays at
+        /// the app's minimum width; the height floor opens to the Dynamic
+        /// Theater minimum so the shrunk window can be scaled down while
+        /// aspect-locked.
+        @MainActor
+        private func lowerMinSizeIfNeeded(window: NSWindow, targetHeight: CGFloat) {
+            let targetMinHeight = min(max(1, targetHeight), DynamicTheaterTiming.minimumShrinkHeight)
+            let targetMinWidth = max(
+                window.minSize.width,
+                window.contentMinSize.width,
+                Self.minimumShrunkWindowWidth
+            )
+            if targetMinHeight < window.minSize.height || window.minSize.width < targetMinWidth {
+                if savedMinSize == nil { savedMinSize = window.minSize }
+                window.minSize = NSSize(width: max(window.minSize.width, targetMinWidth),
+                                        height: targetMinHeight)
+            }
+            if targetMinHeight < window.contentMinSize.height
+                || window.contentMinSize.width < targetMinWidth {
+                if savedContentMinSize == nil { savedContentMinSize = window.contentMinSize }
+                window.contentMinSize = NSSize(width: max(window.contentMinSize.width, targetMinWidth),
+                                               height: targetMinHeight)
+            }
+            if savedMinSize != nil || savedContentMinSize != nil {
+                loweredTargetHeight = targetMinHeight
+                loweredTargetWidth = targetMinWidth
+            }
+        }
+
+        /// SwiftUI can reassert its `.frame(minWidth:minHeight:)` content
+        /// minimum on a root-view layout pass triggered by the shrink itself;
+        /// while the window is meant to stay collapsed, lower the constraint
+        /// again before each frame write / tick so AppKit cannot clamp the
+        /// target.
+        @MainActor
+        private func reapplyLoweredMinSizeIfNeeded(window: NSWindow) {
+            guard let targetHeight = loweredTargetHeight else { return }
+            let targetWidth = loweredTargetWidth ?? Self.minimumShrunkWindowWidth
+            // AppKit's aspect-ratio live resize enforces the minimum height
+            // and derives width from the ratio, so keep the height floor at
+            // least the height corresponding to the minimum width while
+            // locked.
+            let ratioMinHeight = lockedAspectRatio.map { targetWidth / $0 } ?? 0
+            let effectiveHeight = max(targetHeight, ratioMinHeight)
+            if abs(window.minSize.height - effectiveHeight) > 0.5
+                || window.minSize.width < targetWidth {
+                window.minSize = NSSize(width: max(window.minSize.width, targetWidth),
+                                        height: effectiveHeight)
+            }
+            if abs(window.contentMinSize.height - effectiveHeight) > 0.5
+                || window.contentMinSize.width < targetWidth {
+                window.contentMinSize = NSSize(width: max(window.contentMinSize.width, targetWidth),
+                                               height: effectiveHeight)
+            }
+        }
+
         private func notifyPhase(_ phase: DynamicTheaterWindowPhase) {
             guard lastNotifiedPhase != phase else { return }
             lastNotifiedPhase = phase
+            self.phase = phase
             let callback = onPhaseChange
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

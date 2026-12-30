@@ -308,6 +308,7 @@ struct SwifTubeCoreTests {
         let defaults = AppSettingsData()
         #expect(!defaults.theaterDimmingEnabled)
         #expect(!defaults.dynamicTheaterModeEnabled)
+        #expect(defaults.dynamicTheaterAspectRatioLockEnabled)
         #expect(defaults.theaterFadeDarknessWindowed == 0.0)
         #expect(defaults.theaterFadeDarknessFullScreen == 0.0)
         var dimming = defaults
@@ -2336,11 +2337,13 @@ struct BrandingSettingsTests {
         defer { defaults.removePersistentDomain(forName: name) }
         let settings = AppSettings(store: defaults)
         settings.data.dynamicTheaterModeEnabled = true
+        settings.data.dynamicTheaterAspectRatioLockEnabled = false
         settings.data.theaterDimmingEnabled = true
         settings.data.theaterFadeDarknessWindowed = 0.35
         settings.data.theaterFadeDarknessFullScreen = 0.9
         let relaunched = AppSettings(store: defaults)
         #expect(relaunched.data.dynamicTheaterModeEnabled)
+        #expect(!relaunched.data.dynamicTheaterAspectRatioLockEnabled)
         #expect(relaunched.data.theaterDimmingEnabled)
         #expect(abs(relaunched.data.theaterFadeDarknessWindowed - 0.35) < 0.0001)
         #expect(abs(relaunched.data.theaterFadeDarknessFullScreen - 0.9) < 0.0001)
@@ -2362,6 +2365,10 @@ struct BrandingSettingsTests {
         let settings = AppSettings(store: defaults)
         #expect(settings.data.themeMode == .light)
         #expect(settings.data.brandingMode == .swiftube)
+        // A legacy blob saved before the aspect-ratio lock setting existed
+        // gains the current default (on) instead of failing to decode.
+        defaults.set(Data(#"{"dynamicTheaterModeEnabled":true}"#.utf8), forKey: AppSettings.storageKey)
+        #expect(AppSettings(store: defaults).data.dynamicTheaterAspectRatioLockEnabled)
     }
 
     @Test func downloadFolderBookmarkPersistsAndResolves() throws {
@@ -5392,6 +5399,138 @@ struct PlayerTransitionModelTests {
             CGPoint(x: expanded.midX, y: boundary - 0.1),
             expandedWindowFrame: expanded, videoScreenRect: video
         ))
+    }
+
+    @Test func dynamicTheaterAspectRatioLockPolicyAndNormalization() throws {
+        // The lock is active only while settled shrunk, armed, and enabled.
+        #expect(DynamicTheaterAspectLock.isActive(
+            phase: .shrunk, gateArmed: true, lockEnabled: true
+        ))
+        for phase in [DynamicTheaterWindowPhase.expanded, .shrinking, .expanding] {
+            #expect(!DynamicTheaterAspectLock.isActive(
+                phase: phase, gateArmed: true, lockEnabled: true
+            ))
+        }
+        #expect(!DynamicTheaterAspectLock.isActive(
+            phase: .shrunk, gateArmed: false, lockEnabled: true
+        ))
+        #expect(!DynamicTheaterAspectLock.isActive(
+            phase: .shrunk, gateArmed: true, lockEnabled: false
+        ))
+
+        // Ratio guards reject degenerate, out-of-range, and non-finite geometry.
+        let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+        let ratio = try #require(DynamicTheaterAspectLock.aspectRatio(videoScreenRect: video))
+        #expect(abs(ratio - 1000.0 / 562.5) < 0.0001)
+        #expect(DynamicTheaterAspectLock.aspectRatio(videoScreenRect: .zero) == nil)
+        #expect(DynamicTheaterAspectLock.aspectRatio(
+            videoScreenRect: CGRect(x: 0, y: 0, width: 1, height: 500)
+        ) == nil)
+        #expect(DynamicTheaterAspectLock.aspectRatio(
+            videoScreenRect: CGRect(x: 0, y: 0, width: 5000, height: 100)
+        ) == nil)
+        #expect(DynamicTheaterAspectLock.aspectRatio(
+            videoScreenRect: CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 100)
+        ) == nil)
+
+        // Normalization preserves width/top and the exact ratio; the minimum
+        // height grows the width instead of distorting it; an invalid ratio is
+        // a no-op.
+        let aspect = 16.0 / 9.0
+        let normalized = DynamicTheaterAspectLock.normalizedFrame(
+            CGRect(x: 100, y: 100, width: 800, height: 600),
+            aspectRatio: aspect
+        )
+        #expect(normalized.minX == 100)
+        #expect(normalized.width == 800)
+        #expect(abs(normalized.height - 450) < 0.001)
+        #expect(abs(normalized.maxY - 700) < 0.001)
+        let grown = DynamicTheaterAspectLock.normalizedFrame(
+            CGRect(x: 10, y: 20, width: 200, height: 100),
+            aspectRatio: aspect,
+            minimumHeight: 450
+        )
+        #expect(abs(grown.height - 450) < 0.001)
+        #expect(abs(grown.width - 800) < 0.001)
+        #expect(grown.minX == 10)
+        #expect(abs(grown.maxY - 120) < 0.001)
+        let original = CGRect(x: 1, y: 2, width: 100, height: 50)
+        #expect(DynamicTheaterAspectLock.normalizedFrame(original, aspectRatio: 0) == original)
+    }
+
+    @Test func dynamicTheaterLockedShrinkUsesExactVideoAspectWithoutCrop() {
+        let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+        let locked = DynamicTheaterGeometry.shrunkWindowFrame(
+            from: expanded, videoScreenRect: video, bottomCrop: 0
+        )
+        #expect(locked == CGRect(x: 100, y: 137.5, width: 1000, height: 562.5))
+        #expect(locked.minY == video.minY)
+        #expect(abs(locked.width / locked.height - video.width / video.height) < 0.0001)
+        // The default keeps the legacy 1 pt bottom crop.
+        let legacy = DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: video)
+        #expect(legacy.minY == video.minY + DynamicTheaterGeometry.bottomPixelCrop)
+        #expect(DynamicTheaterTiming.minimumShrinkHeight == 80)
+        #expect(DynamicTheaterTiming.liveResizeGracePeriod == 0.25)
+    }
+
+    @Test func dynamicTheaterResizeFoldFoldsUserChangesIntoExpandedFrame() {
+        // The remembered expanded page frame and the settled shrunk frame
+        // (16:9 video flush with the window top: minY 137.5, maxY 700).
+        let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let last = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+
+        // Identical or sub-pixel-jittered frames are not user moves.
+        #expect(DynamicTheaterAspectLock.fold(expanded: expanded, last: last, current: last)
+                == .noChange)
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 100.002, y: 137.502, width: 1000.002, height: 562.502)
+        ) == .noChange)
+
+        // Dynamic Theater's own bottom-edge animation (top anchored, height
+        // changes, width fixed) only moves the shrunk target.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 100, y: 137.5, width: 1000, height: 500)
+        ) == .targetOnly)
+
+        // Pure move offsets the expanded target in both axes.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 130, y: 157.5, width: 1000, height: 562.5)
+        ) == .foldedExpanded(CGRect(x: 130, y: 120, width: 1000, height: 600)))
+
+        // Right-edge drag: keep the left edge; expanded height is preserved.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 100, y: 109.375, width: 1100, height: 618.75)
+        ) == .foldedExpanded(CGRect(x: 100, y: 100, width: 1100, height: 600)))
+
+        // Left-edge drag: keep the right edge.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 200, y: 165.625, width: 900, height: 506.25)
+        ) == .foldedExpanded(CGRect(x: 200, y: 100, width: 900, height: 600)))
+
+        // Symmetric horizontal change: preserve the horizontal center.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 50, y: 109.375, width: 1100, height: 618.75)
+        ) == .foldedExpanded(CGRect(x: 50, y: 100, width: 1100, height: 600)))
+
+        // Asymmetric horizontal change: offset by the top-edge delta.
+        #expect(DynamicTheaterAspectLock.fold(
+            expanded: expanded,
+            last: last,
+            current: CGRect(x: 200, y: 112.5, width: 1050, height: 590.625)
+        ) == .foldedExpanded(CGRect(x: 200, y: 100, width: 1050, height: 600)))
     }
 
     @Test @MainActor func dynamicTheaterRecoveryRestoresExpandedFrameAfterQuit() throws {
