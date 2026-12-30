@@ -3,13 +3,13 @@
     <channel>
         <title>SwifTube</title>
         <item>
-            <title>1.4.2</title>
-            <pubDate>Wed, 30 Dec 2026 15:03:59 -0500</pubDate>
-            <sparkle:version>19</sparkle:version>
-            <sparkle:shortVersionString>1.4.2</sparkle:shortVersionString>
+            <title>1.4.3</title>
+            <pubDate>Wed, 30 Dec 2026 15:35:53 -0500</pubDate>
+            <sparkle:version>20</sparkle:version>
+            <sparkle:shortVersionString>1.4.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/Tethgar/SwifTube/releases/download/v1.4.2/SwifTube-1.4.2.dmg" length="6009927" type="application/octet-stream" sparkle:edSignature="InhSq8qXuJLXAnaYsqJqPJVr+nVgZQWWEFHRwEvaT6vtHlUDllNxcJvJGJ4p5dIZfIpQUQXwe/IhxXTeSf1gAA=="/>
+            <enclosure url="https://github.com/Tethgar/SwifTube/releases/download/v1.4.3/SwifTube-1.4.3.dmg" length="6012664" type="application/octet-stream" sparkle:edSignature="tgN0KbQ56xGVhw7JCS15U67fhmWQrLU+iEfXUhqViXkMBG/5QLLwc7+GSJo350SPTI0GAa0iqs9/N49XE/FxDA=="/>
         </item>
     </channel>
 </rss>
