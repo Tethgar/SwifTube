@@ -1474,9 +1474,9 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
 /// visible, sheets, full screen, miniaturization, close, or termination)
 /// brings the original frame back.
 /// While settled shrunk with `isAspectRatioLockEnabled` on, the window frame
-/// is constrained to the video viewport's aspect ratio (QuickTime-style
-/// scaling) and user resizes fold their width into the remembered expanded
-/// frame. Runs whether or not the app is focused so the window can still
+/// is constrained to the settled shrunk frame's crop-inclusive aspect ratio
+/// (QuickTime-style scaling) and user resizes fold their width into the
+/// remembered expanded frame. Runs whether or not the app is focused so the window can still
 /// collapse while unfocused; pauses only for attached sheets and full-screen
 /// transitions.
 struct DynamicTheaterWindowMonitor: NSViewRepresentable {
@@ -1828,12 +1828,13 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 if shrinkEligibleSince == nil { shrinkEligibleSince = now }
                 guard let started = shrinkEligibleSince,
                       now - started >= DynamicTheaterTiming.shrinkDelay else { return }
+                // The 1 pt bottom crop applies in both modes so the window
+                // border cuts the video's bottom pixel instead of leaving a
+                // coincident-edge seam; the aspect lock holds the settled
+                // frame's crop-inclusive ratio (see maintainAspectLock).
                 let target = DynamicTheaterGeometry.shrunkWindowFrame(
                     from: window.frame,
-                    videoScreenRect: videoScreenRect,
-                    // The aspect lock shrinks to the video's exact aspect
-                    // ratio; the unlocked mode keeps the 1 pt bottom crop.
-                    bottomCrop: isAspectRatioLockEnabled ? 0 : DynamicTheaterGeometry.bottomPixelCrop
+                    videoScreenRect: videoScreenRect
                 )
                 guard target.height >= DynamicTheaterTiming.minimumShrinkHeight,
                       target.height < window.frame.height - 1 else { return }
@@ -2190,7 +2191,12 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 phase: phase, gateArmed: isEnabled, lockEnabled: isAspectRatioLockEnabled
             )
             if active {
-                let ratio = lockedAspectRatio ?? currentVideoAspect()
+                // Prefer the settled shrunk frame's own crop-inclusive
+                // aspect: the raw video ratio would normalize the window back
+                // onto the video's bottom edge and undo the 1 pt crop.
+                let ratio = lockedAspectRatio
+                    ?? DynamicTheaterAspectLock.settledShrunkAspectRatio(window.frame)
+                    ?? currentVideoAspect()
                 guard let ratio else { return }
                 if lockedAspectRatio == nil {
                     lockedAspectRatio = ratio

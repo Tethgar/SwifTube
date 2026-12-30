@@ -5457,27 +5457,42 @@ struct PlayerTransitionModelTests {
         #expect(DynamicTheaterAspectLock.normalizedFrame(original, aspectRatio: 0) == original)
     }
 
-    @Test func dynamicTheaterLockedShrinkUsesExactVideoAspectWithoutCrop() {
+    @Test func dynamicTheaterLockedShrinkKeepsBottomCropAndLocksToSettledAspect() throws {
         let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
         let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
-        let locked = DynamicTheaterGeometry.shrunkWindowFrame(
-            from: expanded, videoScreenRect: video, bottomCrop: 0
-        )
-        #expect(locked == CGRect(x: 100, y: 137.5, width: 1000, height: 562.5))
-        #expect(locked.minY == video.minY)
-        #expect(abs(locked.width / locked.height - video.width / video.height) < 0.0001)
-        // The default keeps the legacy 1 pt bottom crop.
-        let legacy = DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: video)
-        #expect(legacy.minY == video.minY + DynamicTheaterGeometry.bottomPixelCrop)
+        // The aspect-locked shrink keeps the 1 pt bottom crop like the
+        // unlocked mode: the window border cuts the video's bottom pixel
+        // instead of sitting exactly on the video edge and leaving a seam.
+        let locked = DynamicTheaterGeometry.shrunkWindowFrame(from: expanded, videoScreenRect: video)
+        #expect(locked.minY == video.minY + DynamicTheaterGeometry.bottomPixelCrop)
+        #expect(DynamicTheaterGeometry.isVideoFullyVisible(videoScreenRect: video, in: locked))
+
+        // The lock holds the settled frame's crop-inclusive aspect, so
+        // normalization keeps the cropped frame untouched...
+        let settledRatio = try #require(DynamicTheaterAspectLock.settledShrunkAspectRatio(locked))
+        #expect(abs(settledRatio - locked.width / locked.height) < 0.0001)
+        let normalized = DynamicTheaterAspectLock.normalizedFrame(locked, aspectRatio: settledRatio)
+        #expect(abs(normalized.minY - locked.minY) < 0.001)
+        #expect(abs(normalized.height - locked.height) < 0.001)
+
+        // ...while locking to the raw video aspect would push the window back
+        // down onto the video's bottom edge and undo the crop (regression
+        // guard for the hairline seam the crop exists to prevent).
+        let videoRatio = try #require(DynamicTheaterAspectLock.aspectRatio(videoScreenRect: video))
+        let undoCrop = DynamicTheaterAspectLock.normalizedFrame(locked, aspectRatio: videoRatio)
+        #expect(undoCrop.minY < locked.minY)
+        #expect(undoCrop.minY == video.minY)
+
         #expect(DynamicTheaterTiming.minimumShrinkHeight == 80)
         #expect(DynamicTheaterTiming.liveResizeGracePeriod == 0.25)
     }
 
     @Test func dynamicTheaterResizeFoldFoldsUserChangesIntoExpandedFrame() {
         // The remembered expanded page frame and the settled shrunk frame
-        // (16:9 video flush with the window top: minY 137.5, maxY 700).
+        // (video flush with the window top, bottom cropped 1 pt: minY 138.5,
+        // maxY 700).
         let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
-        let last = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)
+        let last = CGRect(x: 100, y: 138.5, width: 1000, height: 561.5)
 
         // Identical or sub-pixel-jittered frames are not user moves.
         #expect(DynamicTheaterAspectLock.fold(expanded: expanded, last: last, current: last)
@@ -5485,7 +5500,7 @@ struct PlayerTransitionModelTests {
         #expect(DynamicTheaterAspectLock.fold(
             expanded: expanded,
             last: last,
-            current: CGRect(x: 100.002, y: 137.502, width: 1000.002, height: 562.502)
+            current: CGRect(x: 100.002, y: 138.502, width: 1000.002, height: 561.502)
         ) == .noChange)
 
         // Dynamic Theater's own bottom-edge animation (top anchored, height
@@ -5493,14 +5508,14 @@ struct PlayerTransitionModelTests {
         #expect(DynamicTheaterAspectLock.fold(
             expanded: expanded,
             last: last,
-            current: CGRect(x: 100, y: 137.5, width: 1000, height: 500)
+            current: CGRect(x: 100, y: 138.5, width: 1000, height: 500)
         ) == .targetOnly)
 
         // Pure move offsets the expanded target in both axes.
         #expect(DynamicTheaterAspectLock.fold(
             expanded: expanded,
             last: last,
-            current: CGRect(x: 130, y: 157.5, width: 1000, height: 562.5)
+            current: CGRect(x: 130, y: 158.5, width: 1000, height: 561.5)
         ) == .foldedExpanded(CGRect(x: 130, y: 120, width: 1000, height: 600)))
 
         // Right-edge drag: keep the left edge; expanded height is preserved.

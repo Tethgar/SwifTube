@@ -335,9 +335,9 @@ enum DynamicTheaterGeometry {
     /// Same width, horizontal position, and top edge as the expanded frame,
     /// with the bottom moved just past the video viewport's bottom edge. The
     /// video's own frame/layout is left untouched; only the window border
-    /// crops the bottom `bottomCrop` points — one pixel by default, or exactly
-    /// the video's bottom edge (exact video aspect) while the QuickTime-style
-    /// aspect-ratio lock is on.
+    /// crops the bottom `bottomCrop` points. The crop applies in both Dynamic
+    /// Theater modes; the aspect-ratio lock holds the settled frame's
+    /// crop-inclusive aspect instead of dropping the crop.
     static func shrunkWindowFrame(from expandedFrame: CGRect,
                                   videoScreenRect: CGRect,
                                   bottomCrop: CGFloat = bottomPixelCrop) -> CGRect {
@@ -462,6 +462,15 @@ enum DynamicTheaterAspectLock {
         let ratio = videoScreenRect.width / videoScreenRect.height
         guard ratio.isFinite, validAspectRange.contains(ratio) else { return nil }
         return ratio
+    }
+
+    /// The aspect ratio the QuickTime-style lock holds once Dynamic Theater
+    /// has settled shrunk: the settled window frame's own ratio, which
+    /// already includes the intentional bottom crop. Locking to the raw
+    /// video ratio instead would normalize the window back onto the video's
+    /// bottom edge, undoing the crop and reintroducing the edge seam.
+    static func settledShrunkAspectRatio(_ settledFrame: CGRect) -> CGFloat? {
+        aspectRatio(videoScreenRect: settledFrame)
     }
 
     /// The lock is active only once Dynamic Theater has settled shrunk while
