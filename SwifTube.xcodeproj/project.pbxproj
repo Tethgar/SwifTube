@@ -49,6 +49,7 @@
 		AB07E41D90695C027814DF8A /* icon-32.png in Resources */ = {isa = PBXBuildFile; fileRef = EA0487E8DF452AC2A1F7BE60 /* icon-32.png */; };
 		AC2CEE517CACCEA0114A0DD6 /* CaptionParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = AED2F77CDE33F92ED03D4265 /* CaptionParser.swift */; };
 		AC4D620BEC14ECC0A7D4C4C4 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AE5765A070614345DA4D328 /* SidebarView.swift */; };
+		ACB0A52FBC5232DF98A994DE /* WatchTheaterMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 515CAA38146A71B67DB8F50C /* WatchTheaterMemory.swift */; };
 		B4199E2CA55EB98943BFAA8D /* icon-64.png in Resources */ = {isa = PBXBuildFile; fileRef = BBDA80EDB61F7A76EAB14F97 /* icon-64.png */; };
 		BFA1B08C94FA2DEFEDE52E8D /* JSONValue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48149840B308F4FF6A9C15EE /* JSONValue.swift */; };
 		C09FECBA5ED6FB7988C101C1 /* AppWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9879B58822216C0EC9EAAC3F /* AppWindowManager.swift */; };
@@ -126,6 +127,7 @@
 		4A2C091A3FFD1D2C4D6E68CC /* SafariWebExtensionHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariWebExtensionHandler.swift; sourceTree = "<group>"; };
 		4A5D3FEEF2B121E5325A7AF9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		4B7F86E2083C3A311FCBEE62 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
+		515CAA38146A71B67DB8F50C /* WatchTheaterMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTheaterMemory.swift; sourceTree = "<group>"; };
 		529ED8E6BFF88CB8ABFDFC38 /* SwifTubeSafariExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SwifTubeSafariExtension.entitlements; sourceTree = "<group>"; };
 		53722B9B9F5517FA667457D9 /* manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = manifest.json; sourceTree = "<group>"; };
 		56CF3F39B0841A55ADE3DDAB /* DownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadManager.swift; sourceTree = "<group>"; };
@@ -225,6 +227,7 @@
 				B42472CEE0F6E8E4553BCA3B /* SwifTubeApp.swift */,
 				8C7A88B99802C0439A9A4E38 /* Tabs.swift */,
 				0C24DD5772F3F98FF5289DCC /* Theme.swift */,
+				515CAA38146A71B67DB8F50C /* WatchTheaterMemory.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -609,6 +612,7 @@
 				5F2A1708E8C0A7ACB66AB5BF /* TopBarView.swift in Sources */,
 				CCF2E067837A5B9AD515426F /* VideoCard.swift in Sources */,
 				8A5FCB04D9309FEDE39B9635 /* WatchHistoryReporter.swift in Sources */,
+				ACB0A52FBC5232DF98A994DE /* WatchTheaterMemory.swift in Sources */,
 				0BB6548704A1B2FADDC0ADE1 /* WatchView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -610,6 +610,10 @@ struct WatchView: View {
                 isTheater.toggle()
             }
         }
+        // Remember the user's theater choice for Watch pages created after
+        // a relaunch. Seeded pages and mini-player restores never write
+        // memory; only an explicit user toggle does.
+        app.rememberTheaterMode(isTheater)
     }
 
     private var inlineCorners: PlayerCornerRadii {

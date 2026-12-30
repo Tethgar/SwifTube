@@ -748,7 +748,7 @@ struct RootView: View {
                 startAt: start,
                 isFullScreenTheater: isFullScreenTheater,
                 isWindowFullScreen: isWindowFullScreen,
-                initialTheater: app.pendingWatchInitialTheater
+                initialTheater: app.pendingWatchInitialTheater ?? app.rememberedTheaterEnabled
             )
         case .channel(let channelID):
             ChannelView(channelID: channelID)

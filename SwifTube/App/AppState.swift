@@ -218,8 +218,13 @@ final class AppState {
     var watchTheaterActive = false
     /// Theater mode to restore when the mini player returns to the Watch page.
     private var pendingMiniPlayerTheater = false
-    /// Initial theater state for the next WatchView created by a mini-player restore.
-    private(set) var pendingWatchInitialTheater = false
+    /// Theater state captured for the WatchView a mini-player restore
+    /// recreates; `nil` lets a newly created Watch page seed from
+    /// `rememberedTheaterEnabled` instead.
+    private(set) var pendingWatchInitialTheater: Bool?
+    /// The user's last theater-mode choice, persisted across launches so a
+    /// Watch page opened after a relaunch starts in the same mode.
+    private(set) var rememberedTheaterEnabled = WatchTheaterMemory.rememberedEnabled()
     var isMiniPlayerActive = false
     /// Owns the single AVPlayerLayer-backed surface shared by the watch page,
     /// fullscreen stage, and floating mini player.
@@ -440,7 +445,7 @@ final class AppState {
         isMiniPlayerActive = false
         miniPlayerOriginTabID = nil
         pendingMiniPlayerTheater = false
-        pendingWatchInitialTheater = false
+        pendingWatchInitialTheater = nil
         watchTheaterActive = false
         isWatchTheater = false
         isFullscreenPlayer = false
@@ -599,7 +604,7 @@ final class AppState {
                 player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             }
             pendingMiniPlayerTheater = false
-            pendingWatchInitialTheater = false
+            pendingWatchInitialTheater = nil
             isFullscreenPlayer = false
             playerPresentation.leaveForShorts()
         } else if leavingWatch, player.canContinueInMiniPlayer, !landingOnWatch {
@@ -625,25 +630,25 @@ final class AppState {
                 // stale mini-player flag.
                 player.stop(keepPictureInPicture: true)
                 pendingMiniPlayerTheater = false
-                pendingWatchInitialTheater = false
+                pendingWatchInitialTheater = nil
                 playerPresentation.leaveWatchWithoutMini()
             } else {
                 player.stop(keepPictureInPicture: false)
                 pendingMiniPlayerTheater = false
-                pendingWatchInitialTheater = false
+                pendingWatchInitialTheater = nil
                 playerPresentation.leaveWatchWithoutMini()
             }
             isFullscreenPlayer = false
         } else if (leavingWatch || leavingShorts), !isMiniPlayerActive, !landingOnWatch, !landingOnShorts {
             player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             pendingMiniPlayerTheater = false
-            pendingWatchInitialTheater = false
+            pendingWatchInitialTheater = nil
             isFullscreenPlayer = false
             playerPresentation.leaveWatchWithoutMini()
         } else if leavingShorts, landingOnWatch, !isMiniPlayerActive {
             player.stop(keepPictureInPicture: player.isPiPPresentationActive)
             pendingMiniPlayerTheater = false
-            pendingWatchInitialTheater = false
+            pendingWatchInitialTheater = nil
             isFullscreenPlayer = false
             playerPresentation.leaveForShorts()
         } else if leavingShorts {
@@ -677,7 +682,7 @@ final class AppState {
                     }
                 }
             } else if !isRestoringMiniPlayer {
-                pendingWatchInitialTheater = false
+                pendingWatchInitialTheater = nil
                 isFullscreenPlayer = false
             }
         } else if landingOnShorts {
@@ -685,10 +690,10 @@ final class AppState {
                 isMiniPlayerActive = false
                 miniPlayerOriginTabID = nil
                 pendingMiniPlayerTheater = false
-                pendingWatchInitialTheater = false
+                pendingWatchInitialTheater = nil
                 playerPresentation.leaveForShorts()
             } else if !leavingWatch {
-                pendingWatchInitialTheater = false
+                pendingWatchInitialTheater = nil
             }
             isFullscreenPlayer = false
         }
@@ -699,7 +704,16 @@ final class AppState {
     /// Clears the one-shot initial theater state once the restored WatchView
     /// has been created.
     func consumePendingWatchTheater() {
-        if pendingWatchInitialTheater { pendingWatchInitialTheater = false }
+        if pendingWatchInitialTheater != nil { pendingWatchInitialTheater = nil }
+    }
+
+    /// Records the user's theater choice for Watch pages created after a
+    /// relaunch. Mini-player restores re-apply the captured page state
+    /// instead of this memory.
+    func rememberTheaterMode(_ enabled: Bool) {
+        guard enabled != rememberedTheaterEnabled else { return }
+        rememberedTheaterEnabled = enabled
+        WatchTheaterMemory.remember(enabled)
     }
 
     /// Shrinks the current video into the floating mini player and leaves the
@@ -713,7 +727,7 @@ final class AppState {
     private func activateMiniPlayerNavigation() {
         guard player.videoID != nil, !isMiniPlayerActive else { return }
         pendingMiniPlayerTheater = route.isWatchRoute && watchTheaterActive
-        pendingWatchInitialTheater = false
+        pendingWatchInitialTheater = nil
         isFullscreenPlayer = false
         miniPlayerOriginTabID = activeTab?.id ?? activeTabID
         isMiniPlayerActive = true
@@ -745,7 +759,7 @@ final class AppState {
             isMiniPlayerActive = false
             miniPlayerOriginTabID = nil
             pendingMiniPlayerTheater = false
-            pendingWatchInitialTheater = false
+            pendingWatchInitialTheater = nil
             return
         }
         guard playerPresentation.beginProgrammaticRestore(trigger: .programmatic) else { return }
@@ -812,7 +826,7 @@ final class AppState {
             self.isMiniPlayerActive = false
             self.miniPlayerOriginTabID = nil
             self.pendingMiniPlayerTheater = false
-            self.pendingWatchInitialTheater = false
+            self.pendingWatchInitialTheater = nil
             if routeAtCompletion.isWatchRoute {
                 // A Watch page opened during the close animation: stop the
                 // fade from leaving a hidden surface behind.

@@ -5547,6 +5547,28 @@ struct PlayerTransitionModelTests {
         ) == .foldedExpanded(CGRect(x: 200, y: 100, width: 1050, height: 600)))
     }
 
+    @Test func watchTheaterMemoryRoundTripsRememberedChoice() {
+        let suiteName = "swiftube-tests-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Could not create test defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Nothing stored starts collapsed.
+        #expect(WatchTheaterMemory.rememberedEnabled(store: defaults) == false)
+
+        WatchTheaterMemory.remember(true, store: defaults)
+        #expect(WatchTheaterMemory.rememberedEnabled(store: defaults))
+
+        WatchTheaterMemory.remember(false, store: defaults)
+        #expect(!WatchTheaterMemory.rememberedEnabled(store: defaults))
+
+        // A corrupt stored value falls back to collapsed.
+        defaults.set("theater", forKey: WatchTheaterMemory.rememberedEnabledKey)
+        #expect(!WatchTheaterMemory.rememberedEnabled(store: defaults))
+    }
+
     @Test @MainActor func dynamicTheaterRecoveryRestoresExpandedFrameAfterQuit() throws {
         let suiteName = "swiftube-tests-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
