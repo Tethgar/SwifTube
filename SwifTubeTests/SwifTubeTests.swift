@@ -5248,9 +5248,11 @@ struct PlayerTransitionModelTests {
         #expect(!DynamicTheaterGeometry.isPointerOverPage(
             CGPoint(x: 50, y: 120), expandedWindowFrame: expanded, videoScreenRect: video
         ))
-        // Expansion only triggers near the video/window bottom edge, on
-        // either side of the boundary, while still respecting the expanded
-        // frame horizontally and not requiring a page point.
+        // The bottom-edge band keeps an expanded window open when the pointer
+        // rests near the video bottom on either side of the boundary (the page
+        // seam and the bottom control bar), while still respecting the
+        // expanded frame horizontally and not requiring a page point. A
+        // shrunk window no longer expands on pointer position at all.
         let boundary = video.minY
         #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
             CGPoint(x: 500, y: boundary), expandedWindowFrame: expanded, videoScreenRect: video
@@ -5293,13 +5295,10 @@ struct PlayerTransitionModelTests {
             videoScreenRect: scrolledUp, in: expanded
         ))
         #expect(DynamicTheaterTiming.shrinkDelay == 2.0)
-        #expect(DynamicTheaterTiming.unfocusedExpandDelay == 1.0)
-        #expect(DynamicTheaterTiming.expandDelay(isFocused: true) == 0)
-        #expect(DynamicTheaterTiming.expandDelay(isFocused: false) == 1.0)
 
         // Another application's window covering the page region while the
-        // pointer is over it must not trigger expansion, but empty desktop
-        // space behind the shrunk window still allows expansion.
+        // pointer is over it makes the expanded window shrink-eligible, but
+        // empty desktop space excluded from the on-screen list does not.
         let onScreen: [DynamicTheaterGeometry.OnScreenWindow] = [
             .init(windowNumber: 42, ownerPID: 100),
             .init(windowNumber: 77, ownerPID: 100),
@@ -5384,11 +5383,11 @@ struct PlayerTransitionModelTests {
             expandedWindowFrame: expanded, videoScreenRect: video
         ))
         #expect(DynamicTheaterGeometry.isPointerNearBottomBoundary(
-            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryExpansionTolerance),
+            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryTolerance),
             expandedWindowFrame: expanded, videoScreenRect: video
         ))
         #expect(!DynamicTheaterGeometry.isPointerNearBottomBoundary(
-            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryExpansionTolerance + 0.1),
+            CGPoint(x: expanded.midX, y: boundary + DynamicTheaterGeometry.bottomBoundaryTolerance + 0.1),
             expandedWindowFrame: expanded, videoScreenRect: video
         ))
         #expect(!DynamicTheaterGeometry.isPointerOverPage(

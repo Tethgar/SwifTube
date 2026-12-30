@@ -91,7 +91,9 @@ struct AppSettingsData: Codable, Equatable, Sendable {
     /// Whether theater-mode page dimming is enabled (the eye toggle on Watch).
     var theaterDimmingEnabled: Bool = false
     /// Shrinks windowed theater down to the video viewport while the pointer
-    /// is outside the details/page area, restoring the original frame on hover.
+    /// is outside the details/page area. The shrunk window stays collapsed
+    /// until Dynamic Theater is disabled or a restore path fires; pointer
+    /// position does not expand it.
     var dynamicTheaterModeEnabled: Bool = false
     /// QuickTime-style aspect-ratio lock for the Dynamic Theater shrunk
     /// window: while shrunk, resizing constrains the window frame to the

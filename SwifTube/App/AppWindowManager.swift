@@ -353,9 +353,10 @@ enum DynamicTheaterGeometry {
         )
     }
 
-    /// Vertical distance from the collapsed window/video bottom edge that
-    /// acts as the only expansion trigger while Dynamic Theater is contracted.
-    static let bottomBoundaryExpansionTolerance: CGFloat = 24
+    /// Vertical distance around the video bottom edge that extends the page
+    /// hit region, keeping an expanded window open while the pointer rests
+    /// near the video/page seam or over its bottom control bar.
+    static let bottomBoundaryTolerance: CGFloat = 24
 
     /// The pointer counts as over the page only inside the pre-shrunken window
     /// and below the video viewport. This keeps an already expanded window
@@ -370,16 +371,18 @@ enum DynamicTheaterGeometry {
         return point.y < videoScreenRect.minY
     }
 
-    /// A contracted Dynamic Theater window expands only when the pointer is
-    /// placed near the video viewport bottom, which is also the collapsed
-    /// window's bottom boundary. The pre-shrunken frame is used for horizontal
+    /// The pointer is near the video viewport bottom, which is also the
+    /// collapsed window's bottom boundary. While expanded, a pointer here
+    /// keeps the window open (it covers the page seam just below the video
+    /// and the bottom control bar); a collapsed window no longer expands on
+    /// pointer position. The pre-shrunken frame is used for horizontal
     /// containment because the page area below the shrunk window is outside
     /// its current frame.
     static func isPointerNearBottomBoundary(
         _ point: CGPoint,
         expandedWindowFrame: CGRect,
         videoScreenRect: CGRect,
-        tolerance: CGFloat = bottomBoundaryExpansionTolerance
+        tolerance: CGFloat = bottomBoundaryTolerance
     ) -> Bool {
         guard videoScreenRect.width > 1, videoScreenRect.height > 1 else { return false }
         guard expandedWindowFrame.contains(point) else { return false }
@@ -406,12 +409,12 @@ enum DynamicTheaterGeometry {
         let ownerPID: Int32
     }
 
-    /// A shrunk window sits above the page region, so the pointer there hits
-    /// the desktop or whatever window is behind/covering it. Treat the page as
-    /// hoverable unless the topmost window at the pointer is a foreign
-    /// application window: desktop/background elements are excluded from the
-    /// on-screen list and do not block expansion, while another app's window
-    /// covering the expansion zone keeps Dynamic Theater contracted.
+    /// While expanded, the pointer over the page area normally hits the app's
+    /// own window. Treat the page as hoverable unless the topmost window at
+    /// the pointer is a foreign application window: desktop/background
+    /// elements are excluded from the on-screen list and do not block
+    /// shrinking, while another app's window covering the page area makes the
+    /// expanded window shrink-eligible.
     static func isPointerCoveredByForeignWindow(topWindowNumber: Int,
                                                 mainWindowNumber: Int,
                                                 ownedWindowNumbers: Set<Int>,
@@ -432,13 +435,6 @@ enum DynamicTheaterTiming {
     /// Keep the expanded window in place for two seconds after the pointer
     /// leaves the page before shrinking again.
     static let shrinkDelay: CFTimeInterval = 2.0
-    /// Require the pointer to rest near the bottom boundary for one second
-    /// before expanding while the window is unfocused.
-    static let unfocusedExpandDelay: CFTimeInterval = 1.0
-
-    static func expandDelay(isFocused: Bool) -> CFTimeInterval {
-        isFocused ? 0 : unfocusedExpandDelay
-    }
 
     /// Never shrink below this window height (a window smaller than this is
     /// not a useful video window). Also the height floor a shrunk window's

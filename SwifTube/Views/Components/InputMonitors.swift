@@ -1468,8 +1468,11 @@ struct HomePullToRefreshMonitor: NSViewRepresentable {
 
 /// Drives Dynamic Theater Mode in windowed theater presentations: when the
 /// pointer is outside the details/page area (including while hovering the
-/// video), the window's bottom edge animates up to the video viewport bottom;
-/// placing the pointer near that bottom boundary restores the original frame.
+/// video), the window's bottom edge animates up to the video viewport bottom.
+/// A shrunk window stays shrunk — pointer position never expands it; only
+/// disabling Dynamic Theater or a restore path (the video no longer fully
+/// visible, sheets, full screen, miniaturization, close, or termination)
+/// brings the original frame back.
 /// While settled shrunk with `isAspectRatioLockEnabled` on, the window frame
 /// is constrained to the video viewport's aspect ratio (QuickTime-style
 /// scaling) and user resizes fold their width into the remembered expanded
@@ -1524,7 +1527,6 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         private var originalAutosaveName: String?
         private var lastObservedWindowFrame: CGRect?
         private var shrinkEligibleSince: CFTimeInterval?
-        private var expandEligibleSince: CFTimeInterval?
         private var awaitingShrinkSettle = false
         private var awaitingExpandSettle = false
         private var expandFrameGeneration = 0
@@ -1654,11 +1656,9 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             if !isEnabled {
                 stopTimer()
                 shrinkEligibleSince = nil
-                expandEligibleSince = nil
                 restoreIfNeeded(animated: false)
             } else if !wasEnabled {
                 shrinkEligibleSince = nil
-                expandEligibleSince = nil
                 startTimerIfNeeded()
             }
         }
@@ -1702,7 +1702,6 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                   !window.isMiniaturized,
                   !window.styleMask.contains(.fullScreen) else {
                 shrinkEligibleSince = nil
-                expandEligibleSince = nil
                 restoreIfNeeded(animated: false)
                 return
             }
@@ -1778,21 +1777,19 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
 
             // While the user is live-resizing the shrunk window, SwiftUI's
             // measured video rect can lag the new window frame for a frame or
-            // two; defer the visibility restore guard and the pointer gates
-            // until the resize settles so a QuickTime-style aspect-locked
-            // drag never trips a spurious expand.
+            // two; defer the visibility restore guard until the resize
+            // settles so a QuickTime-style aspect-locked drag never trips a
+            // spurious expand.
             if isShrunk, window.inLiveResize || now < liveResizeGraceDeadline {
                 return
             }
 
-            let expanded = expandedFrame ?? window.frame
             let fullyVisible = DynamicTheaterGeometry.isVideoFullyVisible(
                 videoScreenRect: videoScreenRect,
                 in: window.frame
             )
             guard fullyVisible else {
                 shrinkEligibleSince = nil
-                expandEligibleSince = nil
                 if isShrunk {
                     expand(window: window, animated: true)
                 } else {
@@ -1801,6 +1798,13 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
                 return
             }
 
+            // A shrunk window stays shrunk: the bottom-boundary pointer gate
+            // was removed, so pointer position never expands it. Only the
+            // visibility guard above, an explicit restore path, or disabling
+            // Dynamic Theater brings the page back.
+            guard !isShrunk else { return }
+
+            let expanded = expandedFrame ?? window.frame
             let pointer = NSEvent.mouseLocation
             let geometryOverPage = DynamicTheaterGeometry.isPointerOverPage(
                 pointer,
@@ -1817,27 +1821,10 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             let overPage = geometryOverPage && !pointerCovered
             let nearBottomBoundary = geometryNearBottomBoundary && !pointerCovered
 
-            if isShrunk {
-                guard nearBottomBoundary else {
-                    expandEligibleSince = nil
-                    return
-                }
-                let isFocused = NSApp.isActive && window.isKeyWindow
-                let requiredDelay = DynamicTheaterTiming.expandDelay(isFocused: isFocused)
-                if requiredDelay > 0 {
-                    if expandEligibleSince == nil { expandEligibleSince = now }
-                    guard let started = expandEligibleSince,
-                          now - started >= requiredDelay else { return }
-                }
+            if overPage || nearBottomBoundary {
                 shrinkEligibleSince = nil
-                expandEligibleSince = nil
-                expand(window: window, animated: true)
-            } else if overPage || nearBottomBoundary {
-                shrinkEligibleSince = nil
-                expandEligibleSince = nil
                 expandedFrame = window.frame
             } else {
-                expandEligibleSince = nil
                 if shrinkEligibleSince == nil { shrinkEligibleSince = now }
                 guard let started = shrinkEligibleSince,
                       now - started >= DynamicTheaterTiming.shrinkDelay else { return }
@@ -1972,7 +1959,6 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             shrunkTargetFrame = target
             lastObservedWindowFrame = window.frame
             shrinkEligibleSince = nil
-            expandEligibleSince = nil
             awaitingShrinkSettle = animated
             awaitingExpandSettle = false
             expandFrameGeneration += 1
@@ -2000,7 +1986,6 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
             shrunkTargetFrame = nil
             lastObservedWindowFrame = nil
             shrinkEligibleSince = nil
-            expandEligibleSince = nil
             awaitingShrinkSettle = false
             restoreWindowConstraints(window: window)
             if animated {
@@ -2140,7 +2125,6 @@ struct DynamicTheaterWindowMonitor: NSViewRepresentable {
         @MainActor
         private func restoreIfNeeded(animated: Bool) {
             shrinkEligibleSince = nil
-            expandEligibleSince = nil
             expandFrameGeneration += 1
             guard let window = targetWindow else {
                 // A dead window cannot keep any state; clear without touching it.
