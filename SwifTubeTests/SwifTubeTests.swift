@@ -5228,6 +5228,18 @@ struct PlayerTransitionModelTests {
         #expect(!flickRelease.shouldCommit)
     }
 
+    @Test @MainActor func playbackEndPredicateGuardsMiniPlayerEngagement() {
+        // The final half second counts as ended so an almost-finished video
+        // closes like a finished one when the mini player is engaged.
+        #expect(PlayerController.reachesPlaybackEnd(duration: 100, currentTime: 100))
+        #expect(PlayerController.reachesPlaybackEnd(duration: 100, currentTime: 99.5))
+        #expect(!PlayerController.reachesPlaybackEnd(duration: 100, currentTime: 99.49))
+        // Live/unknown durations never report an end.
+        #expect(!PlayerController.reachesPlaybackEnd(duration: 0, currentTime: 0))
+        #expect(!PlayerController.reachesPlaybackEnd(duration: 1, currentTime: 1))
+        #expect(!PlayerController.reachesPlaybackEnd(duration: 0.5, currentTime: 0.5))
+    }
+
     @Test func dynamicTheaterGeometryShrinksToVideoBottomAndDetectsPage() {
         let expanded = CGRect(x: 100, y: 100, width: 1000, height: 600)
         let video = CGRect(x: 100, y: 137.5, width: 1000, height: 562.5)

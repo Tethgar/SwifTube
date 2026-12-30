@@ -294,8 +294,23 @@ final class PlayerController {
     var canContinueInMiniPlayer: Bool {
         guard mode == .watch, phase == .ready, !isPiPPresentationActive else { return false }
         // An ended video should not pop back up as a paused mini player.
-        if duration > 1, currentTime >= duration - 0.5 { return false }
+        if isPlaybackAtEnd { return false }
         return true
+    }
+
+    /// Whether playback has reached the video's end; the final half second
+    /// counts as ended so an almost-finished video behaves like a finished
+    /// one. An ended video only shows its final frame, so engaging the mini
+    /// player closes the video instead of docking it.
+    var isPlaybackAtEnd: Bool {
+        Self.reachesPlaybackEnd(duration: duration, currentTime: currentTime)
+    }
+
+    /// Pure end-of-playback boundary check shared by mini-player eligibility
+    /// and the ended-video mini-player close. Durations of one second or
+    /// less (live/unknown) never report an end.
+    static func reachesPlaybackEnd(duration: Double, currentTime: Double) -> Bool {
+        duration > 1 && currentTime >= duration - 0.5
     }
 
     /// Segments the player may skip automatically or offer to skip.

@@ -717,9 +717,14 @@ final class AppState {
     }
 
     /// Shrinks the current video into the floating mini player and leaves the
-    /// watch page, like YouTube's miniplayer (I).
+    /// watch page, like YouTube's miniplayer (I). A video at its end closes
+    /// instead: the mini dock would only show the final frame.
     func enterMiniPlayer() {
         guard player.videoID != nil, !isMiniPlayerActive, !playerPresentation.isClosing else { return }
+        if player.isPlaybackAtEnd {
+            navigateToMiniPlayerLanding()
+            return
+        }
         guard playerPresentation.beginProgrammaticMinimize(trigger: .programmatic) else { return }
         activateMiniPlayerNavigation()
     }
@@ -732,20 +737,34 @@ final class AppState {
         miniPlayerOriginTabID = activeTab?.id ?? activeTabID
         isMiniPlayerActive = true
         NotificationCenter.default.post(name: .restoreDynamicTheaterWindow, object: nil)
-        if route.isWatchRoute || route.isShortsRoute {
-            if let destination = activeTab?.miniPlayerLandingRoute {
-                playerWillLeave(destination)
-                updateSidebarForRouteChange(to: destination)
-                mutateActiveTab { $0.popToMiniPlayerLandingRoute() }
-            } else {
-                goRoot(.home)
-            }
+        navigateToMiniPlayerLanding()
+    }
+
+    /// Navigates to this tab's mini-player landing route: the last
+    /// non-player route in its history, or home. Mini-player activation and
+    /// the ended-video close path share this landing; on the close path
+    /// `playerWillLeave`'s non-continuable branch stops the video and leaves
+    /// the watch page without a mini player along the way.
+    private func navigateToMiniPlayerLanding() {
+        guard route.isWatchRoute || route.isShortsRoute else { return }
+        if let destination = activeTab?.miniPlayerLandingRoute {
+            playerWillLeave(destination)
+            updateSidebarForRouteChange(to: destination)
+            mutateActiveTab { $0.popToMiniPlayerLandingRoute() }
+        } else {
+            goRoot(.home)
         }
     }
 
     /// Called by the presentation coordinator when a minimize gesture commits.
     func commitMinimizeFromGestureNavigation() {
         guard !isMiniPlayerActive, player.videoID != nil else { return }
+        if player.isPlaybackAtEnd {
+            // An ended video closes instead of docking; the leave-watch reset
+            // inside playerWillLeave interrupts the committed minimize spring.
+            navigateToMiniPlayerLanding()
+            return
+        }
         activateMiniPlayerNavigation()
     }
 
