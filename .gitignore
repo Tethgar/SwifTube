@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Xcode build outputs and user state
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.swiftpm/
+*.dmg
+*.app
+*.dSYM.zip
+
+# Local signing overrides (never commit personal team IDs)
+Local.xcconfig
+
+# Local agent / harness directories
+skills/
+.operator/

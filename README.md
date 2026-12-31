@@ -123,7 +123,14 @@ open build/Build/Products/Debug/SwifTube.app
 xcodegen generate
 ```
 
-The Release configuration is ad-hoc signed. Debug builds use the local Apple Development team configured in `project.yml` so the login-keychain ACL trusts rebuilt Debug apps after clicking **Always Allow** once. Set `DEVELOPMENT_TEAM` to your own team if building elsewhere. Because each Release signature changes, macOS may ask for Keychain access to stored account credentials after installing a new release.
+Both Release and default Debug builds are ad-hoc signed with no hardcoded development team. To keep login-keychain ACL trust across local Debug rebuilds (after clicking **Always Allow** once), create a gitignored `Local.xcconfig` at the repository root with your own signing settings — `Configs/Debug.xcconfig` includes it optionally when present:
+
+```text
+CODE_SIGN_IDENTITY = Apple Development
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+```
+
+Because each Release signature changes, macOS may ask for Keychain access to stored account credentials after installing a new release.
 
 ### Auto-updates and the appcast
 

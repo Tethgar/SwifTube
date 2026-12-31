@@ -1,0 +1,11 @@
+// Default Debug signing configuration (no personal team ID committed).
+// Fresh clones build cleanly with ad-hoc signing ("-").
+// To keep login-keychain ACL trust across local Debug rebuilds, create a
+// gitignored Local.xcconfig at the repository root containing:
+//
+//   CODE_SIGN_IDENTITY = Apple Development
+//   DEVELOPMENT_TEAM = <YOUR_TEAM_ID>
+//
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+#include? "../Local.xcconfig"

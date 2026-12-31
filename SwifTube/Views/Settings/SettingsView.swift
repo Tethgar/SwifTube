@@ -1099,8 +1099,8 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 linkButton("Upstream Stream Tube", symbol: "arrow.up.right.square", url: "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop")
-                linkButton("This Fork", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Tethgar/Stream-Tube-Desktop")
-                linkButton("MIT License", symbol: "doc.text", url: "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/blob/main/LICENSE")
+                linkButton("This Fork", symbol: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Tethgar/SwifTube")
+                linkButton("MIT License", symbol: "doc.text", url: "https://github.com/Tethgar/SwifTube/blob/main/LICENSE")
             }
 
             sectionNote("This app is not affiliated with YouTube or Google. It uses YouTube's public web endpoints, which may change over time. Stream Tube and SwifTube are open source under the MIT License.")

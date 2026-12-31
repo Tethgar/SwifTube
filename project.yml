@@ -7,6 +7,9 @@ options:
   createIntermediateGroups: true
   groupSortPosition: top
 
+configFiles:
+  Debug: Configs/Debug.xcconfig
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -16,9 +19,6 @@ settings:
     ENABLE_HARDENED_RUNTIME: NO
     DEAD_CODE_STRIPPING: YES
   configs:
-    Debug:
-      CODE_SIGN_IDENTITY: "Apple Development"
-      DEVELOPMENT_TEAM: D22C86B4FC
     Release:
       CODE_SIGN_IDENTITY: "-"
       DEVELOPMENT_TEAM: ""
@@ -55,7 +55,6 @@ targets:
           - CFBundleURLName: com.tethgar.swiftube
             CFBundleURLSchemes:
               - swiftube
-        SFSafariWebExtensionConverterVersion: "27.3"
         SUFeedURL: "https://raw.githubusercontent.com/Tethgar/SwifTube/main/appcast.xml"
         SUPublicEDKey: "de+sd3PeN1d2tvMwpjQgdQtqR0TTJSZZBW6YjoMtIIY="
         SUEnableAutomaticChecks: true
